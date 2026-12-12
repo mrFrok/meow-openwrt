@@ -33,4 +33,5 @@ website/node_modules
 website/.vitepress/cache
 website/.vitepress/dist
 .spec-inputs/
-dist/meow-*
+# Release artifacts built by openwrt-fork/ci/*.sh
+dist/
