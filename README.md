@@ -22,7 +22,9 @@ One package per profile. They conflict with each other, so install one.
 | `meow-full` | everything meow-rs ships, logbook and traffic ledger included | 10.2 MB | 11.7 MB | 14.8 MB | 14.2 MB |
 
 The Cortex-A9 builds (`arm_cortex-a9*`) are within 0.1 MB of armv7.
-Sizes are of the stripped static binary. Flash takes less than that: squashfs
+`meow-full` numbers are from 0.30.0: 0.31.1 adds MASQUE and the VLESS
+inbound to that bundle and has not been re-measured yet. Sizes are of the
+stripped static binary. Flash takes less than that: squashfs
 stores `meow-tiny` in about 2.6 MB, JFFS2 in 4.4 MB, UBIFS with zlib in about
 5.5 MB.
 
