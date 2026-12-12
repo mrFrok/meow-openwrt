@@ -1125,8 +1125,9 @@ mod linux {
     }
 
     fn write_atomic_or_in_place(target: &Path, bytes: &[u8]) -> io::Result<()> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        use meow_common::atomic::{AtomicU, Uint};
+        use std::sync::atomic::Ordering;
+        static TMP_SEQ: AtomicU = AtomicU::new(0);
 
         // Preserve symlinks (e.g. systemd-resolved's /etc/resolv.conf ->
         // /run/systemd/resolve/stub-resolv.conf): never replace a symlink
@@ -1142,7 +1143,7 @@ mod linux {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("resolv.conf");
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq: Uint = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(
             ".{file_name}.meow-tmp.{}.{seq}",
             std::process::id()

@@ -14,7 +14,7 @@
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant as StdInstant};
 
@@ -132,7 +132,7 @@ pub(crate) struct TerminalEvidence {
     pub(crate) at: StdInstant,
 }
 
-static NEXT_EXIT_VERDICT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_EXIT_VERDICT_ID: meow_common::atomic::AtomicU = meow_common::atomic::AtomicU::new(1);
 
 /// The synchronous result of attempting the Ready/deadline transition.
 /// Sampling the effective completion time and publishing either outcome
@@ -242,7 +242,7 @@ impl Default for ExitVerdict {
     fn default() -> Self {
         let (rev, _) = tokio::sync::watch::channel(0u64);
         Self(Arc::new(ExitVerdictInner {
-            id: NEXT_EXIT_VERDICT_ID.fetch_add(1, Ordering::Relaxed),
+            id: u64::from(NEXT_EXIT_VERDICT_ID.fetch_add(1, Ordering::Relaxed)),
             ready: std::sync::atomic::AtomicBool::new(false),
             state: std::sync::Mutex::new(VerdictState::default()),
             stop: meow_transport::datagram::SocketIoStop::default(),

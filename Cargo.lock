@@ -2863,6 +2863,7 @@ dependencies = [
  "rcgen 0.13.2",
  "reed-solomon-erasure",
  "regex",
+ "ring",
  "rustls",
  "rustls-native-certs",
  "salsa20",

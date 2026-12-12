@@ -34,6 +34,7 @@ tls = [
     "dep:rand",
     "dep:webpki-root-certs",
     "dep:rustls-native-certs",
+    "dep:ring",
 ]
 # boring-tls: compatibility alias for `tls` (+ `reality`, which it always
 # implied) so existing `--features boring-tls` invocations and downstream
@@ -244,6 +245,9 @@ rustls-native-certs = { workspace = true, optional = true }
 # On little-endian builds it is compiled but unreferenced, so LTO drops it.
 rustls             = { workspace = true, optional = true }
 tokio-rustls       = { workspace = true, optional = true }
+# Ed25519 CertificateVerify verification on that backend (ring rides
+# rustls already; this makes it callable directly).
+ring               = { version = "0.17", optional = true }
 
 # tls feature (BoringSSL). BoringSSL does not support big-endian targets:
 # there `tls` takes the rustls backend above (build.rs, `cfg(boring)`).

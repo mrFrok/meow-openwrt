@@ -1386,6 +1386,17 @@ fn parse_certificate_verify(
     })
 }
 
+/// The TLS 1.3 CertificateVerify signed content:
+/// 64 spaces, the context string, a zero separator, then the transcript hash.
+fn certificate_verify_signed_data(transcript_hash: &[u8]) -> Vec<u8> {
+    let mut signed = vec![0x20; 64];
+    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+    signed.push(0);
+    signed.extend_from_slice(transcript_hash);
+    signed
+}
+
+#[cfg(boring)]
 fn verify_certificate_verify_ed25519(
     public_key: &[u8; 32],
     transcript_hash: &[u8],
@@ -1399,10 +1410,7 @@ fn verify_certificate_verify_ed25519(
     spki.extend_from_slice(public_key);
     let key = boring::pkey::PKey::public_key_from_der(&spki)
         .map_err(|e| TransportError::Tls(format!("Reality Ed25519 public key: {e}")))?;
-    let mut signed = vec![0x20; 64];
-    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
-    signed.push(0);
-    signed.extend_from_slice(transcript_hash);
+    let signed = certificate_verify_signed_data(transcript_hash);
     let mut verifier = boring::sign::Verifier::new_without_digest(&key)
         .map_err(|e| TransportError::Tls(format!("Reality CertificateVerify verifier: {e}")))?;
     let valid = verifier
@@ -1415,6 +1423,23 @@ fn verify_certificate_verify_ed25519(
             "Reality TLS: CertificateVerify Ed25519 signature mismatch".into(),
         ))
     }
+}
+
+/// Big-endian/rustls build: `ring` is already linked through rustls, so the
+/// same Ed25519 verification runs without BoringSSL.
+#[cfg(not(boring))]
+fn verify_certificate_verify_ed25519(
+    public_key: &[u8; 32],
+    transcript_hash: &[u8],
+    signature: &[u8],
+) -> Result<()> {
+    use ring::signature::{UnparsedPublicKey, ED25519};
+    let signed = certificate_verify_signed_data(transcript_hash);
+    UnparsedPublicKey::new(&ED25519, public_key)
+        .verify(&signed, signature)
+        .map_err(|_| {
+            TransportError::Tls("Reality TLS: CertificateVerify Ed25519 signature mismatch".into())
+        })
 }
 
 struct Ed25519CertParts<'a> {

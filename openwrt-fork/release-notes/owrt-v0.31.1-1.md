@@ -22,6 +22,7 @@
 - **Hysteria2**: сохранены GSO/GRO-батчинг, параллельные QUIC-соединения (`connections`/`quic-connections`), переиспользуемый буфер кодирования и smol_str-адреса. Принят апстримный close-barrier UDP-сессий (одна задача на ассоциацию + очереди команд/пакетов): он закрывает зависшие регистрации при полном канале драйвера — цена в две задачи на UDP-ассоциацию, взамен без утечек и повторных «новых source port».
 - **XHTTP**: наши `mode: stream-up` и `packet-up` (Xray-совместимые) остались; апстрим умеет только `stream-one`.
 - `full-be` не содержит `api-tls`, `listener-anytls`, `listener-vless`, `restls`, `jls`, `dns-quic`, `masque` — MIPS big-endian собирается на rustls+quinn.
+- **32-битные цели:** MASQUE/`meow-wgstack` используют `AtomicU32`-фолбэк (`DropCounter`), поэтому mipsel/armv7 `full` собираются; на big-endian REALITY CertificateVerify Ed25519 проверяется через `ring` (уже в графе rustls), без BoringSSL.
 - Внутренние HTTPS-загрузки (провайдеры, подписки, geodata, UI) получили системные CA и в rustls-сборке (`rustls-native-certs`), как в BoringSSL-пути.
 
 ## Проверено
@@ -61,6 +62,7 @@
 - **Hysteria2**: GSO/GRO batching, parallel QUIC connections (`connections`/`quic-connections`), the reused encode buffer and smol_str addresses stay. Upstream's UDP close barrier is adopted (one task per association plus command/packet queues): it closes registrations stuck behind a full driver mailbox — two tasks per UDP association, in exchange for no leaks and no "new source port mid-flow".
 - **XHTTP**: the fork's `mode: stream-up` and `packet-up` (Xray-compatible) stay; upstream implements only `stream-one`.
 - `full-be` carries no `api-tls`, `listener-anytls`, `listener-vless`, `restls`, `jls`, `dns-quic` or `masque` — big-endian MIPS builds on rustls + quinn.
+- **32-bit targets:** MASQUE/`meow-wgstack` fall back to `AtomicU32` (`DropCounter`), so mipsel/armv7 `full` builds; on big-endian, the REALITY CertificateVerify Ed25519 check runs through `ring` (already in the rustls graph) without BoringSSL.
 - Internal HTTPS downloads (providers, subscriptions, geodata, UI) trust system CAs in the rustls build too (`rustls-native-certs`), matching the BoringSSL path.
 
 ## Tested

@@ -13,7 +13,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -630,6 +630,29 @@ fn poll_burst_budgeted(
 // atomics added); everything finer is an actor-local `u64` the
 // owning actor folds into its periodic DEBUG snapshot.
 
+/// A drop counter that is 64-bit atomic on capable targets and a 32-bit
+/// atomic elsewhere (mips32/armv7 without 64-bit atomics). Counters wrap on
+/// the narrow targets — they are observability, not billing.
+#[derive(Debug, Default)]
+pub struct DropCounter(meow_common::atomic::AtomicU);
+
+impl DropCounter {
+    pub const fn new() -> Self {
+        Self(meow_common::atomic::AtomicU::new(0))
+    }
+
+    pub fn load(&self, order: Ordering) -> u64 {
+        u64::from(self.0.load(order))
+    }
+
+    /// Widen `n` into the counter's domain (saturating on the narrow
+    /// targets) and return the previous total.
+    pub fn fetch_add(&self, n: u64, order: Ordering) -> u64 {
+        let add = meow_common::atomic::Uint::try_from(n).unwrap_or(meow_common::atomic::Uint::MAX);
+        u64::from(self.0.fetch_add(add, order))
+    }
+}
+
 /// The first-hit / power-of-two log gate behind [`note_drop`] and
 /// [`note_count`]: the first event always reports; thereafter a bump
 /// reports iff `new` set a bit higher than `prev`'s top bit — i.e.
@@ -643,7 +666,7 @@ fn log_crossed(prev: u64, new: u64) -> bool {
 /// power-of-two crossing — the `note_drop` convention from
 /// meow-proxy's `dialer.rs`/`hysteria2`: a saturated flow stays
 /// observable without flooding the log. Returns the new total.
-pub fn note_drop(counter: &AtomicU64, n: u64, msg: impl std::fmt::Display) -> u64 {
+pub fn note_drop(counter: &DropCounter, n: u64, msg: impl std::fmt::Display) -> u64 {
     let prev = counter.fetch_add(n, Ordering::Relaxed);
     let new = prev + n;
     if log_crossed(prev, new) {
@@ -685,11 +708,11 @@ pub struct DropStats {
     /// Inner→outer datagrams dropped: `rx_sockbuf_dropped` +
     /// `rx_chan_dropped` (the two subsets are bumped at their own
     /// points, then summed here).
-    pub dropped_rx: AtomicU64,
+    pub dropped_rx: DropCounter,
     /// Outer→inner no-socket-space *events*: `tx_buf_full` +
     /// `tx_err_dropped`. Stall refusals dominate — they are not lost
     /// datagrams but are the saturation signal this gate measures.
-    pub dropped_tx: AtomicU64,
+    pub dropped_tx: DropCounter,
 
     /// Datagrams dropped on a full conn read channel at drain time —
     /// subset of `dropped_rx`.
