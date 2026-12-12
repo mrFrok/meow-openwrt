@@ -17,14 +17,23 @@ meow-openwrt — неофициальный форк [meow-rs](https://github.co
 
 | Пакет | Что внутри | aarch64 | armv7 | mipsel | mips |
 |---|---|---|---|---|---|
-| `meow-tiny` | Trojan, VLESS (Vision, Reality), Hysteria2, mux, DoH/DoT, входы mixed, TProxy и TUN | 6,8 МБ | 7,5 МБ | 9,0 МБ | 8,5 МБ |
-| `meow` | tiny плюс Shadowsocks, AnyTLS, VMess, ShadowTLS | 7,2 МБ | 8,0 МБ | 9,7 МБ | 9,1 МБ |
-| `meow-full` | всё, что есть в meow-rs, вместе с logbook и traffic ledger | 10,2 МБ | 11,7 МБ | 14,8 МБ | 14,2 МБ |
+| `meow-tiny` | Trojan, VLESS (Vision, Reality), Hysteria2, mux, DoH/DoT, входы mixed, TProxy и TUN | 7,7 МБ | 8,9 МБ | 10,7 МБ | 10,2 МБ |
+| `meow` | tiny плюс Shadowsocks, AnyTLS, VMess, ShadowTLS | 8,8 МБ | 9,6 МБ | 11,6 МБ | 11,0 МБ |
+| `meow-full` | всё, что есть в meow-rs, вместе с logbook и traffic ledger | 12,5 МБ | 14,3 МБ | 17,9 МБ | 16,0 МБ |
+| `meow-tiny-upx` | `meow-tiny`, сжатый UPX (опционально, см. ниже) | 3,7 МБ | 4,0 МБ | 3,9 МБ | 3,6 МБ |
 
 Сборки для Cortex-A9 (`arm_cortex-a9*`) отличаются от armv7 меньше чем на
-0,1 МБ. Размеры даны для статического бинарника после strip. На флеше он занимает
-меньше: squashfs хранит `meow-tiny` примерно в 2,6 МБ, JFFS2 в 4,4 МБ, UBIFS
-с zlib примерно в 5,5 МБ.
+0,1 МБ. Размеры — 0.31.1, статический бинарник после strip (десятичные МБ).
+Пакет ставится в overlay, поэтому важен тип ФС: `meow-tiny` на mips занимает
+10,2 МБ «как есть», 5,0 МБ на JFFS2 (zlib) и 7,4 МБ на UBIFS (zlib);
+`meow-tiny-upx` — 3,6 МБ везде (5,3 МБ на UBIFS).
+
+**Вариант UPX.** `meow-tiny-upx` — тот же бинарник, упакованный UPX 5.0.2:
+он распаковывается при старте (около 0,1 с на BPI-R4), заметного расхода RAM
+нет (idle anon +0,5 МБ у tiny, у full без изменений). Обычные пакеты остаются
+рядом для отладки: упакованный ELF без символов, не работает с `perf`/gdb, и
+некоторые сканеры его не любят. Для lightweight/full: `MEOW_UPX=1` на
+`openwrt-fork/ci/package.sh` собирает `meow-upx` / `meow-full-upx` локально.
 
 В `meow-tiny` нет Shadowsocks: так экономится место. Если в подписке смешаны
 протоколы, SS-узлы загрузятся недоступными, остальные будут работать.

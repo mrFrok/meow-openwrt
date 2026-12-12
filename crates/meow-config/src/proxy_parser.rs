@@ -17,7 +17,10 @@ use meow_proxy::{
 use meow_proxy::{TrojanAdapter, TrojanTransportMode};
 #[cfg(feature = "vless")]
 use meow_proxy::{VlessAdapter, VlessFlow};
-#[cfg(feature = "wireguard")]
+#[cfg(all(
+    feature = "wireguard",
+    not(all(feature = "wireguard-kernel", target_os = "linux"))
+))]
 use meow_proxy::{WireGuardAdapter, WireGuardConfig};
 use smol_str::SmolStr;
 use std::collections::HashMap;
@@ -5044,7 +5047,12 @@ mod hysteria2;
 mod masque;
 #[cfg(test)]
 mod tests;
-#[cfg(feature = "wireguard")]
+// The userspace parser is dead code where the fork's kernel adapter wins
+// the dispatch; compiling it there only trips dead-code lints.
+#[cfg(all(
+    feature = "wireguard",
+    not(all(feature = "wireguard-kernel", target_os = "linux"))
+))]
 mod wireguard;
 
 pub use groups::{
@@ -5055,5 +5063,8 @@ pub use groups::{
 use hysteria2::parse_hysteria2;
 #[cfg(feature = "masque")]
 use masque::parse_masque_with_destination;
-#[cfg(feature = "wireguard")]
+#[cfg(all(
+    feature = "wireguard",
+    not(all(feature = "wireguard-kernel", target_os = "linux"))
+))]
 use wireguard::parse_wireguard;

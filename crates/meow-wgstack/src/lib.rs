@@ -641,12 +641,20 @@ impl DropCounter {
         Self(meow_common::atomic::AtomicU::new(0))
     }
 
+    #[allow(
+        clippy::useless_conversion,
+        reason = "identity on 64-bit; u32→u64 widening on mips32/armv7 without 64-bit atomics"
+    )]
     pub fn load(&self, order: Ordering) -> u64 {
         u64::from(self.0.load(order))
     }
 
     /// Widen `n` into the counter's domain (saturating on the narrow
     /// targets) and return the previous total.
+    #[allow(
+        clippy::useless_conversion,
+        reason = "identity on 64-bit; u32→u64 widening on mips32/armv7 without 64-bit atomics"
+    )]
     pub fn fetch_add(&self, n: u64, order: Ordering) -> u64 {
         let add = meow_common::atomic::Uint::try_from(n).unwrap_or(meow_common::atomic::Uint::MAX);
         u64::from(self.0.fetch_add(add, order))

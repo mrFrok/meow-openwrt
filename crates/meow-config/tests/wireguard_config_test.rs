@@ -3,6 +3,8 @@
 //! the feature-off leg asserts the named "not compiled into this build"
 //! error; everything else is `#[cfg(feature = "wireguard")]`-gated.
 
+#![allow(dead_code)] // fixtures feed the feature-gated enabled/disabled legs
+
 use std::collections::HashMap;
 
 const PRIVATE_KEY: &str = "eCtXsJZ27+4PbhDkHnB923tkUn2Gj59wZw5wFA75MnU=";

@@ -66,3 +66,39 @@ for all three. tunbench SECS=8, mihomo server (`SRVBIN=/tmp/mihomo-srv`); memory
 | full | 12.18 MB | 5660, 0.02 | 323, 0.44 | 2000, 0.08 | 4.6 MB | 6.0 MB | 16.2 MB |
 
 Speeds are the same across profiles; `full` costs +3.7 MB on flash and ~3 MB anon (logbook/traffic-ledger SQLite).
+
+## 0.31.1 (2026-12-12): merge sizes, host bench and BPI-R4 memory
+
+Built with the release `build.sh` on the same SDK pins (PGO: only the
+`aarch64.profdata` profile exists, so lightweight/full are PGO on aarch64 and
+plain elsewhere). Static stripped binaries, decimal MB:
+
+| profile | aarch64 | armv7 | mipsel | mips | 0.30.0 → 0.31.1 (aarch64 / mips) |
+|---|---:|---:|---:|---:|---:|
+| tiny | 7.70 | 8.89 | 10.71 | 10.24 | +7.3% / +7.6% |
+| lightweight | 8.75 | 9.60 | 11.56 | 11.03 | +7.2% / +8.4% |
+| full | 12.45 | 14.32 | 17.94 | 15.96 | +7.4% / +4.3% |
+
+`meow-tiny-upx` (UPX 5.0.2, for overlay installs): mips 10.24 → 3.55 MB,
+mipsel 10.71 → 3.79, aarch64 7.70 → 3.67, armv7 8.89 → 3.68. On mips tiny:
+JFFS2 (zlib) 5.02 → 3.55 MB, UBIFS (zlib) 7.36 → 5.33 MB, ipk 4.22 → 3.46 MB.
+Startup on the BPI-R4 0.11–0.15 s instead of <0.01 s; idle RssAnon +0.55 MB
+for tiny, no increase for full; VmHWM unchanged.
+
+Host bench (x86_64, release, 3 interleaved runs, medians, 0.30.0 vs 0.31.1):
+
+| metric | 0.30.0 | 0.31.1 |
+|---|---:|---:|
+| throughput 64 MB | 9.89 Gbit/s | 17.36 |
+| throughput 1 MB ×10 | 0.50 | 15.33 |
+| throughput 4 KB ×10k | 1.42 | 1.41 |
+| latency p50 / p99 | 197 / 320 µs | 193 / 361 µs |
+| connection rate | 15 403/s | 15 393/s |
+| DNS QPS | 33 531 | 33 127 |
+| RSS idle / under load | 16.36 / 70.0 MiB | 16.61 / 64.6 MiB |
+| x86_64 binary | 17.02 MiB | 18.30 MiB |
+
+BPI-R4 idle memory (`meowmem`, live config, 15 s): RssAnon 6.99 MB (tiny),
+7.19 MB (full); VmHWM 14.7 / 17.7 MB. Board throughput (DIRECT/hy2/REALITY)
+was not measured: the image carries no `kmod-veth`, so the `tunbench` netns
+topology cannot be created. Host throughput above covers the engine paths.

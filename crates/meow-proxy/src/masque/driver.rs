@@ -239,6 +239,10 @@ struct ExitVerdictInner {
 pub(crate) struct ExitVerdict(Arc<ExitVerdictInner>);
 
 impl Default for ExitVerdict {
+    #[allow(
+        clippy::useless_conversion,
+        reason = "identity on 64-bit; u32→u64 widening on targets without 64-bit atomics"
+    )]
     fn default() -> Self {
         let (rev, _) = tokio::sync::watch::channel(0u64);
         Self(Arc::new(ExitVerdictInner {

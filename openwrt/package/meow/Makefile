@@ -14,7 +14,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=meow
-PKG_VERSION:=0.28.0
+PKG_VERSION:=0.31.1
 PKG_RELEASE:=1
 
 PKG_MAINTAINER:=mrFrok

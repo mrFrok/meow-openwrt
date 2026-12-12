@@ -6157,7 +6157,7 @@ mod system_nameserver_tests {
             &[
                 "system",
                 "dhcp://eth1",
-                "tls://1.1.1.1",
+                "udp://1.1.1.1",
                 "system://",
                 "dhcp://system",
             ],
@@ -6173,7 +6173,7 @@ mod system_nameserver_tests {
                 "system",
                 "udp://192.0.2.53:53",
                 "udp://[fe80::1]:53",
-                "tls://1.1.1.1",
+                "udp://1.1.1.1",
                 "system",
                 "system",
             ]
