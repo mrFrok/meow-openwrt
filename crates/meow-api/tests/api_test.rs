@@ -8882,15 +8882,41 @@ async fn put_configs_dns_rebind_failure_keeps_old_listener() {
         assert!(!h.task.is_finished(), "old listener task must stay alive");
     }
 
-    // Freeing the occupied port lets a retry succeed cleanly.
+    // Freeing the occupied port lets a retry succeed cleanly. A sibling
+    // test running in parallel can grab the just-freed ephemeral port (the
+    // DNS server binds UDP and TCP), so a still-503 retry moves to another
+    // port that is free on both protocols instead of reporting that
+    // environmental collision as a regression (seen on a GitHub runner).
     drop(blocker);
-    assert_eq!(put(&yaml_b).await.unwrap().status(), StatusCode::NO_CONTENT);
+    let mut retry_port = port_b;
+    let mut last = None;
+    for attempt in 0..4 {
+        let retry_yaml = format!(
+            "mode: rule\ndns:\n  enable: true\n  listen: 127.0.0.1:{retry_port}\n  nameserver:\n    - 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
+        );
+        let status = put(&retry_yaml).await.unwrap().status();
+        last = Some(status);
+        if status == StatusCode::NO_CONTENT {
+            break;
+        }
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "retry attempt {attempt} on a free port must not fail for another reason"
+        );
+        retry_port = dual_proto_port();
+    }
+    assert_eq!(
+        last,
+        Some(StatusCode::NO_CONTENT),
+        "retry after freeing the port must commit"
+    );
     {
         let guard = state.dns_server.read();
         let h = guard
             .as_ref()
             .expect("retry after freeing port must bind the new listener");
-        assert_eq!(h.listen.port(), port_b);
+        assert_eq!(h.listen.port(), retry_port);
         assert!(!h.task.is_finished());
     }
 }
