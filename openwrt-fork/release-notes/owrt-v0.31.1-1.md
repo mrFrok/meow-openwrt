@@ -36,7 +36,22 @@
 
 ## Размеры и бенчи
 
-- Размеры пакетов и замеры на BPI-R4 для 0.31.1 ещё не снимались (нужен OpenWrt SDK/плата). `full` подрос за счёт MASQUE и VLESS-инбаунда; `tiny`/`lightweight` не менялись фичами.
+Собрано локально тем же `openwrt-fork/ci/build.sh` (6 архитектур × 3 профиля), 33 `.ipk` + 33 `.apk`; для `tiny` дополнительно `meow-tiny-upx` (UPX 5.0.2).
+
+| бинарник | 0.30.0 | 0.31.1 | Δ |
+|---|---:|---:|---:|
+| tiny aarch64 | 7.18 MB | 7.70 MB | +7.3% |
+| tiny mipsel / mips | 9.99 / 9.52 | 10.71 / 10.24 | +7.2 / +7.6% |
+| lightweight aarch64 / mips | 8.16 / 10.18 | 8.75 / 11.03 | +7.2 / +8.4% |
+| full aarch64 / mips / mipsel | 11.59 / 15.30 / 16.62 | 12.45 / 15.96 / 17.94 | +7.4 / +4.3 / +7.9% |
+
+Host-бенч (x86_64, 3 интерливинг-прогона, медиана): throughput 64 MB 9.89 → 17.36 Гбит/с, 1 MB ×10 0.50 → 15.33, 4 KB ×10k 1.42 → 1.41; latency p50 197 → 193 µs, p99 320 → 361; conn/s 15 403 → 15 393; DNS QPS 33 531 → 33 127; RSS idle 16.36 → 16.61 MiB, под нагрузкой 70.0 → 64.6 MiB. Бинарник x86_64 17.02 → 18.30 MiB.
+
+BPI-R4 (aarch64, live-конфиг, `meowmem`): idle RssAnon 6.99 MB (tiny) / 7.19 MB (full), HWM 14.7 / 17.7 MB. Throughput на плате не снят: в прошивке нет `kmod-veth`, `tunbench` без veth-пары не строится.
+
+### UPX-пакеты
+
+`meow-tiny-upx` (UPX 5.0.2) для overlay-установки: mips tiny 10.24 → 3.55 MB, lightweight 11.03 → 3.83, full 15.96 → 5.39. На BPI-R4 старт 0.11–0.15 с вместо <0.01, idle RssAnon почти без изменений (+0.55 MB у tiny, у full даже ниже), HWM не вырос. JFFS2 tiny 5.02 → 3.55 MB, UBIFS (zlib) 7.36 → 5.33 MB, ipk 4.22 → 3.46 MB. Обычные пакеты остаются рядом: packed ELF без символов, не годится для `perf`/gdb и может срабатывать в сканерах.
 
 ## From upstream meow-rs (88 commits, through v0.31.1)
 
@@ -76,4 +91,19 @@
 
 ## Sizes and benchmarks
 
-- Package sizes and BPI-R4 numbers for 0.31.1 are not measured yet (OpenWrt SDK/board needed). `full` grew with MASQUE and the VLESS inbound; `tiny`/`lightweight` feature sets are unchanged.
+Built locally with the same `openwrt-fork/ci/build.sh` (6 arches × 3 profiles), 33 `.ipk` + 33 `.apk`; `tiny` also ships as `meow-tiny-upx` (UPX 5.0.2).
+
+| binary | 0.30.0 | 0.31.1 | Δ |
+|---|---:|---:|---:|
+| tiny aarch64 | 7.18 MB | 7.70 MB | +7.3% |
+| tiny mipsel / mips | 9.99 / 9.52 | 10.71 / 10.24 | +7.2 / +7.6% |
+| lightweight aarch64 / mips | 8.16 / 10.18 | 8.75 / 11.03 | +7.2 / +8.4% |
+| full aarch64 / mips / mipsel | 11.59 / 15.30 / 16.62 | 12.45 / 15.96 / 17.94 | +7.4 / +4.3 / +7.9% |
+
+Host bench (x86_64, 3 interleaved runs, median): 64 MB throughput 9.89 → 17.36 Gbit/s, 1 MB ×10 0.50 → 15.33, 4 KB ×10k 1.42 → 1.41; latency p50 197 → 193 µs, p99 320 → 361; conn/s 15,403 → 15,393; DNS QPS 33,531 → 33,127; RSS idle 16.36 → 16.61 MiB, under load 70.0 → 64.6 MiB. x86_64 binary 17.02 → 18.30 MiB.
+
+BPI-R4 (aarch64, live config, `meowmem`): idle RssAnon 6.99 MB (tiny) / 7.19 MB (full), HWM 14.7 / 17.7 MB. Board throughput was not measured: the image has no `kmod-veth`, so the `tunbench` netns pair cannot be built.
+
+### UPX packages
+
+`meow-tiny-upx` (UPX 5.0.2) for overlay installs: mips tiny 10.24 → 3.55 MB, lightweight 11.03 → 3.83, full 15.96 → 5.39. On the BPI-R4 startup is 0.11–0.15 s instead of <0.01, idle RssAnon is essentially unchanged (+0.55 MB for tiny, lower for full), HWM did not grow. JFFS2 tiny 5.02 → 3.55 MB, UBIFS (zlib) 7.36 → 5.33 MB, ipk 4.22 → 3.46 MB. Plain packages stay alongside: a packed ELF has no symbols, is unusable with `perf`/gdb, and some scanners flag it.

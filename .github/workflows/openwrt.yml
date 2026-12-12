@@ -73,6 +73,12 @@ jobs:
           bash openwrt/install-apk-tools.sh "$HOME/apk-tools"
           echo "APK=$HOME/apk-tools/apk" >> "$GITHUB_ENV"
 
+      - name: UPX (tiny *-upx packages)
+        if: matrix.profile == 'tiny'
+        run: |
+          bash openwrt/install-upx.sh "$HOME/upx"
+          echo "UPX=$HOME/upx/upx" >> "$GITHUB_ENV"
+
       - name: Package
         run: |
           case "$GITHUB_REF" in
@@ -92,6 +98,15 @@ jobs:
           for l in $labels; do
             bash openwrt-fork/ci/package.sh "$bin" ${{ matrix.profile }} "$l" "$v" dist
           done
+          # UPX variant for the flash-constrained tiny profile: same install
+          # layout, ~3x smaller file on the overlay. Plain packages stay
+          # alongside for debugging.
+          if [ "${{ matrix.profile }}" = tiny ]; then
+            "$UPX" -9 -q -o "dist/meow-tiny-upx-${{ matrix.arch }}" "$bin"
+            for l in $labels; do
+              MEOW_UPX=1 UPX_BIN="$UPX" bash openwrt-fork/ci/package.sh "$bin" tiny "$l" "$v" dist
+            done
+          fi
           ls -la dist
 
       - uses: actions/upload-artifact@v5

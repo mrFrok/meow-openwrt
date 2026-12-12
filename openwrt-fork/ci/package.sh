@@ -8,14 +8,31 @@
 # installs on any OpenWrt release of that arch.
 #   version: X.Y.Z-N (ipk "X.Y.Z-N", apk "X.Y.Z-rN"), or X.Y.Z_gitN-N
 # env: APK=<apk binary> (default: apk on PATH); without it only the ipk is made.
+#      MEOW_UPX=1 (or UPX_BIN=<upx>) packs the binary with UPX and emits the
+#      *-upx package variant; the plain package stays the default. For an
+#      overlay install this cuts the installed file ~3x (mips tiny 10.2 ->
+#      3.6 MB) at the cost of ~0.1 s startup and a packed ELF on disk.
 set -euo pipefail
 BIN=${1:?binary}; PROFILE=${2:?profile}; OARCH=${3:?arch}; VER=${4:?version}; OUT=${5:?outdir}
+PACKED=0
+if [ "${MEOW_UPX:-0}" = 1 ] || [ -n "${UPX_BIN:-}" ]; then PACKED=1; fi
 case $PROFILE in
-tiny) NAME=meow-tiny; CONFL="meow meow-full"; WHAT="tiny profile" ;;
-lightweight) NAME=meow; CONFL="meow-tiny meow-full"; WHAT="lightweight profile" ;;
-full) NAME=meow-full; CONFL="meow-tiny meow"; WHAT="all protocols" ;;
+tiny)
+    NAME=meow-tiny; WHAT="tiny profile"
+    if [ "$PACKED" = 1 ]; then NAME=meow-tiny-upx; CONFL="meow meow-tiny meow-full meow-upx meow-full-upx";
+    else CONFL="meow meow-full"; fi ;;
+lightweight)
+    NAME=meow; WHAT="lightweight profile"
+    if [ "$PACKED" = 1 ]; then NAME=meow-upx; CONFL="meow meow-tiny meow-full meow-tiny-upx meow-full-upx";
+    else CONFL="meow-tiny meow-full"; fi ;;
+full)
+    NAME=meow-full; WHAT="all protocols"
+    if [ "$PACKED" = 1 ]; then NAME=meow-full-upx; CONFL="meow meow-tiny meow-full meow-tiny-upx meow-upx";
+    else CONFL="meow-tiny meow"; fi ;;
 *) echo "unknown profile $PROFILE" >&2; exit 2 ;;
 esac
+WHAT="$WHAT"
+[ "$PACKED" = 1 ] && WHAT="$WHAT, UPX-packed"
 DESC="Clash Meta compatible proxy kernel (meow-openwrt, $WHAT)"
 URL=https://github.com/mrFrok/meow-openwrt
 mkdir -p "$OUT"; OUT=$(realpath "$OUT")
@@ -24,8 +41,15 @@ export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}
 TAR=(tar --format=ustar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@"$SOURCE_DATE_EPOCH")
 
 mkdir -p "$W/data/usr/bin" "$W/ctl" "$W/ipk"
-install -m 0755 "$BIN" "$W/data/usr/bin/meow"
-SIZE=$(stat -c %s "$BIN")
+if [ "$PACKED" = 1 ]; then
+    UPXBIN=${UPX_BIN:-$(command -v upx || true)}
+    [ -n "$UPXBIN" ] || { echo "MEOW_UPX=1 needs upx on PATH or UPX_BIN" >&2; exit 2; }
+    "$UPXBIN" -9 -q -o "$W/data/usr/bin/meow" "$BIN"
+    chmod 0755 "$W/data/usr/bin/meow"
+else
+    install -m 0755 "$BIN" "$W/data/usr/bin/meow"
+fi
+SIZE=$(stat -c %s "$W/data/usr/bin/meow")
 
 # --- ipk ---
 cat > "$W/ctl/control" <<EOF

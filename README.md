@@ -17,16 +17,24 @@ One package per profile. They conflict with each other, so install one.
 
 | Package | What it carries | aarch64 | armv7 | mipsel | mips |
 |---|---|---|---|---|---|
-| `meow-tiny` | Trojan, VLESS (Vision, Reality), Hysteria2, mux, DoH/DoT, mixed, TProxy and TUN inbounds | 6.8 MB | 7.5 MB | 9.0 MB | 8.5 MB |
-| `meow` | tiny plus Shadowsocks, AnyTLS, VMess, ShadowTLS | 7.2 MB | 8.0 MB | 9.7 MB | 9.1 MB |
-| `meow-full` | everything meow-rs ships, logbook and traffic ledger included | 10.2 MB | 11.7 MB | 14.8 MB | 14.2 MB |
+| `meow-tiny` | Trojan, VLESS (Vision, Reality), Hysteria2, mux, DoH/DoT, mixed, TProxy and TUN inbounds | 7.7 MB | 8.9 MB | 10.7 MB | 10.2 MB |
+| `meow` | tiny plus Shadowsocks, AnyTLS, VMess, ShadowTLS | 8.8 MB | 9.6 MB | 11.6 MB | 11.0 MB |
+| `meow-full` | everything meow-rs ships, logbook and traffic ledger included | 12.5 MB | 14.3 MB | 17.9 MB | 16.0 MB |
+| `meow-tiny-upx` | `meow-tiny`, UPX-packed (optional, see below) | 3.7 MB | 4.0 MB | 3.9 MB | 3.6 MB |
 
 The Cortex-A9 builds (`arm_cortex-a9*`) are within 0.1 MB of armv7.
-`meow-full` numbers are from 0.30.0: 0.31.1 adds MASQUE and the VLESS
-inbound to that bundle and has not been re-measured yet. Sizes are of the
-stripped static binary. Flash takes less than that: squashfs
-stores `meow-tiny` in about 2.6 MB, JFFS2 in 4.4 MB, UBIFS with zlib in about
-5.5 MB.
+Sizes are 0.31.1, stripped static binaries (decimal MB). Packages are
+installed to the overlay, so the filesystem matters: `meow-tiny` on mips
+takes 10.2 MB raw, 5.0 MB on JFFS2 (zlib) and 7.4 MB on UBIFS (zlib);
+`meow-tiny-upx` takes 3.6 MB raw, 3.6 MB on JFFS2 and 5.3 MB on UBIFS.
+
+**UPX variant.** `meow-tiny-upx` is the same binary packed with UPX 5.0.2:
+it decompresses itself at startup (about 0.1 s on a BPI-R4) and costs no
+meaningful extra RSS in our measurements (idle anon +0.5 MB for tiny,
+unchanged for full). Plain packages stay alongside it for debugging: a
+packed ELF has no symbols, cannot be profiled with `perf`/gdb, and some
+security scanners flag it. For lightweight/full, `MEOW_UPX=1` on
+`openwrt-fork/ci/package.sh` builds `meow-upx` / `meow-full-upx` locally.
 
 Shadowsocks nodes are left out of `meow-tiny` to save space. When a
 subscription mixes protocols, those nodes load as unavailable and the rest
