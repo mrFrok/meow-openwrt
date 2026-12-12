@@ -37,6 +37,78 @@ pub mod unavailable;
 #[cfg(all(feature = "wireguard-kernel", target_os = "linux"))]
 pub mod wireguard_kernel;
 
+// Windows `libc` errno constants belong to the MSVC CRT, while socket
+// errors use the Winsock namespace.
+#[cfg(all(
+    test,
+    any(unix, windows),
+    any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    )
+))]
+mod test_socket_errno {
+    #[cfg(unix)]
+    pub(crate) const SOCKET_ENOBUFS: i32 = libc::ENOBUFS;
+    #[cfg(windows)]
+    pub(crate) const SOCKET_ENOBUFS: i32 = 10055;
+
+    #[cfg(unix)]
+    pub(crate) const SOCKET_EMSGSIZE: i32 = libc::EMSGSIZE;
+    #[cfg(windows)]
+    pub(crate) const SOCKET_EMSGSIZE: i32 = 10040;
+}
+
+/// Thread-local allocation counter for regression tests that must prove a
+/// hot path is allocation-free. Counting is opt-in per thread, so parallel
+/// unit tests do not contaminate one another.
+#[cfg(all(
+    test,
+    any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    )
+))]
+mod test_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct CountingAllocator;
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if COUNTING.with(Cell::get) {
+                ALLOCATIONS.with(|a| a.set(a.get() + 1));
+            }
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    pub(crate) fn allocation_count<T>(f: impl FnOnce() -> T) -> (usize, T) {
+        COUNTING.with(|c| c.set(true));
+        ALLOCATIONS.with(|a| a.set(0));
+        let out = f();
+        COUNTING.with(|c| c.set(false));
+        (ALLOCATIONS.with(Cell::get), out)
+    }
+}
+
 #[cfg(feature = "ech-tls-tunnel")]
 pub mod ech_tls_tunnel;
 #[cfg(feature = "gost-plugin")]
@@ -63,6 +135,8 @@ pub mod restls_plugin;
 pub mod shadow_tls_plugin;
 #[cfg(feature = "ss")]
 pub mod shadowsocks_adapter;
+#[cfg(feature = "ss")]
+pub mod shadowsocks_fast;
 #[cfg(feature = "ss-v2ray-plugin")]
 pub mod v2ray_plugin;
 
@@ -94,6 +168,13 @@ pub use hysteria2::ReceiveWindows as Hy2ReceiveWindows;
 pub use hysteria2::{DEFAULT_QUIC_CONNECTIONS, MAX_QUIC_CONNECTIONS};
 #[cfg(feature = "hysteria2")]
 pub use hysteria2_adapter::{Hy2Adapter, Hy2HopInterval, Hy2Obfs, Hy2Options};
+/// Cloudflare WARP MASQUE outbound (`type: masque`) — cf-connect-ip inner
+/// IP packets as QUIC DATAGRAM payloads; opt-in feature `masque`
+/// (issue #1043).
+#[cfg(feature = "masque")]
+pub mod masque;
+#[cfg(feature = "masque")]
+pub use masque::{MasqueAdapter, MasqueConfig};
 /// WireGuard outbound (`type: wireguard`), userspace boringtun + smoltcp —
 /// opt-in feature `wireguard` (issue #899 Phase-1).
 #[cfg(feature = "wireguard")]
@@ -127,11 +208,20 @@ pub use socks5_adapter::Socks5Adapter;
 pub use stream_conn::StreamConn;
 pub use transport_chain::TransportChain;
 #[cfg(feature = "trojan")]
-pub use trojan::TrojanAdapter;
-pub use unavailable::UnavailableAdapter;
+pub use trojan::{TrojanAdapter, TrojanTransportMode};
+pub use unavailable::{UnavailableAdapter, UnavailableCause};
 
 #[cfg(feature = "vless")]
 pub use vless_adapter::{VlessAdapter, VlessFlow};
+
+#[cfg(feature = "vless")]
+pub use vless::encryption_format::validate_client_encryption_format as validate_vless_client_encryption_format;
+
+/// Inbound (server-side) VLESS Vision protocol surface: bounded request
+/// decoder, constant response header and the role-separated server padding
+/// codec.  Internal modules stay crate-private behind it.
+#[cfg(feature = "vless-vision")]
+pub use vless::inbound as vless_inbound;
 
 #[cfg(feature = "vless-encryption")]
 pub use vless::encryption::{parse_client_encryption, ClientInstance as VlessEncryptionClient};

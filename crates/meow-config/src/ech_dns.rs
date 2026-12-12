@@ -28,20 +28,23 @@ use hickory_proto::rr::{RData, RecordType};
 use meow_dns::DnsClient;
 use serde_json::Value;
 use std::collections::HashMap;
-#[cfg(unix)]
-use std::net::SocketAddrV6;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+#[cfg(feature = "dns-encrypted")]
+use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// Public DoH fallback used when no system nameserver answers an HTTPS RR
 /// query. Many ISP/captive recursive resolvers refuse or strip RR type 65;
 /// Cloudflare's resolver serves it reliably.
+#[cfg(feature = "dns-encrypted")]
 const DOH_FALLBACK_HOST: &str = "cloudflare-dns.com";
+#[cfg(feature = "dns-encrypted")]
 const DOH_FALLBACK_PATH: &str = "/dns-query";
 /// Bootstrap A records for `cloudflare-dns.com`. Hard-coded so the DoH client
 /// has somewhere to send the first packet without bootstrapping its own
 /// resolver. If both fail, ECH lookup silently falls back to plain TLS.
+#[cfg(feature = "dns-encrypted")]
 const DOH_FALLBACK_IPS: &[IpAddr] = &[
     IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
     IpAddr::V4(std::net::Ipv4Addr::new(1, 0, 0, 1)),
@@ -54,76 +57,15 @@ const DOH_FALLBACK_IPS: &[IpAddr] = &[
 pub(crate) static ECH_LOOKUPS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Parse a resolv.conf-style nameserver token into a `SocketAddr` on port 53,
-/// honouring an optional IPv6 zone identifier (`fe80::1%en0`). Rust's
-/// `IpAddr::FromStr` rejects the `%zone` suffix outright, so we strip it and
-/// resolve it through `if_nametoindex(3)` to populate `SocketAddrV6::scope_id`.
-#[cfg(unix)]
-fn parse_nameserver_token(token: &str) -> Option<SocketAddr> {
-    // IPv6 addresses can carry a zone-id (`%en0`) — strip it before parsing
-    // and feed it into the resulting SocketAddrV6 as a numeric scope_id.
-    let (addr_str, zone) = match token.split_once('%') {
-        Some((addr, z)) => (addr, Some(z)),
-        None => (token, None),
-    };
-    let ip: IpAddr = addr_str.parse().ok()?;
-    match ip {
-        IpAddr::V4(v4) => Some(SocketAddr::new(IpAddr::V4(v4), 53)),
-        IpAddr::V6(v6) => {
-            let scope = zone.map_or(0, zone_to_scope_id);
-            Some(SocketAddr::V6(SocketAddrV6::new(v6, 53, 0, scope)))
-        }
-    }
-}
-
-/// Resolve a textual zone identifier (interface name like `en0`, or a
-/// numeric string like `4`) to a `scope_id`. Returns `0` on lookup failure,
-/// which behaves the same as no scope from the kernel's perspective.
-#[cfg(unix)]
-fn zone_to_scope_id(zone: &str) -> u32 {
-    if let Ok(n) = zone.parse::<u32>() {
-        return n;
-    }
-    let Ok(c_name) = std::ffi::CString::new(zone) else {
-        return 0;
-    };
-    // SAFETY: `if_nametoindex` reads the NUL-terminated string and returns
-    // an index (or 0 on error); no aliasing or lifetime requirements.
-    unsafe { libc::if_nametoindex(c_name.as_ptr()) }
-}
-
-/// `_ = Ipv6Addr` keeps the import live on non-unix builds without
-/// triggering `unused_imports`. The IPv6 path itself only runs after a
-/// successful parse.
-const _: fn() = || {
-    let _: Ipv6Addr = Ipv6Addr::UNSPECIFIED;
-};
-
 /// Read the platform's configured recursive resolvers.
 ///
-/// Unix: parse `/etc/resolv.conf` `nameserver` lines.  Other platforms (or a
-/// missing / unreadable resolv.conf) fall back to a short list of well-known
-/// public resolvers so ECH lookups still succeed in unconfigured environments.
+/// Unix uses meow-dns's backup-aware `/etc/resolv.conf` scan, so a TUN
+/// dns-guard hijack never turns ECH bootstrap into a meow self-query. Other
+/// platforms (or a scan yielding no addresses) fall back to a short list of
+/// well-known public resolvers so ECH lookups still succeed in unconfigured
+/// environments.
 async fn system_nameservers() -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    #[cfg(unix)]
-    {
-        if let Ok(contents) = tokio::fs::read_to_string("/etc/resolv.conf").await {
-            for line in contents.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                    continue;
-                }
-                let Some(rest) = line.strip_prefix("nameserver") else {
-                    continue;
-                };
-                let token = rest.split_whitespace().next().unwrap_or("");
-                if let Some(addr) = parse_nameserver_token(token) {
-                    out.push(addr);
-                }
-            }
-        }
-    }
+    let mut out = meow_dns::resolv_conf_nameservers().await;
     if out.is_empty() {
         // Fallback: well-known public resolvers.
         out.push(SocketAddr::from(([1, 1, 1, 1], 53)));
@@ -136,6 +78,10 @@ pub(crate) async fn fetch_ech_from_dns(name: &str) -> Result<Vec<u8>, String> {
     #[cfg(test)]
     ECH_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nameservers = system_nameservers().await;
+    #[allow(
+        unused_mut,
+        reason = "mutated when `dns-encrypted` appends DoH fallbacks"
+    )]
     let mut clients: Vec<Arc<DnsClient>> = nameservers
         .iter()
         .map(|addr| Arc::new(DnsClient::udp(*addr).with_timeout(Duration::from_secs(5))))
@@ -145,6 +91,7 @@ pub(crate) async fn fetch_ech_from_dns(name: &str) -> Result<Vec<u8>, String> {
     // so layer a public DoH endpoint after the system-NS attempts. Without
     // this, ECH bootstrap silently falls back to plain TLS on restrictive
     // networks.
+    #[cfg(feature = "dns-encrypted")]
     for ip in DOH_FALLBACK_IPS {
         clients.push(Arc::new(
             DnsClient::doh(
@@ -156,24 +103,10 @@ pub(crate) async fn fetch_ech_from_dns(name: &str) -> Result<Vec<u8>, String> {
         ));
     }
 
-    let mut last_err: Option<String> = None;
-    let mut response = None;
-    for c in &clients {
-        match c.query(name, RecordType::HTTPS).await {
-            Ok(msg) => {
-                response = Some(msg);
-                break;
-            }
-            Err(e) => last_err = Some(format!("{e}")),
-        }
-    }
-    let msg = response.ok_or_else(|| {
-        format!(
-            "ech-dns: HTTPS lookup for {name} failed via all nameservers (system + DoH {DOH_FALLBACK_HOST}): {}",
-            last_err.unwrap_or_else(|| "no nameservers".to_string())
-        )
-    })?;
+    fetch_ech_from_clients(name, &clients).await
+}
 
+fn extract_ech_config_list(msg: &hickory_proto::op::Message) -> Option<Vec<u8>> {
     for record in &msg.answers {
         let svcb = match &record.data {
             RData::HTTPS(https) => &https.0,
@@ -182,15 +115,45 @@ pub(crate) async fn fetch_ech_from_dns(name: &str) -> Result<Vec<u8>, String> {
         for (_, value) in &svcb.svc_params {
             if let SvcParamValue::EchConfigList(list) = value {
                 if !list.0.is_empty() {
-                    return Ok(list.0.clone());
+                    return Some(list.0.clone());
                 }
             }
         }
     }
+    None
+}
 
-    Err(format!(
-        "ech-dns: no ECH config (SvcParam key 5) in HTTPS record for {name}"
-    ))
+async fn fetch_ech_from_clients(name: &str, clients: &[Arc<DnsClient>]) -> Result<Vec<u8>, String> {
+    let mut last_err: Option<String> = None;
+    let mut saw_response = false;
+    for c in clients {
+        match c.query(name, RecordType::HTTPS).await {
+            Ok(msg) => {
+                saw_response = true;
+                // Keep advancing through remaining resolvers / DoH fallbacks
+                // when an earlier resolver stripped or refused HTTPS RR (e.g.
+                // empty NOERROR / REFUSED / NOTIMP).
+                if let Some(ech) = extract_ech_config_list(&msg) {
+                    return Ok(ech);
+                }
+            }
+            Err(e) => last_err = Some(format!("{e}")),
+        }
+    }
+    if saw_response {
+        Err(format!(
+            "ech-dns: no ECH config (SvcParam key 5) in HTTPS record for {name}"
+        ))
+    } else {
+        #[cfg(feature = "dns-encrypted")]
+        let scope = format!("system + DoH {DOH_FALLBACK_HOST}");
+        #[cfg(not(feature = "dns-encrypted"))]
+        let scope = "system";
+        Err(format!(
+            "ech-dns: HTTPS lookup for {name} failed via all nameservers ({scope}): {}",
+            last_err.unwrap_or_else(|| "no nameservers".to_string())
+        ))
+    }
 }
 
 /// Walk a slice of proxy YAML maps and pre-resolve any DNS-sourced ECH
@@ -199,10 +162,9 @@ pub(crate) async fn fetch_ech_from_dns(name: &str) -> Result<Vec<u8>, String> {
 /// if present, else `server`); on success, the base64 of the wire-format
 /// `ECHConfigList` is written into `ech-opts.config`.
 ///
-/// Failures are logged at warn level and leave the map unchanged — the
-/// downstream parser will then see `enable: true` with no `config:` and
-/// silently skip ECH for that proxy (matches Go upstream behaviour:
-/// "ECH lookup failed, proceed without ECH").
+/// Failures are logged at warn level and leave the map unchanged. The
+/// node still loads, but `enable: true` stays required: the dial fails
+/// until an `ECHConfigList` is available instead of sending the real SNI.
 ///
 /// `strict` (top-level `strict: true`, issue #533): `enable: true` with no
 /// `config:`, no `query-server-name:`, and no `server:` to query is a
@@ -286,7 +248,7 @@ pub async fn preresolve_ech(
                     proxy = %proxy_name,
                     query = %query_name,
                     error = %e,
-                    "ech-opts: DNS lookup failed; continuing without ECH"
+                    "ech-opts: DNS lookup failed; dials fail closed until config is reloaded with an ECHConfigList"
                 );
             }
         }
@@ -363,7 +325,10 @@ pub fn check_ech_defects(proxies: &[HashMap<String, Value>], strict: bool) -> Re
         if strict {
             return Err(msg);
         }
-        tracing::warn!(proxy = %proxy_name, "{msg}; skipping ECH");
+        tracing::warn!(
+            proxy = %proxy_name,
+            "{msg}; dials fail closed until config is reloaded with an ECHConfigList"
+        );
     }
     Ok(())
 }
@@ -371,6 +336,7 @@ pub fn check_ech_defects(proxies: &[HashMap<String, Value>], strict: bool) -> Re
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use meow_dns::parse_system_nameserver_token as parse_nameserver_token;
 
     /// Issue #974 review: a `type: dns` node owns no transport — every
     /// option key on it is ignored — so `ech-opts` there is neither a
@@ -440,21 +406,25 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_zone_id_does_not_get_rejected() {
-        // The previous code returned None here because `IpAddr::FromStr`
-        // rejects the `%en0` suffix. The fix is that we strip the zone and
-        // resolve it separately.
-        let got = parse_nameserver_token("fe80::1%en0");
-        assert!(got.is_some(), "fe80::1%en0 must parse, not silently drop");
+    fn ipv6_named_zone_id_does_not_get_rejected() {
+        let loopback = if cfg!(target_os = "linux") {
+            "lo"
+        } else {
+            "lo0"
+        };
+        let got = parse_nameserver_token(&format!("fe80::1%{loopback}"));
+        assert!(
+            got.is_some(),
+            "a resolvable interface zone must parse, not silently drop"
+        );
         match got.unwrap() {
             SocketAddr::V6(s) => {
                 assert_eq!(s.port(), 53);
-                // scope_id may be 0 if `en0` doesn't exist in this test
-                // environment — what matters is that the line was parsed
-                // rather than silently dropped.
+                assert_ne!(s.scope_id(), 0);
             }
             _ => panic!("expected v6"),
         }
+        assert!(parse_nameserver_token("fe80::1%missing-interface0").is_none());
     }
 
     #[test]
@@ -470,5 +440,72 @@ mod tests {
     fn garbage_token_returns_none() {
         assert!(parse_nameserver_token("not-an-ip").is_none());
         assert!(parse_nameserver_token("").is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_ech_from_clients_falls_back_past_empty_noerror() {
+        use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::svcb::{EchConfigList, SvcParamKey, SvcParamValue, SVCB};
+        use hickory_proto::rr::rdata::HTTPS;
+        use hickory_proto::rr::{Name, Record};
+        use std::str::FromStr;
+
+        // First UDP server strips HTTPS RR (returns empty NOERROR).
+        let empty_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let empty_addr = empty_sock.local_addr().unwrap();
+        let t1 = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((n, peer)) = empty_sock.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.response_code = ResponseCode::NoError;
+                for q in &req.queries {
+                    resp.add_query(q.clone());
+                }
+                let _ = empty_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        // Second UDP server returns an HTTPS record carrying EchConfigList.
+        let ech_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ech_addr = ech_sock.local_addr().unwrap();
+        let expected = vec![0xfe, 0x0d, 0x01, 0x02];
+        let expected_clone = expected.clone();
+        let t2 = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((n, peer)) = ech_sock.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.response_code = ResponseCode::NoError;
+                for q in &req.queries {
+                    resp.add_query(q.clone());
+                }
+                let svcb = SVCB::new(
+                    1,
+                    Name::from_str(".").unwrap(),
+                    vec![(
+                        SvcParamKey::EchConfigList,
+                        SvcParamValue::EchConfigList(EchConfigList(expected_clone)),
+                    )],
+                );
+                resp.add_answer(Record::from_rdata(
+                    Name::from_str("example.com.").unwrap(),
+                    60,
+                    RData::HTTPS(HTTPS(svcb)),
+                ));
+                let _ = ech_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let clients = vec![
+            Arc::new(DnsClient::udp(empty_addr).with_timeout(Duration::from_secs(2))),
+            Arc::new(DnsClient::udp(ech_addr).with_timeout(Duration::from_secs(2))),
+        ];
+        let got = fetch_ech_from_clients("example.com", &clients)
+            .await
+            .expect("must fall back past empty NOERROR to second resolver");
+        assert_eq!(got, expected);
+        t1.abort();
+        t2.abort();
     }
 }

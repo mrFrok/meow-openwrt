@@ -92,6 +92,19 @@ trusttunnel-h3 = [
     "meow-transport/tls",
     "meow-transport/datagram",
 ]
+# Cloudflare WARP MASQUE (`type: masque`, `cf-connect-ip` over HTTP/3 and
+# QUIC DATAGRAM). The custom-client-dcid quiche feature is part of the wire
+# contract: Cloudflare intermittently rejects shorter client DCIDs.
+masque = [
+    "dep:quiche",
+    "dep:zeroize",
+    "quiche/custom-client-dcid",
+    "dep:boring",
+    "meow-transport/datagram",
+    "dep:meow-wgstack",
+    "dep:smoltcp",
+    "dep:ipnet",
+]
 # sing-mux connection multiplexing for VLESS/Trojan/Shadowsocks/VMess. Pulls h2 + yamux +
 # tokio-util/compat — opt-out in `minimal` builds (ADR-0007 binary-size caps).
 mux = ["dep:h2", "dep:yamux", "dep:tokio-util", "meow-transport/h2"]
@@ -146,7 +159,8 @@ meow-wireguard = { workspace = true, optional = true }
 meow-wgstack = { workspace = true, optional = true }
 smoltcp = { workspace = true, optional = true }
 ipnet = { workspace = true, optional = true }
-# quiche and boring stay target-gated below: big-endian MIPS has no BoringSSL.
+# Used by the MASQUE outbound's client-key handling on every target.
+zeroize = { version = "1.9", optional = true }
 blake2 = { workspace = true, optional = true }
 shadowsocks = { workspace = true, optional = true }
 argon2 = { workspace = true, optional = true }
@@ -209,6 +223,11 @@ aes-gcm = { workspace = true }
 chacha20poly1305 = { workspace = true }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
+# `security-replay-attack-detect` builds the AEAD-v1 replay bloom filter
+# into test binaries (the workspace ships without it), so the
+# shadowsocks_fast #442 deferred-replay-check test can observe salt
+# registration. Test-only unification — release builds are unaffected.
+shadowsocks = { workspace = true, features = ["security-replay-attack-detect"] }
 # WebSocket accept side for the gost-plugin loopback transport tests.
 tokio-tungstenite = { workspace = true }
 

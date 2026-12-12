@@ -225,9 +225,14 @@ impl ShadowsocksAdapter {
         let _ = client_fingerprint;
         let cipher_kind = cipher
             .parse::<CipherKind>()
-            .map_err(|_| MeowError::Config(format!("unknown cipher: {cipher}")))?;
-        let mut server_config = ServerConfig::new((server, port), password, cipher_kind)
-            .map_err(|e| MeowError::Config(format!("invalid ss config: {e}")))?;
+            .map_err(|_| MeowError::Config("unknown cipher".to_string()))?;
+        let mut server_config =
+            ServerConfig::new((server, port), password, cipher_kind).map_err(|e| {
+                MeowError::Config(format!(
+                    "invalid ss config: {}",
+                    sanitize_server_config_error(&e)
+                ))
+            })?;
         let context = Context::new_shared(ServerType::Local);
         let addr_str = SmolStr::from(format!("{server}:{port}"));
 
@@ -452,63 +457,44 @@ impl ShadowsocksAdapter {
         target: UdpTarget,
         internal: bool,
     ) -> Result<(Arc<dyn ProxyPacketConn>, UdpTarget)> {
-        match self
-            .core
-            .dialer
-            .dial_udp_conn(target.clone(), internal)
-            .await
-        {
-            Ok(conn) => Ok((conn, target)),
-            // The dialer maps front `NotSupported`/`UdpNotSupported` to
-            // `ErrorKind::Unsupported` — a capability refusal, not a
-            // transport failure: `NotSupported` stays exempt from
-            // dead-marking (a UDP-less front must not cost the node its
-            // health), and every candidate would fail the same way.
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => match &target {
-                UdpTarget::Addr(_) => Err(MeowError::NotSupported(format!(
-                    "ss udp via dialer-proxy {target}: {e}"
-                ))),
-                UdpTarget::Name { host, port } => {
-                    let candidates =
-                        meow_common::resolve_host_all(host, *port)
-                            .await
-                            .map_err(|e| {
-                                MeowError::io_with(&format!("ss udp lookup {host}:{port}"), e)
-                            })?;
-                    let mut last_err = None;
-                    for remote in candidates {
-                        match self
-                            .core
-                            .dialer
-                            .dial_udp_conn(UdpTarget::Addr(remote), internal)
-                            .await
-                        {
-                            Ok(conn) => return Ok((conn, UdpTarget::Addr(remote))),
-                            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                                return Err(MeowError::NotSupported(format!(
-                                    "ss udp via dialer-proxy {remote}: {e}"
-                                )));
-                            }
-                            Err(e) => {
-                                last_err = MeowError::prefer_errno(
-                                    last_err,
-                                    MeowError::io_with(
-                                        &format!("ss udp via dialer-proxy {remote}"),
-                                        e,
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                    Err(last_err.unwrap_or_else(|| {
-                        MeowError::Proxy("ss udp via dialer-proxy: no candidates".into())
-                    }))
+        let target_for_resolve = target.clone();
+        match crate::dialer::dial_udp_with_name_fallback(
+            self.core.dialer.as_ref(),
+            target,
+            internal,
+            false,
+            "ss udp",
+            || {
+                let target = target_for_resolve.clone();
+                async move {
+                    let UdpTarget::Name { host, port } = target else {
+                        unreachable!("resolve only runs for UdpTarget::Name");
+                    };
+                    meow_common::resolve_host_all(&host, port)
+                        .await
+                        .map_err(|e| MeowError::io_with(&format!("ss udp lookup {host}:{port}"), e))
                 }
             },
-            Err(e) => Err(MeowError::io_with(
-                &format!("ss udp via dialer-proxy {target}"),
-                e,
+        )
+        .await
+        {
+            Ok((conn, bound, _)) => Ok((conn, bound)),
+            Err(crate::dialer::UdpNameFallbackError::Resolve(e)) => Err(e),
+            Err(crate::dialer::UdpNameFallbackError::NoCandidates) => Err(MeowError::Proxy(
+                "ss udp via dialer-proxy: no candidates".into(),
             )),
+            Err(crate::dialer::UdpNameFallbackError::Dial { target, error }) => {
+                if error.kind() == std::io::ErrorKind::Unsupported {
+                    Err(MeowError::NotSupported(format!(
+                        "ss udp via dialer-proxy {target}: {error}"
+                    )))
+                } else {
+                    Err(MeowError::io_with(
+                        &format!("ss udp via dialer-proxy {target}"),
+                        error,
+                    ))
+                }
+            }
         }
     }
 }
@@ -522,6 +508,25 @@ impl SsCore {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
     {
+        let method = self.server_config.method();
+        // AEAD v1 gets the in-tree zero-copy codec; AEAD-2022, `none`, and
+        // stream ciphers stay on the crate's `ProxyClientStream`.
+        if crate::shadowsocks_fast::is_aead_v1(method) {
+            let mut salt = vec![0u8; method.salt_len()];
+            // `unique: true` registers the salt in the replay filter and
+            // re-rolls on collision — what upstream
+            // `CryptoStream::from_stream` passes for the AEAD category.
+            self.context.generate_nonce(method, &mut salt, true);
+            let fast = crate::shadowsocks_fast::SsFastStream::new(
+                transport,
+                method,
+                self.server_config.key(),
+                &salt,
+                Arc::clone(&self.context),
+                &addr,
+            );
+            return Box::new(SsConn::new(fast, method));
+        }
         Box::new(SsConn::new(
             ProxyClientStream::from_stream(
                 Arc::clone(&self.context),
@@ -529,7 +534,7 @@ impl SsCore {
                 &self.server_config,
                 addr,
             ),
-            self.server_config.method(),
+            method,
         ))
     }
 
@@ -911,6 +916,35 @@ const FEATURE_GATED_PLUGINS: &[(&str, &str, bool)] = &[
     ),
 ];
 
+/// Render a [`shadowsocks::config::ServerConfigError`] without any
+/// key-material detail. The upstream variants carry `base64::DecodeError`
+/// verbatim, whose message renders the offending byte in decimal plus its
+/// offset ("Invalid symbol 33, offset 22.") — a single byte of the key or
+/// iPSK per failure, republished on every dial error and in `-t` output.
+/// The cipher's expected key length is a property of the cipher, not the
+/// secret, so length verdicts keep their (content-free) numbers.
+pub fn sanitize_server_config_error(err: &shadowsocks::config::ServerConfigError) -> String {
+    use shadowsocks::config::ServerConfigError as E;
+    match err {
+        E::InvalidKeyEncoding(method, _) => {
+            format!("invalid base64 key encoding for {method}")
+        }
+        E::InvalidUserKeyEncoding(method, _) => {
+            format!("invalid base64 iPSK encoding for {method}")
+        }
+        E::InvalidKeyLength(method, expected, found) => {
+            format!(
+                "invalid key length for {method}: expecting {expected} bytes, but found {found} bytes"
+            )
+        }
+        E::InvalidUserKeyLength(method, expected, found) => {
+            format!(
+                "invalid iPSK length for {method}: expecting {expected} bytes, but found {found} bytes"
+            )
+        }
+    }
+}
+
 /// The cargo feature a reserved built-in plugin name needs, when this build
 /// lacks it — `None` for unreserved names and for plugins that are compiled
 /// in. Drives `FEATURE_GATED_PLUGINS`, so a new reserved name needs only a
@@ -1053,8 +1087,8 @@ enum HeaderState {
 /// (`vless/conn.rs` `poll_flush_deferred_header`) and Snell v6
 /// (`snell/v6.rs` `poll_send_request`) adapters, the deferred header is
 /// flushed from `poll_read`, which the relay polls from the start.
-struct SsConn<T> {
-    inner: ProxyClientStream<T>,
+struct SsConn<S> {
+    inner: S,
     header: HeaderState,
     /// Whether the first payload rides in the header's write. Not with the
     /// `none` cipher: the crate hands `header ‖ payload` to the transport
@@ -1065,8 +1099,8 @@ struct SsConn<T> {
     coalesce: bool,
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin> SsConn<T> {
-    fn new(inner: ProxyClientStream<T>, method: CipherKind) -> Self {
+impl<S: AsyncRead + AsyncWrite + Unpin> SsConn<S> {
+    fn new(inner: S, method: CipherKind) -> Self {
         Self {
             inner,
             header: HeaderState::Deferred(None),
@@ -1102,7 +1136,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> SsConn<T> {
     }
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsConn<T> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsConn<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -1138,7 +1172,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsConn<T> {
     }
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<T> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -1202,7 +1236,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<T> {
     }
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> ProxyConn for SsConn<T> {}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> ProxyConn for SsConn<S> {}
 
 /// Per-association SIP022 client session for AEAD-2022 UDP (§3.2.2).
 ///
@@ -1364,6 +1398,18 @@ struct SsPacketConn {
     write_target: Option<Address>,
 }
 
+fn map_ss_udp_err(
+    op: &str,
+    err: shadowsocks::relay::udprelay::proxy_socket::ProxySocketError,
+) -> MeowError {
+    match err {
+        shadowsocks::relay::udprelay::proxy_socket::ProxySocketError::IoError(e) => {
+            MeowError::Io(e)
+        }
+        other => MeowError::Proxy(format!("{op}: {other}")),
+    }
+}
+
 impl SsPacketConn {
     fn chained(
         conn: Arc<dyn ProxyPacketConn>,
@@ -1385,10 +1431,94 @@ impl SsPacketConn {
             write_target,
         }
     }
+    async fn write_packet_inner(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
+        // A front-side domain association stamps its bound name as the
+        // decrypted target; otherwise the caller's per-packet addr rules.
+        let arg_target;
+        let target = match &self.write_target {
+            Some(t) => t,
+            None => {
+                arg_target = Address::SocketAddress(*addr);
+                &arg_target
+            }
+        };
+        // An exhausted packet-ID space kills the association: the tunnel
+        // drops the session on this error and the next datagram re-dials
+        // under a fresh `SsUdpSession` — sslocal's recovery on counter
+        // overflow (socket reset + session renewal).
+        let Some(control) = self.session.send_control() else {
+            return Err(MeowError::Proxy(
+                "ss udp: client packet-ID space exhausted".into(),
+            ));
+        };
+        match &self.io {
+            SsUdpIo::Raw(socket) => {
+                // ProxySocket::send_with_ctrl returns the encrypted packet size
+                // (with protocol overhead), but callers expect the payload size.
+                socket
+                    .send_with_ctrl(target, &control, buf)
+                    .await
+                    .map_err(|e| map_ss_udp_err("ss udp send", e))?;
+            }
+            SsUdpIo::Chained {
+                conn,
+                remote,
+                context,
+                method,
+                key,
+                identity_keys,
+            } => {
+                // Same bytes `ProxySocket::send_with_ctrl` emits — the SS
+                // header + target are inside the ciphertext; the wire
+                // datagram always goes to `remote` (the SS server's UDP
+                // endpoint bound by the front's association).
+                let mut send_buf = bytes::BytesMut::with_capacity(buf.len() + 256);
+                encrypt_client_payload(
+                    context,
+                    *method,
+                    key,
+                    target,
+                    &control,
+                    identity_keys,
+                    buf,
+                    &mut send_buf,
+                );
+                // AEAD-2022 overhead (header + EIH + up to 900 B padding +
+                // addr + tag) can push ciphertext past u16::MAX for a legal
+                // max-size UDP payload. Every stream-framed front encodes
+                // datagrams with a u16 length — a wrap would desync the
+                // front's stream permanently, so error the association like
+                // EMSGSIZE does on the raw socket.
+                if send_buf.len() > u16::MAX as usize {
+                    return Err(MeowError::Proxy(format!(
+                        "ss udp: chained datagram {}B exceeds u16 frame limit",
+                        send_buf.len()
+                    )));
+                }
+                // A datagram conn must be atomic — a short write means the
+                // front truncated ciphertext, which no retry can repair.
+                // `write_dst` is the literal for `Addr` targets and an
+                // advisory placeholder for a name-bound front conn (it
+                // stamps its own resolved target).
+                let sent = conn.write_packet(&send_buf, &remote.write_dst()).await?;
+                if sent != send_buf.len() {
+                    return Err(MeowError::Proxy(format!(
+                        "ss udp: front conn truncated datagram ({sent}/{} B)",
+                        send_buf.len()
+                    )));
+                }
+            }
+        }
+        Ok(buf.len())
+    }
 }
 
 #[async_trait]
 impl ProxyPacketConn for SsPacketConn {
+    fn udp_target_is_delegated(&self) -> bool {
+        self.write_target.is_some()
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         match &self.io {
             SsUdpIo::Raw(socket) => {
@@ -1409,7 +1539,7 @@ impl ProxyPacketConn for SsPacketConn {
                             debug!("ss udp: dropped malformed reply datagram: {e}");
                             continue;
                         }
-                        Err(e) => return Err(MeowError::Proxy(format!("ss udp recv: {e}"))),
+                        Err(e) => return Err(map_ss_udp_err("ss udp recv", e)),
                     };
                     // §3.2.4: a reply stamped for another session, or a replayed /
                     // out-of-window server packet ID, is dropped — keep reading for
@@ -1478,84 +1608,7 @@ impl ProxyPacketConn for SsPacketConn {
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
-        // A front-side domain association stamps its bound name as the
-        // decrypted target; otherwise the caller's per-packet addr rules.
-        let arg_target;
-        let target = match &self.write_target {
-            Some(t) => t,
-            None => {
-                arg_target = Address::SocketAddress(*addr);
-                &arg_target
-            }
-        };
-        // An exhausted packet-ID space kills the association: the tunnel
-        // drops the session on this error and the next datagram re-dials
-        // under a fresh `SsUdpSession` — sslocal's recovery on counter
-        // overflow (socket reset + session renewal).
-        let Some(control) = self.session.send_control() else {
-            return Err(MeowError::Proxy(
-                "ss udp: client packet-ID space exhausted".into(),
-            ));
-        };
-        match &self.io {
-            SsUdpIo::Raw(socket) => {
-                // ProxySocket::send_with_ctrl returns the encrypted packet size
-                // (with protocol overhead), but callers expect the payload size.
-                socket
-                    .send_with_ctrl(target, &control, buf)
-                    .await
-                    .map_err(|e| MeowError::Proxy(format!("ss udp send: {e}")))?;
-            }
-            SsUdpIo::Chained {
-                conn,
-                remote,
-                context,
-                method,
-                key,
-                identity_keys,
-            } => {
-                // Same bytes `ProxySocket::send_with_ctrl` emits — the SS
-                // header + target are inside the ciphertext; the wire
-                // datagram always goes to `remote` (the SS server's UDP
-                // endpoint bound by the front's association).
-                let mut send_buf = bytes::BytesMut::with_capacity(buf.len() + 256);
-                encrypt_client_payload(
-                    context,
-                    *method,
-                    key,
-                    target,
-                    &control,
-                    identity_keys,
-                    buf,
-                    &mut send_buf,
-                );
-                // AEAD-2022 overhead (header + EIH + up to 900 B padding +
-                // addr + tag) can push ciphertext past u16::MAX for a legal
-                // max-size UDP payload. Every stream-framed front encodes
-                // datagrams with a u16 length — a wrap would desync the
-                // front's stream permanently, so error the association like
-                // EMSGSIZE does on the raw socket.
-                if send_buf.len() > u16::MAX as usize {
-                    return Err(MeowError::Proxy(format!(
-                        "ss udp: chained datagram {}B exceeds u16 frame limit",
-                        send_buf.len()
-                    )));
-                }
-                // A datagram conn must be atomic — a short write means the
-                // front truncated ciphertext, which no retry can repair.
-                // `write_dst` is the literal for `Addr` targets and an
-                // advisory placeholder for a name-bound front conn (it
-                // stamps its own resolved target).
-                let sent = conn.write_packet(&send_buf, &remote.write_dst()).await?;
-                if sent != send_buf.len() {
-                    return Err(MeowError::Proxy(format!(
-                        "ss udp: front conn truncated datagram ({sent}/{} B)",
-                        send_buf.len()
-                    )));
-                }
-            }
-        }
-        Ok(buf.len())
+        self.write_packet_inner(buf, addr).await
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {
@@ -1617,7 +1670,7 @@ impl PollPacketConn for SsPacketConn {
                     continue;
                 }
                 Poll::Ready(Err(e)) => {
-                    return Poll::Ready(Err(MeowError::Proxy(format!("ss udp recv: {e}"))))
+                    return Poll::Ready(Err(map_ss_udp_err("ss udp recv", e)));
                 }
                 Poll::Pending => return Poll::Pending,
             };
@@ -1664,9 +1717,7 @@ impl PollPacketConn for SsPacketConn {
         match socket.poll_send_with_ctrl(target, &control, buf, cx) {
             // `poll_send_with_ctrl` yields `payload.len()` on a full
             // send, `WriteZero` on a short one — propagate it verbatim.
-            Poll::Ready(res) => {
-                Poll::Ready(res.map_err(|e| MeowError::Proxy(format!("ss udp send: {e}"))))
-            }
+            Poll::Ready(res) => Poll::Ready(res.map_err(|e| map_ss_udp_err("ss udp send", e))),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -1845,6 +1896,10 @@ impl ProxyAdapter for ShadowsocksAdapter {
             if let Some(conn) = mux.open_packet_stream_for(metadata, "ss").await? {
                 return Ok(conn);
             }
+        }
+
+        if !self.support_udp {
+            return Err(MeowError::UdpNotSupported);
         }
 
         // kcptun has no UDP relay on the wire — upstream forces
@@ -2171,7 +2226,10 @@ mod tests {
             ("kcptun", "key=k"),
             (
                 "ech-tls-tunnel",
-                "mode=client;sni=cover.example.com;path=/ws;ech_config=AAAA",
+                // A draft-13 list this client can offer. A placeholder such
+                // as `AAAA` is refused at construction, which is a config
+                // error rather than proof the built-in path was taken.
+                "mode=client;sni=cover.example.com;path=/ws;ech_config=AEH+DQA9AQAgACAREREREREREREREREREREREREREREREREREREREREREQAEAAEAASAOcHVibGljLmV4YW1wbGUAAA==",
             ),
         ] {
             assert!(
@@ -2201,7 +2259,10 @@ mod tests {
                     // assert on the table's verdict rather than the name.
                     assert_eq!(
                         message,
-                        format!("plugin '{name}' is not compiled into this build; rebuild with `--features {}`", disabled_feature.unwrap())
+                        format!(
+                            "plugin '{name}' is not compiled into this build; rebuild with `--features {}`",
+                            disabled_feature.unwrap()
+                        )
                     );
                 }
                 Err(other) => panic!("{name}: unexpected error: {other}"),
@@ -2275,7 +2336,9 @@ mod tests {
                 Err(MeowError::Config(message)) => {
                     assert_eq!(
                         message,
-                        format!("plugin '{name}' is not compiled into this build; rebuild with `--features {feature}`")
+                        format!(
+                            "plugin '{name}' is not compiled into this build; rebuild with `--features {feature}`"
+                        )
                     );
                 }
                 Ok(_) => panic!("{name} must not construct without {feature}"),
@@ -3518,7 +3581,7 @@ mod ss_conn_tests {
     }
 
     struct Pair {
-        client: SsConn<Recorder>,
+        client: SsConn<ProxyClientStream<Recorder>>,
         writes: Arc<Mutex<Vec<usize>>>,
         server: ProxyServerStream<DuplexStream>,
     }
@@ -3916,5 +3979,43 @@ mod ss_conn_tests {
             .await
             .unwrap();
         assert!(banner_exchange(&mut conn, server, None).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn dial_udp_refuses_when_udp_disabled_and_maps_raw_io_errno() {
+        let adapter = ShadowsocksAdapter::new(
+            "ss-no-udp",
+            "127.0.0.1",
+            8388,
+            AEAD.1,
+            AEAD.0,
+            false,
+            None,
+            None,
+            None,
+            Arc::new(crate::dialer::DirectDialer),
+        )
+        .unwrap();
+        let meta = Metadata {
+            host: "1.1.1.1".into(),
+            dst_port: 53,
+            ..Default::default()
+        };
+        assert!(matches!(
+            adapter.dial_udp(&meta).await,
+            Err(MeowError::UdpNotSupported)
+        ));
+
+        const RAW_OS_ERR: i32 = 40;
+        let err = map_ss_udp_err(
+            "ss udp send",
+            shadowsocks::relay::udprelay::proxy_socket::ProxySocketError::IoError(
+                std::io::Error::from_raw_os_error(RAW_OS_ERR),
+            ),
+        );
+        match err {
+            MeowError::Io(e) => assert_eq!(e.raw_os_error(), Some(RAW_OS_ERR)),
+            other => panic!("expected MeowError::Io, got {other:?}"),
+        }
     }
 }

@@ -33,83 +33,109 @@ pub(crate) fn flatten_header_map(map: &HashMap<String, StringOrList>) -> Vec<(St
     pairs
 }
 
-/// `users:` on `type: anytls` — a YAML mapping of username → password
-/// decoded into ORDERED pairs. Collecting pairs instead of a map keeps
-/// duplicate YAML keys visible (a map silently collapses last-wins);
-/// non-string values hard-error on the spot. `null` is absent; anything
-/// that is not a mapping is a shape error.
-fn deser_user_map<'de, D>(deserializer: D) -> Result<Option<Vec<(String, String)>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::{self, MapAccess, Visitor};
-    use std::fmt;
-
-    struct UserMap;
-    impl<'de> Visitor<'de> for UserMap {
-        type Value = Option<Vec<(String, String)>>;
-
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("a mapping of string usernames to string passwords")
-        }
-
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_some<D2: serde::Deserializer<'de>>(
-            self,
-            deserializer: D2,
-        ) -> Result<Self::Value, D2::Error> {
-            deserializer.deserialize_map(self)
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut v = Vec::new();
-            // Keys and values are read as `Value` first: YAML happily
-            // coerces `123: x` or `~: x` scalars; the spec's user table
-            // is string→string, so a non-string key or password is a
-            // hard error, never a coercion.
-            while let Some(key) = map.next_key::<serde_json::Value>()? {
-                let serde_json::Value::String(user) = key else {
-                    return Err(de::Error::custom("users: username must be a string"));
-                };
-                let value = map.next_value::<serde_json::Value>()?;
-                let serde_json::Value::String(password) = value else {
-                    return Err(de::Error::custom(format!(
-                        "users: password for '{user}' must be a string"
-                    )));
-                };
-                v.push((user, password));
-            }
-            Ok(Some(v))
-        }
-    }
-
-    deserializer.deserialize_option(UserMap)
+/// `users:` on a `listeners:` entry — one key, two shapes. `type: anytls`
+/// carries a YAML mapping of username → password; `type: vless` carries a
+/// sequence of `{username, uuid, flow}` entries (mihomo's `VlessOption`
+/// users list). The raw layer captures EITHER shape without judging it —
+/// which shape is legal, and every content rule, is the typed builder's
+/// call (`build_anytls_listener_spec` / `build_vless_listener_spec`).
+///
+/// The mapping arm decodes into ORDERED pairs exactly like the pre-vless
+/// schema did: collecting pairs instead of a map keeps duplicate YAML keys
+/// visible (a map silently collapses last-wins), and non-string keys or
+/// passwords hard-error on the spot — the AnyTLS parse contract is
+/// unchanged. List elements are captured as values through the
+/// [`UnknownYamlValue`] visitor (scalar keys stringify rather than fail)
+/// so a misplaced or malformed list never kills the whole document at
+/// parse time; the vless builder rejects every non-mapping element with
+/// the listener name in scope.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RawListenerUsers {
+    /// `type: anytls` shape — ordered `(username, password)` string pairs.
+    Mapping(Vec<(String, String)>),
+    /// `type: vless` shape — the user entries, captured unparsed.
+    List(Vec<serde_json::Value>),
 }
 
-/// Serialize `users` back as the YAML mapping it was read from —
-/// `Vec<(String, String)>`'s derived form is a *sequence* of pairs
-/// (and `Some([])` would emit `[]`), which `deser_user_map` refuses.
-/// Persisted configs (PUT /configs) must round-trip (F03).
-fn ser_user_map<S>(value: &Option<Vec<(String, String)>>, s: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    match value {
-        None => s.serialize_none(),
-        Some(pairs) => {
-            use serde::ser::SerializeMap;
-            let mut map = s.serialize_map(Some(pairs.len()))?;
-            for (user, password) in pairs {
-                map.serialize_entry(user, password)?;
+impl<'de> Deserialize<'de> for RawListenerUsers {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{self, MapAccess, SeqAccess, Visitor};
+        use std::fmt;
+
+        struct Users;
+        impl<'de> Visitor<'de> for Users {
+            type Value = RawListenerUsers;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(
+                    "a mapping of string usernames to string passwords (`type: anytls`) \
+                     or a list of user entries (`type: vless`)",
+                )
             }
-            map.end()
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut v = Vec::new();
+                // Keys and values are read as `Value` first: YAML happily
+                // coerces `123: x` or `~: x` scalars; the anytls user table
+                // is string→string, so a non-string key or password is a
+                // hard error, never a coercion.
+                while let Some(key) = map.next_key::<serde_json::Value>()? {
+                    let serde_json::Value::String(user) = key else {
+                        return Err(de::Error::custom("users: username must be a string"));
+                    };
+                    let value = map.next_value::<serde_json::Value>()?;
+                    let serde_json::Value::String(password) = value else {
+                        return Err(de::Error::custom(format!(
+                            "users: password for '{user}' must be a string"
+                        )));
+                    };
+                    v.push((user, password));
+                }
+                Ok(RawListenerUsers::Mapping(v))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut v = Vec::new();
+                while let Some(element) = seq.next_element::<UnknownYamlValue>()? {
+                    v.push(element.0);
+                }
+                Ok(RawListenerUsers::List(v))
+            }
+        }
+
+        deserializer.deserialize_any(Users)
+    }
+}
+
+/// Serialize `users` back in the shape it was read: the anytls mapping as
+/// a mapping (`Vec<(String, String)>`'s derived form would be a *sequence*
+/// of pairs, which the mapping reader refuses), the vless list as a
+/// sequence. Persisted configs (PUT /configs) must round-trip (F03).
+impl Serialize for RawListenerUsers {
+    fn serialize<S>(&self, s: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Mapping(pairs) => {
+                use serde::ser::SerializeMap;
+                let mut map = s.serialize_map(Some(pairs.len()))?;
+                for (user, password) in pairs {
+                    map.serialize_entry(user, password)?;
+                }
+                map.end()
+            }
+            Self::List(elements) => {
+                use serde::ser::SerializeSeq;
+                let mut seq = s.serialize_seq(Some(elements.len()))?;
+                for element in elements {
+                    seq.serialize_element(element)?;
+                }
+                seq.end()
+            }
         }
     }
 }
@@ -257,16 +283,53 @@ impl<'de> Deserialize<'de> for UnknownYamlValue {
     where
         D: serde::Deserializer<'de>,
     {
-        deserializer.deserialize_any(UnknownValueVisitor).map(Self)
+        deserializer
+            .deserialize_any(UnknownValueVisitor::<false>)
+            .map(Self)
     }
 }
 
-struct UnknownValueVisitor;
+/// Captured YAML for listener fields whose schema has no floating-point
+/// value. JSON cannot represent `.nan`/`.inf`, so accepting them through
+/// [`UnknownYamlValue`] would rewrite them to null and make malformed
+/// numeric fields indistinguishable from an explicit null default.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(transparent)]
+pub struct FiniteYamlValue(pub serde_json::Value);
+
+impl<'de> Deserialize<'de> for FiniteYamlValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer
+            .deserialize_any(UnknownValueVisitor::<true>)
+            .map(Self)
+    }
+}
+
+struct CapturedYamlValue<const REJECT_NONFINITE: bool>(serde_json::Value);
+
+impl<'de, const REJECT_NONFINITE: bool> Deserialize<'de> for CapturedYamlValue<REJECT_NONFINITE> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer
+            .deserialize_any(UnknownValueVisitor::<REJECT_NONFINITE>)
+            .map(Self)
+    }
+}
+
+struct UnknownValueVisitor<const REJECT_NONFINITE: bool>;
 
 // Scalar visits mirror `serde_json::Value`'s own visitor so a captured
-// subtree keeps identical values — ints narrow through `Number`, a
-// non-finite float becomes `Null`.
-impl<'de> serde::de::Visitor<'de> for UnknownValueVisitor {
+// subtree keeps identical values — ints narrow through `Number`. The
+// strict mode rejects non-finite floats instead of lossily reading them
+// as `Null`.
+impl<'de, const REJECT_NONFINITE: bool> serde::de::Visitor<'de>
+    for UnknownValueVisitor<REJECT_NONFINITE>
+{
     type Value = serde_json::Value;
 
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -296,6 +359,11 @@ impl<'de> serde::de::Visitor<'de> for UnknownValueVisitor {
     }
 
     fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        if REJECT_NONFINITE && !v.is_finite() {
+            return Err(E::custom(
+                "non-finite YAML number (.nan/.inf) is not valid here",
+            ));
+        }
         Ok(serde_json::Number::from_f64(v)
             .map_or(serde_json::Value::Null, serde_json::Value::Number))
     }
@@ -317,19 +385,19 @@ impl<'de> serde::de::Visitor<'de> for UnknownValueVisitor {
     }
 
     fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        UnknownYamlValue::deserialize(d).map(|w| w.0)
+        CapturedYamlValue::<REJECT_NONFINITE>::deserialize(d).map(|w| w.0)
     }
 
     fn visit_newtype_struct<D: serde::Deserializer<'de>>(
         self,
         d: D,
     ) -> Result<Self::Value, D::Error> {
-        UnknownYamlValue::deserialize(d).map(|w| w.0)
+        CapturedYamlValue::<REJECT_NONFINITE>::deserialize(d).map(|w| w.0)
     }
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut items = Vec::new();
-        while let Some(v) = seq.next_element::<UnknownYamlValue>()? {
+        while let Some(v) = seq.next_element::<CapturedYamlValue<REJECT_NONFINITE>>()? {
             items.push(v.0);
         }
         Ok(serde_json::Value::Array(items))
@@ -338,7 +406,10 @@ impl<'de> serde::de::Visitor<'de> for UnknownValueVisitor {
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut out = serde_json::Map::new();
         while let Some(k) = map.next_key::<ScalarKey>()? {
-            out.insert(k.0, map.next_value::<UnknownYamlValue>()?.0);
+            out.insert(
+                k.0,
+                map.next_value::<CapturedYamlValue<REJECT_NONFINITE>>()?.0,
+            );
         }
         Ok(serde_json::Value::Object(out))
     }
@@ -864,21 +935,24 @@ pub struct RawConfig {
     /// section. Referenced from `rules:` via `SUB-RULE,<name>`.
     pub sub_rules: Option<HashMap<String, Vec<String>>>,
     pub subscriptions: Option<Vec<RawSubscription>>,
-    /// Opt-in strict parsing (issue #533): when `true`, a defect in
-    /// *operator-authored* content — a `proxies:`/`proxy-groups:`/`rules:`
-    /// item, a `proxy-providers:`/`rule-providers:` definition, a
-    /// `file:`/`inline:` provider payload, a dangling `use:`/`RULE-SET`
-    /// reference — is a hard config error instead of a warn-and-skip.
-    /// Group members/`use:` names that don't resolve, entries shadowing
-    /// built-in adapter names, and malformed `dialer-proxy` values are
-    /// also promoted. Remote payload bytes are third-party content the
-    /// config's editor cannot repair: a defect there degrades to
-    /// registered-empty + background retry (transient fetch failures
-    /// already did) instead of failing the config — the feed's operator
-    /// must not hold a daemon-wide kill switch. `use:`/`RULE-SET` still
-    /// resolve an empty-registered provider. Off by default because it
-    /// rejects real-world mihomo subscriptions that mix in node types
-    /// meow-rs does not support.
+    /// Strict parsing control. Since issue #1062 the rule-admission half is
+    /// strict unless this key is explicitly `false`: malformed
+    /// `rules:`/`sub-rules:` items, unknown rule types/providers, dead or
+    /// match-all domain payloads, and malformed local `file:`/`inline:`
+    /// rule-provider entries are hard config errors by default. `strict:
+    /// false` restores the historical warn-and-skip behavior for those
+    /// ordinary rule defects.
+    ///
+    /// `strict: true` remains the broader opt-in from issue #533: it also
+    /// promotes defects in `proxies:`/`proxy-groups:` items, provider
+    /// definitions, dangling `use:` references, shadowing entries, malformed
+    /// `dialer-proxy` values, and related operator-authored non-rule
+    /// sections. Remote payload bytes remain third-party content even under
+    /// `true`: a defect there degrades to registered-empty + background
+    /// retry instead of failing the config. `use:`/`RULE-SET` still resolve
+    /// an empty-registered provider. The broad non-rule promotion is off by
+    /// default because it rejects real-world mihomo subscriptions that mix
+    /// in node types meow-rs does not support.
     pub strict: Option<bool>,
     /// mihomo semantics (meow-openwrt): a real TPROXY inbound, TCP and
     /// IPv4 UDP, rules owned by the deployer (OpenWrt front-end).
@@ -1382,17 +1456,15 @@ pub struct RawListener {
     pub file_descriptor: Option<serde_json::Value>,
 
     // ── anytls-listener fields (only meaningful when `type: anytls`) ──
-    /// `users:` — username → password map, decoded as ordered pairs so
-    /// duplicate YAML keys stay detectable instead of collapsing into a
-    /// map's last-wins. `None`/empty/`{}` all mean "authenticate
-    /// nothing" per the spec (warn once, still serve). Serialized back
-    /// as a mapping so persisted configs round-trip.
-    #[serde(
-        default,
-        deserialize_with = "deser_user_map",
-        serialize_with = "ser_user_map"
-    )]
-    pub users: Option<Vec<(String, String)>>,
+    /// `users:` — one key, two shapes: username → password mapping on
+    /// `type: anytls` (ordered pairs, so duplicate YAML keys stay
+    /// detectable instead of collapsing into a map's last-wins), a list
+    /// of `{username, uuid, flow}` entries on `type: vless`. `None`/
+    /// empty/`{}` all mean "authenticate nothing" on anytls (warn once,
+    /// still serve); vless requires a non-empty list. Serializes back in
+    /// the shape it was read so persisted configs round-trip.
+    #[serde(default)]
+    pub users: Option<RawListenerUsers>,
     /// `certificate` / `private-key` — each is an inline PEM block or a
     /// filesystem path; mixing the two forms is a build error.
     /// `private_key` above is shared with `type: wireguard`.
@@ -1414,6 +1486,21 @@ pub struct RawListener {
     /// its enabled state: `true` warns redundant, `false` hard-errors
     /// (remove the entry instead).
     pub enable: Option<bool>,
+
+    // ── vless-listener fields (only meaningful when `type: vless`) ──
+    /// `decryption` — the inbound VLESS encryption selector. Absent,
+    /// `""` and `none` are equivalent (no encryption — the only mode
+    /// meow serves); any other value hard-errors in the typed builder.
+    pub decryption: Option<String>,
+    /// `alpn` — the standard-TLS outer ALPN list. Captured as a value so
+    /// a non-list shape errors in the typed builder with the listener
+    /// name in scope rather than failing the whole document at parse.
+    pub alpn: Option<FiniteYamlValue>,
+    /// `reality-config` — the nested REALITY server block (mihomo's
+    /// inbound spelling; `reality-opts` is the outbound one). Captured
+    /// raw so shape/unknown-key errors carry the listener name; mutually
+    /// exclusive with the flat certificate pair in the typed builder.
+    pub reality_config: Option<FiniteYamlValue>,
 
     // ── upstream sub-options not yet supported by meow-rs ──
     // Captured as opaque `Value`s so their mere presence can be warned about
@@ -1533,6 +1620,30 @@ pub struct RawDns {
     /// If true, `nameserver-policy` also applies to `direct-nameserver`
     /// lookups (mihomo `direct-nameserver-follow-policy`, default false).
     pub direct_nameserver_follow_policy: Option<bool>,
+    /// mihomo `respect-rules`: dial every nameserver entry that carries no
+    /// explicit `?proxy=`/`#PROXY` tag through the tunnel's rule engine.
+    ///
+    /// The rules are matched against the **upstream DNS server** (its address
+    /// and port, `metadata.type = inner`), not the queried domain — the same
+    /// decision mihomo's `DNSDialer` makes. An entry whose tag names a proxy
+    /// keeps that proxy; `proxy-server-nameserver` and `direct-nameserver` are
+    /// never rule-routed (they are the bootstrap path that would otherwise
+    /// recurse).
+    ///
+    /// Hostname nameserver URLs are resolved **per dial** through the
+    /// `default-nameserver` bootstrap resolver (mihomo's `defaultResolver`
+    /// parity — every list shares its DNS view), keeping `Host` for domain
+    /// rules while filling the address for IP/GEOIP rules; a resolution
+    /// failure aborts the dial before the rule scan. The bootstrap resolver
+    /// is dual-stack regardless of the `ipv6` flag (DNS-infrastructure
+    /// connectivity invariant). Because resolution happens at dial time —
+    /// when meow's own listener may already be the system resolver — there
+    /// is deliberately no system-DNS fallback: a rule-routed hostname
+    /// upstream with an empty `default-nameserver` fails validation at load
+    /// (mihomo hard-requires default-nameserver for any `dns.enable`).
+    /// `proxy-server-nameserver` is a different view —
+    /// it exists for *node* hostnames — and is deliberately not used here.
+    pub respect_rules: Option<bool>,
     pub fake_ip_filter: Option<Vec<String>>,
     /// If false, the hosts trie lookup is skipped entirely at query time.
     pub use_hosts: Option<bool>,

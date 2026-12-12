@@ -62,6 +62,19 @@ named dial error at 16 hops instead.
 The cached file is the offline fallback: startup always fetches first and
 writes the cache; the file is read only when that fetch fails.
 
+HTTPS fetches (this provider URL, rule-provider URLs, subscriptions,
+geodata, and `external-ui-url`) verify the server certificate against the
+bundled Mozilla roots plus the OS trust store and check the hostname
+(matching mihomo). A private CA that `curl`/`openssl` trusts is therefore
+trusted for these downloads by default. Set `MEOW_HTTP_SYSTEM_CA=false`
+(exact, case-sensitive) to restore Mozilla-only. Unset or `true` keeps
+Mozilla + native; any other value warns once and falls back to that
+default. Native anchors the process can see include Windows CryptoAPI,
+macOS Keychain, and Linux `/etc/ssl/certs` via OpenSSL discovery.
+Restart to pick up an env or trust-store change. Hostname and chain
+checks stay on; there is no `skip-cert-verify` for these downloads, and
+outbound proxy TLS is unchanged.
+
 A `subscription-userinfo` header on the response (plan traffic and expiry)
 is reported as the provider's `subscriptionInfo` in
 [`GET /providers/proxies`](../reference/rest-api#providers) and kept in
@@ -148,6 +161,15 @@ rule-providers:
 `interval > 0` on an inline provider is rejected (nothing to refresh) — the
 provider fails to load with a warning, and `RULE-SET` entries referencing it
 warn-and-skip; under `strict: true` it is a hard config error.
+
+::: warning Local payloads are strict-checked by default
+Entries inside a `type: inline` or `type: file` rule-provider payload are
+operator-authored configuration, so a malformed entry is a hard load-time error when
+`strict` is omitted — the same strict-by-default admission as `rules:` (spell
+`strict: false` for the lenient behavior). `type: http` provider payloads are acquired
+data and keep the broad warn-and-skip default instead. A `RULE-SET` entry referencing
+a provider the document does not define is always an admission error under omission.
+
 
 **Proxy providers** with a non-zero `interval` refresh on a background
 timer — `http` refetches the URL (updating the `path:` cache), `file`

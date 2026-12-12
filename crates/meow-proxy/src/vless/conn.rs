@@ -11,7 +11,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use meow_common::{MeowError, ProxyConn, ProxyPacketConn, Result};
 use meow_transport::Stream;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -84,7 +84,7 @@ impl VlessConn {
     /// Like [`Self::new`], but defers the request header to the first
     /// write so a wrapping Vision layer can pad it together with the first
     /// payload (xray expects the request inside the first Vision record).
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     pub async fn new_deferred(
         stream: Box<dyn Stream>,
         uuid_bytes: &[u8; 16],
@@ -138,7 +138,7 @@ impl VlessConn {
     /// Deferred variant of `Self::new_mux` for Vision: the Mux request
     /// header rides inside the first Vision record together with the first
     /// Mux.Cool frame (xray expects the request inside the first record).
-    #[cfg(feature = "mux")]
+    #[cfg(all(feature = "mux", feature = "vless-vision"))]
     pub async fn new_mux_deferred(
         stream: Box<dyn Stream>,
         uuid_bytes: &[u8; 16],
@@ -354,10 +354,16 @@ impl ProxyConn for VlessConn {}
 /// frame prefix on the wire and the peer parses the next frame's header as
 /// payload — so an incomplete write poisons the conn and every later op
 /// fails fast (issue #514).
+struct VlessUdpWriter {
+    stream: tokio::io::WriteHalf<Box<dyn Stream>>,
+    frame: Vec<u8>,
+}
+
 pub struct VlessPacketConn {
     reader: tokio::sync::Mutex<VlessUdpReader>,
-    writer: tokio::sync::Mutex<tokio::io::WriteHalf<Box<dyn Stream>>>,
+    writer: tokio::sync::Mutex<VlessUdpWriter>,
     poisoned: std::sync::atomic::AtomicBool,
+    delegated: bool,
 }
 
 /// Cancel-safe UDP reader.  The response header, the per-datagram length
@@ -512,12 +518,14 @@ impl VlessUdpReader {
         if packet_len > buf.len() {
             // The oversized payload was fully drained into the internal
             // buffer, so the stream framing stays aligned for the next
-            // read — surface the error only after the drain.
+            // read — surface the error only after the drain, and as the
+            // matchable variant so the caller can drop just this packet
+            // instead of retiring the conn.
             self.reset_datagram();
-            return Err(MeowError::Proxy(format!(
-                "vless: UDP packet ({packet_len} bytes) exceeds read buffer ({} bytes)",
-                buf.len()
-            )));
+            return Err(MeowError::UdpPacketTooLarge {
+                packet_len,
+                buffer_len: buf.len(),
+            });
         }
         buf[..packet_len].copy_from_slice(&self.payload);
         self.reset_datagram();
@@ -555,17 +563,26 @@ impl VlessPacketConn {
                 dst_port,
             ),
         };
+        let delegated = matches!(addr, VlessAddr::Domain(_));
         let (reader, writer) = tokio::io::split(stream);
         Ok(Self {
             reader: tokio::sync::Mutex::new(VlessUdpReader::new(reader, bound)),
-            writer: tokio::sync::Mutex::new(writer),
+            writer: tokio::sync::Mutex::new(VlessUdpWriter {
+                stream: writer,
+                frame: Vec::new(),
+            }),
             poisoned: std::sync::atomic::AtomicBool::new(false),
+            delegated,
         })
     }
 }
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for VlessPacketConn {
+    fn udp_target_is_delegated(&self) -> bool {
+        self.delegated
+    }
+
     /// Write a UDP packet as `u16_be(len) + data`.
     async fn write_packet(&self, buf: &[u8], _addr: &std::net::SocketAddr) -> Result<usize> {
         crate::check_not_desynced(&self.poisoned)?;
@@ -578,15 +595,19 @@ impl ProxyPacketConn for VlessPacketConn {
                 buf.len()
             )));
         }
-        let mut writer = self.writer.lock().await;
+        let mut writer_guard = self.writer.lock().await;
         // Re-check after the lock: a write parked behind one cancelled
         // mid-frame must not append after the torn frame.
         crate::check_not_desynced(&self.poisoned)?;
-        let mut frame = BytesMut::with_capacity(2 + buf.len());
-        frame.put_u16(buf.len() as u16);
-        frame.put_slice(buf);
+        let VlessUdpWriter {
+            stream: writer,
+            frame,
+        } = &mut *writer_guard;
+        frame.clear();
+        frame.extend_from_slice(&(buf.len() as u16).to_be_bytes());
+        frame.extend_from_slice(buf);
         let mut guard = crate::PoisonOnIncomplete::new(&self.poisoned);
-        writer.write_all(&frame).await.map_err(MeowError::Io)?;
+        writer.write_all(frame).await.map_err(MeowError::Io)?;
         // Fully buffered once `write_all` returns; a cancelled `flush`
         // cannot tear framing, so it runs unguarded.
         guard.complete = true;
@@ -624,19 +645,19 @@ impl ProxyPacketConn for VlessPacketConn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     use std::pin::Pin;
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     use std::task::{Context, Poll};
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     struct ChunkedStream {
         inner: tokio::io::DuplexStream,
         max_write: usize,
     }
 
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     impl AsyncRead for ChunkedStream {
         fn poll_read(
             self: Pin<&mut Self>,
@@ -647,7 +668,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     impl AsyncWrite for ChunkedStream {
         fn poll_write(
             self: Pin<&mut Self>,
@@ -738,7 +759,7 @@ mod tests {
         assert_eq!(&hdr[1..17], &TEST_UUID, "uuid must match");
     }
 
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     #[tokio::test]
     async fn deferred_header_handles_one_byte_partial_writes() {
         let (client, mut server) = duplex(1024);
@@ -768,7 +789,7 @@ mod tests {
         assert_eq!(response, [b'!']);
     }
 
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     #[tokio::test]
     async fn deferred_header_is_flushed_before_server_first_read() {
         let (client, mut server) = duplex(1024);

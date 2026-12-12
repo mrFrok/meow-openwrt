@@ -221,7 +221,10 @@ const TROJAN_NODE_KEYS: &[&str] = &[
     "password",
     "sni",
     "skip-cert-verify",
+    "network",
+    "ws-opts",
     "udp",
+    "ech-opts",
     "smux",
     "mux",
 ];
@@ -258,6 +261,7 @@ const HTTP_NODE_KEYS: &[&str] = &[
     "username",
     "password",
     "headers",
+    "ech-opts",
 ];
 
 const SOCKS5_NODE_KEYS: &[&str] = &[
@@ -268,6 +272,7 @@ const SOCKS5_NODE_KEYS: &[&str] = &[
     "username",
     "password",
     "udp",
+    "ech-opts",
 ];
 
 const DIRECT_NODE_KEYS: &[&str] = &["connect-timeout", "dns"];
@@ -422,8 +427,32 @@ const VMESS_NODE_KEYS: &[&str] = &[
     "network",
     "client-fingerprint",
     "ws-opts",
+    "ech-opts",
     "smux",
     "mux",
+];
+
+const MASQUE_NODE_KEYS: &[&str] = &[
+    "server",
+    "port",
+    "private-key",
+    "public-key",
+    "ip",
+    "ipv6",
+    "mtu",
+    "udp",
+    "network",
+    "sni",
+    "ip-stack",
+    "congestion-controller",
+    "bbr-profile",
+    "handshake-timeout",
+    "remote-dns-resolve",
+    "dns",
+    "uri",
+    "skip-cert-verify",
+    "name-cert-verify",
+    "cwnd",
 ];
 
 /// The known-key inventory for a `proxies:` entry's `type`, or `None`
@@ -445,6 +474,7 @@ fn known_node_keys(proxy_type: &str) -> Option<&'static [&'static str]> {
         "vmess" => VMESS_NODE_KEYS,
         "snell" => SNELL_NODE_KEYS,
         "wireguard" | "WireGuard" => WIREGUARD_NODE_KEYS,
+        "masque" => MASQUE_NODE_KEYS,
         _ => return None,
     };
     Some(per_type)
@@ -671,5 +701,42 @@ pub(crate) fn validate_and_warn(raw: &crate::raw::RawConfig) {
     }
     for sub in raw.subscriptions.as_deref().unwrap_or(&[]) {
         warn_extra(&format!("subscription '{}'", sub.name), &sub.extra);
+    }
+}
+
+#[cfg(test)]
+mod masque_validation_tests {
+    use super::*;
+
+    #[test]
+    fn known_node_keys_covers_masque() {
+        let keys = known_node_keys("masque").expect("masque must be in known_node_keys");
+        for expected in [
+            "server",
+            "port",
+            "private-key",
+            "public-key",
+            "ip",
+            "ipv6",
+            "mtu",
+            "udp",
+            "network",
+            "sni",
+            "ip-stack",
+            "congestion-controller",
+            "bbr-profile",
+            "handshake-timeout",
+            "remote-dns-resolve",
+            "dns",
+            "uri",
+            "skip-cert-verify",
+            "name-cert-verify",
+            "cwnd",
+        ] {
+            assert!(
+                keys.contains(&expected),
+                "MASQUE_NODE_KEYS missing '{expected}'"
+            );
+        }
     }
 }

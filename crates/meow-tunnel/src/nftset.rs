@@ -220,8 +220,12 @@ pub fn needs_core(route: &RouteTable, mode: TunnelMode, domain: &str, ip: IpAddr
 
 /// The `dns.nftset` answer hook: verdict over the tunnel's live rules, then
 /// one acked netlink add per new or half-expired element.
+///
+/// Holds a `Weak<TunnelInner>` rather than a strong `Tunnel` so installing the
+/// process-global answer hook cannot pin the entire tunnel alive after the
+/// embedder drops it.
 pub struct NftsetHook {
-    tunnel: Tunnel,
+    tunnel: std::sync::Weak<crate::tunnel::TunnelInner>,
     cfg: NftsetConfig,
     state: Mutex<HookState>,
 }
@@ -275,9 +279,9 @@ fn permanent(e: &std::io::Error) -> bool {
 }
 
 impl NftsetHook {
-    pub fn new(tunnel: Tunnel, cfg: NftsetConfig) -> Self {
+    pub fn new(tunnel: &Tunnel, cfg: NftsetConfig) -> Self {
         Self {
-            tunnel,
+            tunnel: Arc::downgrade(tunnel.inner()),
             cfg,
             state: Mutex::new(HookState {
                 #[cfg(target_os = "linux")]
@@ -341,8 +345,11 @@ impl meow_dns::answer_hook::AnswerHook for NftsetHook {
                 return;
             }
         }
-        let route = self.tunnel.route_snapshot();
-        if !needs_core(&route, self.tunnel.mode(), domain, ip) {
+        let Some(inner) = self.tunnel.upgrade() else {
+            return;
+        };
+        let route = inner.route();
+        if !needs_core(&route, *inner.mode.read(), domain, ip) {
             return;
         }
         let mut st = self
@@ -469,14 +476,13 @@ pub fn install(tunnel: &Tunnel, cfg: Option<NftsetConfig>) {
     }
     #[cfg(target_os = "linux")]
     meow_dns::answer_hook::install(cfg.map(|cfg| {
-        Arc::new(NftsetHook::new(tunnel.clone(), cfg)) as Arc<dyn meow_dns::answer_hook::AnswerHook>
+        Arc::new(NftsetHook::new(tunnel, cfg)) as Arc<dyn meow_dns::answer_hook::AnswerHook>
     }));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::match_engine::DomainIndex;
     use crate::rule_ir::CompiledRuleSet;
     use meow_rules::parser::parse_rule;
     use smol_str::SmolStr;
@@ -505,7 +511,6 @@ mod tests {
         let rule_stats = crate::rule_stats::RuleStats::new(rules.len());
         RouteTable {
             rules: Arc::new(rules),
-            domain_index: Arc::new(DomainIndex::empty()),
             compiled_rules: Arc::new(CompiledRuleSet::empty()),
             proxies: Arc::new(proxies),
             dialer_registry: meow_proxy::dialer::ProxyRegistry::default(),
@@ -656,5 +661,30 @@ mod tests {
         // proxy, and the verdict assumes core either way.
         let t = route_from_rules(vec![Box::new(sub), match_direct], HashMap::new());
         assert!(needs_core(&t, TunnelMode::Rule, "a.example.com", ip));
+    }
+
+    #[test]
+    fn nftset_hook_does_not_pin_tunnel_alive() {
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec!["127.0.0.1:53".parse().unwrap()],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            false,
+        ));
+        let tunnel = Tunnel::new(resolver);
+        let weak = Arc::downgrade(tunnel.inner());
+        let cfg = NftsetConfig {
+            ipv4: None,
+            ipv6: None,
+            timeout: Duration::from_secs(60),
+        };
+        let _hook = NftsetHook::new(&tunnel, cfg);
+        drop(tunnel);
+        assert!(
+            weak.upgrade().is_none(),
+            "NftsetHook must hold Weak<TunnelInner> so dropping Tunnel frees it"
+        );
     }
 }

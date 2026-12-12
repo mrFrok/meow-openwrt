@@ -43,7 +43,10 @@ fn node_with_ip(ip_line: &str, extra: &str) -> HashMap<String, serde_json::Value
     .unwrap()
 }
 
-#[cfg(not(feature = "wireguard"))]
+#[cfg(all(
+    not(feature = "wireguard"),
+    not(all(feature = "wireguard-kernel", target_os = "linux"))
+))]
 #[test]
 fn disabled_protocol_fails_node_parsing() {
     for spelling in ["wireguard", "WireGuard"] {

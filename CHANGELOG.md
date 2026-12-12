@@ -8,6 +8,170 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-11
+
+### Fixed
+
+- `/connections` reports the sniffed hostname in `metadata.sniffHost` for tracked TCP flows.
+
+- The TCP sniffer now recognizes both TLS SNI and HTTP Host when their
+  configured port lists overlap. Within the sniff window it also recognizes
+  ClientHellos spanning TLS records and HTTP Host headers arriving in later reads.
+
+- AnyTLS no longer logs peer disconnects (`ConnectionReset`,
+  `ConnectionAborted`, `BrokenPipe`, or session close on writer/heartbeat
+  paths) as `ERROR`; they are logged at `debug` while still closing the
+  session as before.
+
+- Non-empty unreachable domain payloads in `rules:` and `sub-rules:` (such as
+  raw non-ASCII domain strings) now warn and load when `strict` is omitted,
+  instead of failing config validation by default. Malformed rules, unknown
+  rule types or `RULE-SET` references, and empty domain payloads remain hard
+  errors unless `strict: false` is set, and `strict: true` still rejects dead
+  domain payloads. (#1143)
+
+- Proxy providers now advance `updatedAt` (and update the HTTP provider cache
+  file `mtime`) after a successful refresh whose payload is unchanged, while
+  still skipping node re-parsing and adapter rebuilds. (#1142)
+
+- `url-test` groups used as a `dialer-proxy` front hop now apply `tolerance` to
+  a target's current carrier, switching when another alive, unblocked member
+  beats it by more than `tolerance` instead of pinning the carrier
+  unconditionally while alive and unblocked. (#1135)
+
+## [0.31.0] - 2026-12-10
+
+### Added
+
+- `--pin-routing-mark` (Linux) keeps the configured `routing-mark` fixed
+  until exit, as meow's managed tproxy rules already do, for deployments whose
+  own firewall rules exempt that mark. A reload that would change it is
+  refused until restart.
+
+- Accept `system` and `system://` DNS upstreams, including the legacy
+  `dhcp://system` spelling. Hosts can supply the OS network’s recursive server
+  list. System queries use normal DNS over UDP with TCP retry on truncation.
+
+- `dns.respect-rules` — mihomo's key, now honoured: every nameserver entry
+  without an explicit `?proxy=`/`#PROXY` tag dials through the tunnel's rule
+  engine, with the rules matched against the upstream DNS server itself
+  (`metadata.type = inner`), exactly as mihomo's `DNSDialer` does.
+  `proxy-server-nameserver` is required (mihomo parity) and is the resolver
+  that keeps a rule-routed DNS dial from re-entering itself; the node policy,
+  `proxy-server-nameserver`, and `direct-nameserver` are themselves never
+  rule-routed. An explicit tag still wins; hostname
+  upstreams are resolved per dial through the `default-nameserver` bootstrap resolver (dual-stack regardless of `ipv6`; a hostname upstream with an empty `default-nameserver` fails validation at load — no system-DNS fallback, since dial-time resolution could re-enter meow's own listener), keeping
+  the name for `DOMAIN` rules while the address feeds `IP-CIDR`/`GEOIP`; a
+  UDP upstream keeps its UDP associate (a hostname target rides the adapter's
+  write target) instead of silently being re-framed as TCP, and `NETWORK`
+  rules match the upstream transport. The resolver holds a forwarding cell that the
+  application fills with a weak-handle dialer *after* the route swap, so
+  rule/proxy edits apply per dial while a dial landing mid-commit fails closed
+  instead of reading the old rule table.
+- Proxy-provider payloads that are not YAML are retried as share-link
+  lists: the body is base64-decoded when needed and each line is parsed as
+  `ss://`, `vmess://`, `vless://`, `trojan://`, `hysteria2://`/`hy2://` or
+  `anytls://`. Airports key their response format on the request's
+  `User-Agent`, so a config setting `global-ua: "mihomo"` used to end up
+  with an empty provider on feeds that answer with links; mihomo reaches
+  the same nodes through `convert.ConvertsV2Ray`. Unsupported schemes and
+  malformed lines are skipped with a warning, and a body with no usable
+  link keeps the provider's last-good generation.
+
+- `proxy-providers.*.override` now applies mihomo's `OverrideSchema` field
+  set instead of only `dialer-proxy`: `additional-prefix`,
+  `additional-suffix`, `udp`, `tfo`, `mptcp`, `skip-cert-verify`,
+  `up`/`down`, `name-cert-verify`, `interface-name`, `ip-version` and
+  `routing-mark` are written into every member's mapping after the name
+  filters and before parsing, so airport configs that prefix node names or
+  force `skip-cert-verify` behave as they do on mihomo. `udp-over-tcp`,
+  `proxy-name` and `override-expr` still warn and skip, and a wrongly-typed
+  value fails the provider build.
+
+- Internal HTTPS downloads (proxy/rule providers, subscriptions, geodata,
+  external UI) now trust Mozilla roots plus native CAs already installed
+  for the meow process, matching mihomo's default SystemCertPool. Set
+  `MEOW_HTTP_SYSTEM_CA=false` (exact, case-sensitive) to restore
+  Mozilla-only. Unset or `true` keeps the default; any other value warns
+  once and falls back to Mozilla + native. Hostname and chain verification
+  stay on; outbound proxy TLS is unchanged. (#1031)
+
+### Changed
+
+- Unversioned `client-fingerprint` values `safari`, `ios` and `edge` also lead with `X25519MLKEM768`. `safari16`, `ios14` and `edge85` keep the historical lists. `android` stays the OkHttp parrot. `random` draws only chrome, safari, ios and firefox, so every draw offers the hybrid group. shadow-tls v2 still strips it afterwards. REALITY's own ClientHello encoder is unchanged: the hybrid share there is still `support-x25519mlkem768`.
+- `client-fingerprint: chrome` and `firefox` offer `X25519MLKEM768` ahead of the classical groups. `chrome120` and `firefox120` keep the historical lists. shadow-tls v2 still removes the hybrid group after the profile is chosen, including `random`, and keeps the rest of that profile's group list.
+- REALITY `support-x25519mlkem768` now defaults to on when the key is omitted or null. Current Xray servers divert a hello that lacks the hybrid share; set `false` for a server that rejects it. A non-boolean value stays off.
+- restls and jls ClientHellos offer `X25519MLKEM768` ahead of X25519, P-256 and P-384. A peer that selects the hybrid group completes it; a peer that only knows the classical groups still selects one of those shares. HelloRetryRequest is still rejected.
+- Cloudflare WARP WireGuard cannot set a custom pre-shared key, so that path stays pure X25519. `type: masque` is the WARP outbound whose QUIC session key is BoringSSL's default hybrid group; the P-256 key there is only the client certificate.
+- Completed BoringSSL and REALITY handshakes log the negotiated group name (`kex`) at debug, so a classical group is visible without a packet capture. QUIC does not: quiche keeps BoringSSL's default groups but does not expose the negotiated name.
+- Inbound VLESS `reality-config.require-x25519mlkem768` (default `false`) admits only a usable X25519MLKEM768 share when set. Other hellos, including a valid classical REALITY client, are cover-relayed instead of completing a session.
+- VLESS `reality-opts.mldsa65-verify` checks the server's ML-DSA-65 handshake signature. Absent, the REALITY HMAC check is unchanged. Present, a missing or mismatched signature fails the handshake. Share links copy `pqv` into this field; a `pqv` on a non-REALITY link is rejected instead of being dropped.
+
+- **Breaking:** omitted `strict` now uses strict admission for operator-authored routing policy. Malformed or unknown `rules:` entries, unresolved `RULE-SET` references (including nested/logic uses), defective dead-domain or accidental match-all domain payloads, strict-checked `sub-rules:` defects, and malformed local `file:`/`inline:` rule-provider entries now fail config validation instead of being silently skipped. Set `strict: false` explicitly to retain the previous lenient rule behavior. This split does not broaden default strictness for proxies, DNS, provider definitions, remote HTTP payloads/caches, subscriptions, or subscription-contributed rules; `strict: true` keeps its existing broader opt-in meaning. `PUT /configs?force=true` may still degrade unrelated defects, but it no longer persists a candidate whose rules violate the policy that candidate declares, and rejected reloads leave the committed document and live routing untouched. Rule diagnostics now name the source, original one-based item number, quoted item, provider/file, and underlying reason. (#1062)
+
+### Fixed
+
+- `ech-opts.enable: true` no longer falls back to a cleartext ClientHello. A DNS miss keeps the node loaded and fails its dials; an inline list with no HPKE suite this client can offer is rejected, including a server's `retry_configs`. Trojan, VMess, HTTP and SOCKS5 TLS honor the option. REALITY still ignores it, because that handshake's SNI is a public cover name.
+
+- Direct UDP and `system` DNS queries now keep the socket factory selected
+  for the UDP exchange when a truncated response triggers a TCP retry.
+
+- Resolve cold proxy server hostnames through applicable unproxied DNS
+  upstreams before falling back to system DNS during a DNS-via-proxy dial.
+- SOCKS5 and TUN UDP now route by hostname without a local DNS lookup when
+  a rule matches by name and the outbound can carry it. Reached IP rules
+  still resolve, and DIRECT resolves at dial time. Literal retries keep the
+  selected group member and also handle refusals from `dialer-proxy`.
+  SOCKS5 UDP honors static `hosts:` address overrides, restores the admitted
+  FakeIP in replies, and uses the request hostname when a name-bound reply
+  supplies only a wildcard source.
+
+- Accept quoted decimal outbound proxy ports in static nodes and providers, with separate diagnostics for missing, invalid, and out-of-range values.
+
+- Use the requested destination port when the vendored `meow-anytls`
+  server reuses a cached DNS address: entries key on the bare hostname
+  but carry the populating lookup's port, so a same-host request at a
+  different destination port used to dial that first lookup's port.
+  This is the vendored-server path only (embedded test fixtures and
+  downstream `meow-anytls` crate consumers) — meow's production AnyTLS
+  inbound terminates in the listener and resolves through the tunnel,
+  so its behavior is unchanged. (#1058)
+
+- TUN UDP flows admitted before an outbound reset are cancelled even if their tasks have not started.
+- SOCKS5 UDP replies from the address a fake-IP destination resolved to
+  carry that fake IP as their source again, as in mihomo, so clients with a
+  connected UDP socket accept them.
+- SOCKS5 UDP outbound resets cancel pending DNS, route selection and dials for already admitted destinations.
+- AnyTLS outbound sessions are exclusively checked out per concurrent
+  stream (matching anytls-go/mihomo/sing-anytls). Concurrent streams
+  each use their own TLS session; a healthy session still returns to
+  idle for sequential reuse and skips the handshake. Dropping a
+  checkout closes that session; off-runtime Drop and aborted idle
+  cleanup still close the transport; `close().await` returns only
+  after the session is idle again. (#1015)
+
+- Internal HTTP downloads share their connect deadline with the outbound
+  dial, so an unresponsive address leaves time to try later candidates.
+
+- `proxy-providers.*.filter` / `exclude-filter` and the group-level fields
+  of the same name now compile with `fancy-regex`, which supports the
+  look-around assertions mihomo accepts. A config using the common airport
+  idiom `^(?!.*(剩余流量|到期|官网))` used to fail its provider build — the
+  provider and every group depending on it then vanished from the runtime
+  registry while the rules still pointed at them, so the traffic fell
+  through to `MATCH`/DIRECT. Plain patterns keep the linear-time `regex`
+  path; an evaluation-time backtracking failure is logged and treated as a
+  non-match.
+
+- `authentication: [""]` no longer fails the whole config. The stock mihomo
+  template leaves the field as a placeholder to fill in when a password is
+  set, and mihomo accepts the empty entry; the ADR-0002 Class A rule read it
+  as a missing-colon typo and rejected the config at load, which surfaced in
+  the app as a failed first sync with an empty profile list. An entry that is
+  empty after trimming is now skipped — it carries no credential, so the
+  result equals an empty list. A non-empty entry without a colon is still a
+  hard error.
+
 ## [0.30.0] - 2026-11-26
 
 ### Added

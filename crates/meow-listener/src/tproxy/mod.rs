@@ -8,8 +8,8 @@ use meow_common::{
     with_dial_timeout, ConnType, InboundRouteOverride, Metadata, Network, TcpKeepaliveConfig,
 };
 use meow_tunnel::{
-    copy_bidirectional_buf_tracked_splice_idle, proxy_conn_tcp_view, tcp_view, MatchedRule,
-    ResolvedTarget, Tunnel, UsingProxy, RELAY_BUF_SIZE,
+    no_write_bytes_view, proxy_conn_tcp_view, proxy_conn_write_bytes_view, tcp_view, MatchedRule,
+    RelayOptions, ResolvedTarget, Tunnel, UsingProxy, RELAY_BUF_SIZE,
 };
 use std::collections::HashSet;
 use std::future::Future;
@@ -59,13 +59,25 @@ pub struct TProxyListener {
     route_override: Option<InboundRouteOverride>,
 }
 
+/// Abort the UDP multiplexer if the TCP listener frame exits or is
+/// cancelled; otherwise the detached spawn would outlive its listener.
+#[cfg(target_os = "linux")]
+struct AbortUdpTaskOnDrop(tokio::task::AbortHandle);
+
+#[cfg(target_os = "linux")]
+impl Drop for AbortUdpTaskOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Fallible setup artifacts held on the listener between
 /// [`TProxyListener::prepare`] and [`TProxyListener::run_on`]. `Drop` on
 /// the firewall guard tears the rules down.
 struct Prepared {
     /// Address the setup was performed against — `run_on` rejects the
     /// served socket if it resolves to a different address, so firewall
-    /// rules and the transparent UDP socket can't silently land on a
+    /// rules and the transparent UDP socket(s) can't silently land on a
     /// different port than the TCP listener.
     bound_addr: SocketAddr,
     firewall: Option<FirewallGuard>,
@@ -73,9 +85,10 @@ struct Prepared {
     /// self-target half of [`is_safe_orig_dst`]; `None` keeps the
     /// conservative same-port rule (interface enumeration unavailable).
     local_addrs: Option<Arc<HashSet<IpAddr>>>,
-    /// Bound `IP_TRANSPARENT` UDP socket (Linux `udp: true` only).
+    /// Bound transparent UDP ingress socket(s) (Linux `udp: true` only).
+    /// The family fan-out is atomic at prepare time.
     #[cfg(target_os = "linux")]
-    udp_socket: Option<tokio::net::UdpSocket>,
+    udp_ingresses: Option<udp::UdpIngresses>,
 }
 
 impl TProxyListener {
@@ -284,13 +297,16 @@ impl TProxyListener {
             None
         };
 
-        // #564: opt-in Linux UDP TPROXY datagram path on the same bound
-        // port. Both invariants are re-enforced here even though config
-        // parsing already rejects `udp` + managed firewall and non-IPv4
-        // binds — programmatic constructors get the same contract.
+        // #564/#1017: opt-in Linux UDP TPROXY datagram path on the same
+        // bound port. Both invariants are re-enforced here even though
+        // config parsing already rejects `udp` + managed firewall and the
+        // unsupported IPv6 listen shapes — programmatic constructors get
+        // the same contract. Binding is atomic: when `[::]` needs both
+        // families and one fails, the other socket is dropped with the
+        // error return rather than publishing a half-dual-stack listener.
         #[cfg(target_os = "linux")]
-        let udp_socket = if self.udp {
-            let sock = udp::bind_transparent(bound_addr).map_err(
+        let udp_ingresses = if self.udp {
+            let sockets = udp::bind_transparent(bound_addr).map_err(
                 |e| -> Box<dyn std::error::Error + Send + Sync> {
                     format!(
                         "tproxy `udp` transparent socket on {bound_addr} failed \
@@ -299,7 +315,7 @@ impl TProxyListener {
                     .into()
                 },
             )?;
-            Some(sock)
+            Some(sockets)
         } else {
             None
         };
@@ -324,7 +340,7 @@ impl TProxyListener {
             firewall,
             local_addrs,
             #[cfg(target_os = "linux")]
-            udp_socket,
+            udp_ingresses,
         });
         Ok(self)
     }
@@ -349,7 +365,7 @@ impl TProxyListener {
         if prepared.bound_addr != bound_addr {
             return Err(format!(
                 "TProxyListener::prepare ran against {} but run_on serves {} — \
-                 firewall rules/UDP socket would bind the wrong port",
+                 firewall rules/UDP socket(s) would bind the wrong port",
                 prepared.bound_addr, bound_addr
             )
             .into());
@@ -359,7 +375,9 @@ impl TProxyListener {
         let local_addrs = prepared.local_addrs;
 
         #[cfg(target_os = "linux")]
-        if let Some(udp_socket) = prepared.udp_socket {
+        let mut _udp_task = None;
+        #[cfg(target_os = "linux")]
+        if let Some(udp_ingresses) = prepared.udp_ingresses {
             let udp_tunnel = self.tunnel.clone();
             let udp_timeout = self.udp_timeout;
             let udp_max = self.max_connections;
@@ -367,12 +385,14 @@ impl TProxyListener {
             let udp_port = bound_addr.port();
             let udp_addrs = local_addrs.clone();
             let udp_override = self.route_override.clone();
-            // `run_udp` retries socket errors internally and only ends
-            // via abort — there is no error return to surface here.
-            tokio::spawn(async move {
+            // `run_udp` retries socket errors internally and only ends via
+            // abort. Keep an abort handle scoped to this frame so both
+            // ingress sockets and their reply dispatcher die with the TCP
+            // listener instead of becoming a detached task.
+            let task = tokio::spawn(async move {
                 udp::run_udp(
                     udp_tunnel,
-                    udp_socket,
+                    udp_ingresses,
                     udp_timeout,
                     udp_max,
                     udp_name,
@@ -382,6 +402,7 @@ impl TProxyListener {
                 )
                 .await;
             });
+            _udp_task = Some(AbortUdpTaskOnDrop(task.abort_handle()));
             info!(
                 "TProxy listener '{}': UDP TPROXY active on {} (external rules \
                  must steer LAN datagrams here — see docs/tproxy-gateway.md)",
@@ -449,9 +470,9 @@ impl TProxyListener {
                 // First thing on the accepted socket — before orig-dest
                 // recovery, sniffer peek, or relay, and in the accept loop
                 // itself rather than the spawned task (matching mixed and
-                // shadowsocks) — so a dead peer is reaped even if the conn
-                // stalls before its task is ever polled.
-                crate::keepalive::apply(&stream, tcp_keepalive, &name);
+                // shadowsocks) — so nodelay covers the first bytes and a dead
+                // peer is reaped even before its task is ever polled.
+                crate::tcp_posture::apply(&stream, tcp_keepalive, &name);
                 async move {
                     if let Err(e) = handle_tproxy_conn(
                         tunnel,
@@ -665,7 +686,7 @@ pub fn bind_tcp(addr: SocketAddr, transparent: bool) -> std::io::Result<TcpListe
 fn local_addr_snapshot(bound: SocketAddr) -> Option<HashSet<IpAddr>> {
     #[cfg(unix)]
     {
-        if let Some(addrs) = local_interface_addrs() {
+        if let Some(addrs) = crate::local_interface_addrs() {
             return Some(addrs);
         }
         warn!(
@@ -687,52 +708,6 @@ fn local_addr_snapshot(bound: SocketAddr) -> Option<HashSet<IpAddr>> {
         addrs.insert(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
         Some(addrs)
     }
-}
-
-/// The unix `getifaddrs(3)` walk behind [`local_addr_snapshot`]. Every
-/// `AF_INET`/`AF_INET6` interface address — including loopbacks — goes
-/// into the set.
-#[cfg(unix)]
-fn local_interface_addrs() -> Option<HashSet<IpAddr>> {
-    use std::net::{Ipv4Addr, Ipv6Addr};
-    let mut addrs = HashSet::new();
-    // SAFETY: `getifaddrs` fills `ifaddrs` on success; the list is walked
-    // only within this scope and released by `freeifaddrs` before return.
-    unsafe {
-        let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut ifaddrs) != 0 {
-            return None;
-        }
-        let mut cur = ifaddrs;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            if !ifa.ifa_addr.is_null() {
-                match (*ifa.ifa_addr).sa_family as i32 {
-                    libc::AF_INET => {
-                        // `s_addr`'s memory bytes are network order — same
-                        // convention `orig_dest.rs` uses for
-                        // `SO_ORIGINAL_DST`.
-                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                        addrs.insert(IpAddr::V4(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr))));
-                    }
-                    libc::AF_INET6 => {
-                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                        addrs.insert(IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr)));
-                    }
-                    _ => {}
-                }
-            }
-            cur = ifa.ifa_next;
-        }
-        libc::freeifaddrs(ifaddrs);
-    }
-    // An empty table would silently weaken the wildcard self check to
-    // "nothing is self" — treat it as an enumeration failure instead
-    // (loopback always exists, so this is unreachable in practice).
-    if addrs.is_empty() {
-        return None;
-    }
-    Some(addrs)
 }
 
 /// Whether a kernel-recovered `orig_dst` is a plausible client
@@ -859,27 +834,19 @@ async fn handle_tproxy_flow(
     }
 
     // Recover hostname:
-    // 1. SnifferRuntime (TLS SNI or HTTP Host) — replaces the old enable_sni path
-    // 2. Fall back to DNS snooping reverse lookup (IP → domain from recent DNS queries)
+    // 1. Pre-fill DNS snooping reverse lookup (IP → domain from recent DNS queries)
+    // 2. SnifferRuntime (TLS SNI or HTTP Host) — respects `override-destination`
+    //    without unconditionally clobbering the snooped/FakeIP domain.
+    if let Some(domain) = tunnel
+        .resolver()
+        .reverse_lookup(orig_dst.ip())
+        .filter(|d| meow_common::is_valid_host(d))
+    {
+        metadata.host = domain;
+    }
     if let Some(rt) = sniffer.as_deref() {
         rt.sniff(&stream, &mut metadata).await;
     }
-
-    let mut hostname = metadata.sniff_host.clone();
-    if hostname.is_empty() {
-        // A snooped name that is not a hostname is not used (issue #734);
-        // the flow keeps its IP literal.
-        if let Some(domain) = tunnel
-            .resolver()
-            .reverse_lookup(orig_dst.ip())
-            .filter(|d| meow_common::is_valid_host(d))
-        {
-            hostname = domain;
-        }
-    }
-
-    // Prefer sniff_host for display but fall back to DNS-snooped hostname.
-    metadata.host = hostname;
 
     debug!(
         "TProxy {} -> {} (host: {})",
@@ -948,25 +915,29 @@ async fn handle_tproxy_flow(
                 Ok(mut remote) => {
                     let up = Arc::clone(_guard.counters());
                     let dn = Arc::clone(_guard.counters());
-                    match copy_bidirectional_buf_tracked_splice_idle(
-                        &mut stream,
-                        &mut *remote,
-                        &mut relay_buf_up,
-                        &mut relay_buf_dn,
-                        (tcp_view, proxy_conn_tcp_view),
-                        |n| {
-                            inner
-                                .stats
-                                .record_upload(&up, n as meow_common::atomic::Int);
-                        },
-                        |n| {
-                            inner
-                                .stats
-                                .record_download(&dn, n as meow_common::atomic::Int);
-                        },
-                        inner.tcp_idle_timeout(),
-                    )
-                    .await
+                    match RelayOptions::new()
+                        .with_tcp_views(tcp_view, proxy_conn_tcp_view)
+                        .with_write_bytes_views(no_write_bytes_view, proxy_conn_write_bytes_view)
+                        .with_callbacks(
+                            |n| {
+                                inner
+                                    .stats
+                                    .record_upload(&up, n as meow_common::atomic::Int);
+                            },
+                            |n| {
+                                inner
+                                    .stats
+                                    .record_download(&dn, n as meow_common::atomic::Int);
+                            },
+                        )
+                        .with_idle_timeout(inner.tcp_idle_timeout())
+                        .run(
+                            &mut stream,
+                            &mut *remote,
+                            &mut relay_buf_up,
+                            &mut relay_buf_dn,
+                        )
+                        .await
                     {
                         Ok((up, down)) => {
                             debug!("TProxy relay closed: up={up} down={down}");

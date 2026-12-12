@@ -7,8 +7,13 @@
 //! - [`encryption`] — VLESS post-quantum Encryption (`mlkem768x25519plus`, behind `vless-encryption`)
 
 pub(crate) mod conn;
+pub(crate) mod encryption_format;
+#[cfg(all(test, feature = "vless-vision"))]
+pub(crate) mod golden;
 pub(crate) mod header;
 
+#[cfg(feature = "vless-vision")]
+pub(crate) mod request;
 #[cfg(feature = "vless-vision")]
 pub(crate) mod vision;
 
@@ -20,3 +25,16 @@ pub(crate) use header::{addr_from_metadata, Cmd};
 
 #[cfg(feature = "vless-vision")]
 pub(crate) use vision::VisionConn;
+
+/// Narrow inbound protocol surface for the Vision server side: the bounded
+/// request decoder, the constant response header, and the server padding
+/// codec.  Everything the VLESS listener wave needs — and nothing more.
+#[cfg(feature = "vless-vision")]
+pub mod inbound {
+    pub use super::header::{VlessAddr, RESPONSE_HEADER as VLESS_RESPONSE_HEADER};
+    pub use super::request::{
+        read_vless_request, VlessRequest, VlessRequestCommand, VlessRequestError,
+        XTLS_RPRX_VISION_FLOW,
+    };
+    pub use super::vision::server::{VisionServerConn, VisionServerMode};
+}

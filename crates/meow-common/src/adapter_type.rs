@@ -25,6 +25,11 @@ pub enum AdapterType {
     TrustTunnel,
     Anytls,
     Snell,
+    /// Cloudflare WARP MASQUE outbound (issue #1043): cf-connect-ip inner
+    /// IP packets as QUIC DATAGRAM payloads, behind meow-proxy's `masque`
+    /// feature. The variant exists unconditionally so a feature-off build
+    /// can still classify the node type (#1047 build-gap diagnostics).
+    Masque,
     /// Built-in nop adapter (`PASS`) — a matched rule is skipped silently
     /// by the match loop (upstream `C.Pass`).
     Pass,
@@ -43,6 +48,10 @@ pub enum AdapterType {
     /// flow's DNS payload from the kernel's own resolver; the nominal
     /// destination is never contacted.
     Dns,
+    /// Neutral type tag for a static leaf whose declared transport cannot be
+    /// determined safely (unknown/missing `type`, or a `direct` node whose
+    /// parse failure must not read as a transparent relay hop).
+    Unavailable,
 }
 
 impl fmt::Display for AdapterType {
@@ -67,11 +76,13 @@ impl fmt::Display for AdapterType {
             AdapterType::TrustTunnel => write!(f, "TrustTunnel"),
             AdapterType::Anytls => write!(f, "AnyTLS"),
             AdapterType::Snell => write!(f, "Snell"),
+            AdapterType::Masque => write!(f, "Masque"),
             AdapterType::Pass => write!(f, "Pass"),
             AdapterType::PassRule => write!(f, "PassRule"),
             AdapterType::Compatible => write!(f, "Compatible"),
             AdapterType::Rematch => write!(f, "Rematch"),
             AdapterType::Dns => write!(f, "Dns"),
+            AdapterType::Unavailable => write!(f, "Unavailable"),
         }
     }
 }

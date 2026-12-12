@@ -332,6 +332,10 @@ impl PolicyRoutes {
         mut wanted: Vec<Rule>,
         check_port_selector: bool,
     ) -> io::Result<Self> {
+        // Open netlink BEFORE claiming `RULES_OWNER`: if `Netlink::open()`
+        // fails (e.g. missing CAP_NET_ADMIN), a live earlier `PolicyRoutes`
+        // must retain ownership so its `Drop` still cleans up kernel rules.
+        let mut nl = Netlink::open()?;
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         RULES_OWNER.store(generation, Ordering::Relaxed);
         let mut this = Self {
@@ -339,7 +343,6 @@ impl PolicyRoutes {
             rules: Vec::new(),
             routes: Vec::new(),
         };
-        let mut nl = Netlink::open()?;
         nl.purge_rules()?;
         // Replace, not create: a previous generation's device may still
         // hold the table's default route while it tears down.

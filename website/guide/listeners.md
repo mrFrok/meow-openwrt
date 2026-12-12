@@ -48,12 +48,12 @@ listeners:
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `name` | string | ✓ | — | Unique; appears in logs, the API, and `IN-NAME` rules |
-| `type` | string | ✓ | — | `mixed` · `http` · `socks5` · `tproxy` · `redir` · `shadowsocks` · `anytls` |
+| `type` | string | ✓ | — | `mixed` · `http` · `socks5` · `tproxy` · `redir` · `shadowsocks` · `anytls` · `vless` |
 | `port` | u16 | | — | Unique across listeners; omit or `0` to let the OS assign an ephemeral port |
-| `listen` | string | | per type | Bind IP literal, or `host:port` (e.g. `127.0.0.1:0`); `anytls` also accepts a comma-separated list of them |
+| `listen` | string | | per type | Bind IP literal, or `host:port` (e.g. `127.0.0.1:0`); `anytls` and `vless` also accept a comma-separated list of them |
 | `tproxy-sni` | bool | | global | (tproxy) deprecated SNI shorthand — prefer [`sniffer`](./sniffer) |
 | `firewall` | bool | | `true` | (tproxy) `false` = external firewall management — no nft/pfctl calls, no cleanup; see [Transparent Proxy](./transparent-proxy) |
-| `udp` | bool | | `false` | (tproxy, Linux/IPv4 only) UDP TPROXY on the same port; requires `firewall: false`; see [Transparent Proxy](./transparent-proxy) |
+| `udp` | bool | | `false` | (tproxy, Linux only) UDP TPROXY on the same port; IPv4 or unscoped, non-link-local IPv6 `listen` (`::` covers both families); requires `firewall: false`; see [Transparent Proxy](./transparent-proxy) |
 | `udp-timeout` | secs | | `60` | (tproxy) UDP flow idle timeout; `0` is an error |
 | `transparent` | bool | | `false` | (tproxy, Linux only) real TCP TPROXY — the accepted socket's local address is the original destination; requires `firewall: false` |
 | `max-connections` | usize | | global | Per-listener concurrency cap; `0` = unlimited |
@@ -129,6 +129,60 @@ own OS-assigned port.
   are rejected rather than silently ignored. See
   [docs/specs/listener-anytls.md](https://github.com/meow-rs/meow-rs/blob/main/docs/specs/listener-anytls.md)
   for the full contract.
+- **`vless`** — VLESS server inbound for XTLS `xtls-rprx-vision` clients.
+  The outer transport is either standard TLS 1.3 (`certificate` +
+  `private-key`, optional `alpn`) or REALITY (`reality-config`). TCP uses
+  Vision padding with independent raw-passthrough switching; UDP is XUDP
+  inside the same connection. There is no plaintext, fallback-chain,
+  WebSocket/gRPC, generic Mux.Cool TCP, or VLESS-Encryption server mode.
+  Behind the `listener-vless` cargo feature (`full`, not `minimal`); a build
+  without it fails `-t`/startup rather than silently skipping the port.
+
+  ```yaml
+  listeners:
+    - name: vision-in
+      type: vless
+      listen: "0.0.0.0,::"       # multi-address entries bind atomically
+      port: 443
+      reality-config:
+        dest: "www.example.com:443"
+        private-key: "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo"  # example only
+        short-id: ["0123456789abcdef"]
+        server-names: ["www.example.com"]
+        # mimic: {}                  # optional; default is dial-first v2 mirroring
+      users:
+        - username: alice          # list form — not username: uuid mapping
+          uuid: "71884bd4-d6a0-4e19-9895-3e1d8b469317"
+          flow: xtls-rprx-vision   # exact; no `-udp443` server suffix
+  ```
+
+  For standard TLS, replace `reality-config` with `certificate` and
+  `private-key` (both file paths or both inline PEM). One security mode is
+  required and the two modes are mutually exclusive. Wrong UUIDs close
+  without a response or target dial; unauthenticated REALITY-looking or
+  ordinary TLS traffic is transparently relayed to the fixed cover `dest`.
+  `reality-config.require-x25519mlkem768: true` also cover-relays a hello that
+  has no usable X25519MLKEM768 share, including an otherwise valid classical
+  REALITY client. The default is off, so older clients still complete.
+  REALITY v2 defaults to `mimic.mode: dial-first`: accepting a connection may
+  start one bounded cover-target dial before the ClientHello is complete, and
+  authenticated compatible connections reuse that connection to mirror the
+  target handshake-record envelope. Mirroring waits out a bounded quiet
+  window before committing — an idle-gap budget, not a correctness guarantee
+  — which is the designed per-connection setup cost of shape capture (a
+  ~15 ms floor by default on low-latency paths);
+  `quiescence-min-ms`/`quiescence-max-ms` tune only its bounds, and the
+  validated 5 ms floor is a target-specific canary setting rather than a
+  general recommendation. Set `mimic.mode: off` and restart to keep
+  the v1 behavior in which authenticated clients never dial `dest`; there is
+  no automatic v2-to-v1 downgrade, and `off` is not shape-equivalent to
+  mihomo's REALITY, which still mirrors target record lengths. The authenticated username is available to `IN-USER`, and `IN-TYPE,VLESS`
+  matches the inbound alongside `IN-NAME`, `IN-PORT`, or a listener
+  `proxy:`/`rule:` override. See
+  [docs/specs/listener-vless.md](https://github.com/meow-rs/meow-rs/blob/main/docs/specs/listener-vless.md)
+  and the [migration guide](https://github.com/meow-rs/meow-rs/blob/main/docs/migration-from-go-mihomo.md#vless-vision-server-inbound-listeners-type-vless)
+  for traps such as `reality-config` versus `reality-opts`, empty short IDs,
+  `target`/`xver`, and GlobalID.
 - **`tun:`** (top-level, not in this array) — L3 TUN inbound. On Windows this is a
   Wintun adapter and is the transparent-proxy path. See [Transparent Proxy](./transparent-proxy).
 
@@ -155,7 +209,7 @@ Three rule types let you route based on *where a connection came in*:
 
 - `IN-PORT` — the listener port.
 - `IN-NAME` — the listener `name`.
-- `IN-TYPE` — `HTTP` / `HTTPS` / `SOCKS5` / `TPROXY` / `INNER` / `ANYTLS`.
+- `IN-TYPE` — `HTTP` / `HTTPS` / `SOCKS5` / `TPROXY` / `INNER` / `ANYTLS` / `VLESS`.
 
 ```yaml
 rules:

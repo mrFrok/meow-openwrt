@@ -43,9 +43,10 @@ use bytes::{Buf, Bytes};
 use meow_common::{ConnType, Metadata, Network};
 use meow_tunnel::TunnelInner;
 use meow_wgstack::{
-    enlarge_recv_buffer, enlarge_send_buffer, reset_scratch, BridgedEndpoint, ChannelDevice,
-    StreamEvent, TcpIo, WgStream, POLL_BURST, POLL_TX_BYTES_BUDGET, TCP_READ_QUEUE, TCP_SOCKET_BUF,
-    TCP_WRITE_QUEUE, TX_DRAIN_BUDGET, WG_TIMER_INTERVAL, WIRE_DRAIN_BUDGET,
+    alloc_tcp_buffers, enlarge_recv_buffer, enlarge_send_buffer, reset_scratch, BridgedEndpoint,
+    ChannelDevice, SparseSocketBuf, StreamEvent, TcpBufBudget, TcpIo, WgStream, POLL_BURST,
+    POLL_TX_BYTES_BUDGET, TCP_READ_QUEUE, TCP_SOCKET_BUF, TCP_WRITE_QUEUE, TX_DRAIN_BUDGET,
+    WG_TIMER_INTERVAL, WIRE_DRAIN_BUDGET,
 };
 use meow_wireguard::{
     CryptoJob, CryptoPool, SessionHandle, TunnResult, TxCryptoJob, DATA_OVERHEAD_SZ,
@@ -55,15 +56,13 @@ use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpCidr, IpEndpoint, IpListenEndpoint};
-use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
-use tokio::time::{timeout_at, Instant as TokioInstant};
 use tracing::{debug, info, trace, warn};
 
 use super::demux::{Action, PeerTable, Verdict};
 use super::inner_udp::{self, UdpFlow, UdpFlowKey};
 use crate::sniffer::SnifferRuntime;
-use crate::stream_sniff::{sniff_first_payload, STREAM_SNIFF_GATHER_MAX};
+use crate::stream_sniff::sniff_first_payload;
 use crate::wireguard::WireGuardListener;
 
 /// The lazy listen pool's bound: one placeholder socket per
@@ -71,6 +70,12 @@ use crate::wireguard::WireGuardListener;
 /// removes sockets still in `State::Listen` (errata E5 — a socket that
 /// already transitioned is a flow, not a pool member).
 const LISTEN_POOL_CAP: usize = 64;
+
+/// Upper bound on peer-attribution entries retained in `rst_hint` while
+/// multi-pass bursts keep `rx_hold` or `tx_queue` non-empty — prevents an
+/// authenticated peer spraying random stray 4-tuples during a sustained
+/// download from growing `rst_hint` without bound.
+const RST_HINT_CAP: usize = 4096;
 
 /// Bytes drained per `socket.recv` call — the pump's 64 KiB chunk: a
 /// hot flow costs a quarter of the `recv`/`try_send` rounds 16 KiB
@@ -246,6 +251,13 @@ pub(super) struct WgActor {
     outbox: VecDeque<(SocketAddr, Vec<u8>)>,
 
     tcp: HashMap<smoltcp::iface::SocketHandle, TcpFlow>,
+    tcp_buf_budget: TcpBufBudget,
+    /// Demand-paged OS VM backings for live TCP sockets (including listen-pool
+    /// placeholders).
+    ///
+    /// SAFETY: MUST stay declared after `sockets` so Rust drops every
+    /// `smoltcp::socket::tcp::Socket<'static>` before unmapping its slices.
+    tcp_bufs: HashMap<smoltcp::iface::SocketHandle, SparseSocketBuf>,
     tcp_by_tuple: HashMap<InnerTuple, smoltcp::iface::SocketHandle>,
     /// ≥ one `State::Listen` placeholder per demanded `(peer_slot,
     /// dport)` — an entry holds one handle per in-flight same-dport
@@ -402,6 +414,8 @@ impl WgActor {
                 .collect(),
             outbox: VecDeque::new(),
             tcp: HashMap::new(),
+            tcp_buf_budget: TcpBufBudget::new(TCP_SOCKET_BUF),
+            tcp_bufs: HashMap::new(),
             tcp_by_tuple: HashMap::new(),
             listen_pool: HashMap::new(),
             listen_pool_handles: HashSet::new(),
@@ -1066,14 +1080,12 @@ impl WgActor {
             // SYNs in receive order, so the earliest recorded SYN is
             // the one a listener took.
             self.pending_syn.entry(key).or_insert(slot);
-            // Counted *before* the capacity decision: `needed` below
-            // reads the in-flight set, so this SYN must be in it —
-            // which means `at_capacity` counts it too. That errs on
-            // the conservative side: an over-cap SYN still spends an
-            // in-flight slot for the rest of this pass (the second
-            // gate in `post_poll` aborts its accept anyway).
-            self.in_flight_syns.insert(key);
-            if !self.at_capacity() {
+            // Gate `in_flight_syns` on capacity so over-cap SYNs that receive
+            // no listener cannot inflate `in_flight_syns` (blocking UDP or
+            // subsequent passes while `rx_hold` is non-empty). Retransmits of
+            // an already-admitted in-flight tuple stay idempotent.
+            if self.in_flight_syns.contains(&key) || !self.at_capacity() {
+                self.in_flight_syns.insert(key);
                 // One `Listen` placeholder per in-flight same-dport
                 // SYN owned by this peer — a smoltcp listener has no
                 // accept queue, so N same-batch SYNs to one port need
@@ -1093,8 +1105,12 @@ impl WgActor {
         if !claimed {
             // No flow claims this packet — if smoltcp answers with an
             // RST it carries the reversed tuple, which maps back via
-            // this hint to the peer that must encrypt it.
-            self.rst_hint.insert(key, slot);
+            // this hint to the peer that must encrypt it. Bounded by
+            // `RST_HINT_CAP` so sustained traffic plus stray-tuple spray
+            // cannot grow the map without limit while queues stay busy.
+            if self.rst_hint.len() < RST_HINT_CAP || self.rst_hint.contains_key(&key) {
+                self.rst_hint.insert(key, slot);
+            }
         }
         // `push_rx`, not `rx_queue.push_back`: the D3 per-poll ingress
         // bound — overflow stages in `rx_hold`, `poll_stack`'s burst
@@ -1106,10 +1122,9 @@ impl WgActor {
     /// first use. The flow key carries the peer slot, so two peers with
     /// identical inner tuples keep separate sessions and replies.
     fn inner_udp(&mut self, slot: usize, view: &InnerView) {
-        let Some((sport, dport)) = parse_udp_ports(view.l4) else {
+        let Some((sport, dport, payload)) = parse_udp(view.l4) else {
             return;
         };
-        let payload = &view.l4[8..];
         let client = SocketAddr::new(view.src, sport);
         let target = SocketAddr::new(view.dst, dport);
         let key = UdpFlowKey {
@@ -1119,8 +1134,14 @@ impl WgActor {
         };
         if let Some(flow) = self.udp_flows.get_mut(&key) {
             // Full → UDP drop semantics (bounded queue, same as TProxy).
-            let _ = flow.tx.try_send(Bytes::copy_from_slice(payload));
-            return;
+            // Closed → the flow task already exited; evict immediately and
+            // respawn below instead of blackholing until the next sweep.
+            match flow.tx.try_send(Bytes::copy_from_slice(payload)) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.udp_flows.remove(&key);
+                }
+            }
         }
         if self.at_capacity() {
             return; // conn cap counts TCP conns + UDP flows together
@@ -1281,6 +1302,13 @@ impl WgActor {
                 >= self.max_connections
     }
 
+    /// Live-flow capacity check (excluding `in_flight_syns`), used when
+    /// admitting already-accepted flows in `post_poll` so remaining queued
+    /// SYNs in a burst cannot falsely refuse legitimate accepts.
+    fn at_live_capacity(&self) -> bool {
+        self.max_connections > 0 && self.tcp.len() + self.udp_flows.len() >= self.max_connections
+    }
+
     /// Single-demand form of [`Self::ensure_listener_n`] — kept for
     /// tests that assert a placeholder's presence rather than a batch
     /// count (`inner_tcp` always calls the counted form).
@@ -1337,10 +1365,12 @@ impl WgActor {
                 // answer).
                 return false;
             }
-            let mut socket = tcp::Socket::new(
-                tcp::SocketBuffer::new(vec![0; TCP_SOCKET_BUF]),
-                tcp::SocketBuffer::new(vec![0; TCP_SOCKET_BUF]),
-            );
+            let sock_buf = self.tcp_buf_budget.next_buf_size();
+            // SAFETY: `self.sockets` is declared before `self.tcp_bufs`
+            // (dropped first on Drop/unwind), and `remove_tcp_socket` drops the
+            // removed `Socket` before releasing its `SparseSocketBuf`.
+            let (rx_buf, tx_buf, backing) = unsafe { alloc_tcp_buffers(sock_buf) };
+            let mut socket = tcp::Socket::new(rx_buf, tx_buf);
             // TCP_NODELAY — the placeholder is itself the socket a SYN
             // transitions into a conn (smoltcp listeners have no accept
             // queue to swap identities), so the flag carries onto the
@@ -1360,9 +1390,21 @@ impl WgActor {
                 })
                 .is_err()
             {
+                drop(socket);
+                drop(backing);
                 return false;
             }
+            if backing.is_some() {
+                // Pre-allocate map capacity before inserting into `self.sockets`
+                // so `tcp_bufs.insert` below cannot OOM-panic after add.
+                self.tcp_bufs.reserve(1);
+            }
             let handle = self.sockets.add(socket);
+            if let Some(backing) = backing {
+                let prev = self.tcp_bufs.insert(handle, backing);
+                debug_assert!(prev.is_none(), "recycled SocketHandle leaked prior backing");
+            }
+            self.tcp_buf_budget.account_add(sock_buf, sock_buf);
             self.listen_pool_handles.insert(handle);
             self.listen_pool
                 .entry((slot, dport))
@@ -1403,7 +1445,7 @@ impl WgActor {
             // Only a socket still in `Listen` is ours to close — one
             // that already transitioned is a flow owned elsewhere.
             if self.sockets.get::<tcp::Socket>(h).state() == tcp::State::Listen {
-                self.sockets.remove(h);
+                self.remove_tcp_socket(h);
             }
             self.listen_pool_handles.remove(&h);
         }
@@ -1415,7 +1457,11 @@ impl WgActor {
     /// flow sockets with the owning peer recovered from `pending_syn`,
     /// then bury any socket that died with no owner.
     fn post_poll(&mut self) {
-        self.in_flight_syns.clear();
+        // Erase deferred `dead_dying` table entries from the previous pass
+        // BEFORE accepting/refusing `new_flows`: their RSTs already drained on
+        // the previous `drain_device_tx`, and smoltcp may have recycled the
+        // freed socket handle for a new connection in this pass.
+        self.drain_dead_dying();
         // Pool sweep, per handle: a placeholder that took a SYN left
         // `Listen` and is a flow now — drop just that handle; the key
         // itself goes once no socket still listens on it. Removed
@@ -1470,25 +1516,38 @@ impl WgActor {
                 local.addr.into(),
                 local.port,
             );
-            let Some(slot) = self.pending_syn.get(&key).copied() else {
+            let Some(slot) = self.pending_syn.remove(&key) else {
                 // A flow with no recorded owner can't be routed back —
                 // refuse it rather than guess.
                 self.sockets.get_mut::<tcp::Socket>(handle).abort();
                 continue;
             };
+            self.in_flight_syns.remove(&key);
             // Second capacity gate: `inner_tcp`'s `in_flight_syns`
             // only stops *new listener demand* — a SYN to a port whose
             // listener already exists is accepted by smoltcp no matter
             // how full we are. Refuse it here so `max_connections`
             // holds across the whole accept surface (the abort is the
-            // RST refusal §11.2's backpressure test expects).
-            if self.at_capacity() {
+            // RST refusal §11.2's backpressure test expects). Register
+            // in `tcp_by_tuple`/`tcp_dying` so the next-pass RST routes
+            // back to the peer instead of being dropped once `rst_hint`
+            // clears.
+            if self.at_live_capacity() {
+                self.tcp_by_tuple.insert(key, handle);
+                self.tcp_dying.insert(handle, (slot, key));
                 self.sockets.get_mut::<tcp::Socket>(handle).abort();
                 continue;
             }
             self.register_tcp_flow(handle, slot, local, remote);
         }
-        self.pending_syn.clear();
+        // Only clear unaccepted SYN ownership once `rx_queue` and `rx_hold`
+        // are completely drained: if `poll_stack` exited early on TX budget
+        // or `POLL_BURST`, queued SYNs in `rx_hold` still need their owner
+        // on the next poll pass.
+        if self.device.rx_queue.is_empty() && self.device.rx_hold.is_empty() {
+            self.pending_syn.clear();
+            self.in_flight_syns.clear();
+        }
         self.reap_orphaned_sockets();
     }
 
@@ -1500,12 +1559,9 @@ impl WgActor {
     /// RST (the cap-gate abort's refusal) emits on the intervening
     /// poll; without this step every refused accept and every same-poll
     /// teardown orphaned ~512KiB of socket buffers forever.
-    fn reap_orphaned_sockets(&mut self) {
-        // Handles deferred last pass — re-validated because smoltcp
-        // recycles freed slots: a reused handle pointing at a live
-        // socket fails `is_orphan_dead` and is left alone.
-        // Entries deferred last pass: their RST drained on the
-        // intervening `drain_device_tx`, so the tables can go now.
+    /// Erase `tcp_dying` / `tcp_by_tuple` entries whose sockets were removed
+    /// on the previous pass (their final RST has already drained).
+    fn drain_dead_dying(&mut self) {
         for handle in std::mem::take(&mut self.dead_dying) {
             if let Some((_, key)) = self.tcp_dying.remove(&handle) {
                 // Erase only the mapping this dead entry owned: the
@@ -1518,10 +1574,16 @@ impl WgActor {
                 }
             }
         }
+    }
+
+    fn reap_orphaned_sockets(&mut self) {
+        // Idempotent when called from `post_poll` (which already drained
+        // `dead_dying` at entry), and keeps direct callers/tests working.
+        self.drain_dead_dying();
         let pending = std::mem::take(&mut self.pending_close);
         for handle in pending {
             if self.is_orphan_dead(handle) {
-                self.sockets.remove(handle);
+                self.remove_tcp_socket(handle);
                 // The socket dies now but its RST is queued in
                 // `device.tx_queue` and routes via `tcp_dying` in the
                 // `drain_device_tx` that runs right after this pass's
@@ -1834,17 +1896,8 @@ impl WgActor {
             let mut prefix = prefix;
             if let Some(rt) = &sniffer {
                 crate::sniffer::prefill_host(&inner.resolver(), &mut metadata);
-                let deadline = TokioInstant::now() + rt.timeout();
-                let mut chunk = [0u8; 2048];
-                while prefix.len() < STREAM_SNIFF_GATHER_MAX
-                    && crate::sniffer::tls_record_incomplete(&prefix)
-                {
-                    match timeout_at(deadline, stream.read(&mut chunk)).await {
-                        Ok(Ok(n)) if n > 0 => prefix.extend_from_slice(&chunk[..n]),
-                        _ => break,
-                    }
-                }
-                rt.sniff_bytes(&prefix, &mut metadata);
+                rt.sniff_stream(&mut stream, &mut prefix, &mut metadata)
+                    .await;
             }
             // Box as `dyn ProxyConn` so the tunnel's inbound
             // `WriteBytesView` probe (an `Any` downcast) finds the
@@ -1868,8 +1921,18 @@ impl WgActor {
             drop(st); // Dropping `write_rx` closes the writer's channel.
             self.pending_close.push(handle);
         } else if self.sockets.iter().any(|(h, _)| h == handle) {
-            self.sockets.remove(handle);
+            self.remove_tcp_socket(handle);
         }
+    }
+
+    /// Remove a TCP socket from `sockets`, credit its capacity back to
+    /// `tcp_buf_budget`, and drop the `Socket` before releasing any
+    /// demand-paged `SparseSocketBuf` backing it.
+    fn remove_tcp_socket(&mut self, handle: smoltcp::iface::SocketHandle) {
+        let removed = self.sockets.remove(handle);
+        self.tcp_buf_budget.account_removed(&removed);
+        drop(removed);
+        self.tcp_bufs.remove(&handle);
     }
 
     // ── device tx → wire ─────────────────────────────────────────────
@@ -1984,9 +2047,16 @@ impl WgActor {
         // Phase C — serial post-pass in job order.
         self.finish_tx_jobs(jobs, &ctxs, true);
 
-        // RST hints only live for the poll that produced them — a stale
-        // entry could misroute a same-tuple RST of a later packet.
-        self.rst_hint.clear();
+        // Clear RST hints only once all queued ingress/egress has drained:
+        // if an unmatched SYN is still staged in `rx_hold` or its emitted RST
+        // remained in `tx_queue` behind `TX_DRAIN_BUDGET` / `OUTBOX_DATA_CAP`,
+        // the next pass still needs the peer slot to encrypt and route it.
+        if self.device.rx_queue.is_empty()
+            && self.device.rx_hold.is_empty()
+            && self.device.tx_queue.is_empty()
+        {
+            self.rst_hint.clear();
+        }
     }
 
     /// The serial half of `drain_device_tx`: one inner packet through
@@ -2216,6 +2286,11 @@ fn parse_inner(pkt: &[u8], v6: bool) -> Option<InnerView<'_>> {
         if pkt.len() < 40 || pkt[0] >> 4 != 6 {
             return None;
         }
+        let payload_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+        let end = 40usize.checked_add(payload_len)?;
+        if end > pkt.len() {
+            return None;
+        }
         let src = IpAddr::from(<[u8; 16]>::try_from(&pkt[8..24]).ok()?);
         let dst = IpAddr::from(<[u8; 16]>::try_from(&pkt[24..40]).ok()?);
         // Walk extension headers: hop-by-hop (0), routing (43), dest
@@ -2225,10 +2300,16 @@ fn parse_inner(pkt: &[u8], v6: bool) -> Option<InnerView<'_>> {
         for _ in 0..8 {
             match nh {
                 0 | 43 | 60 => {
+                    if off + 2 > end {
+                        return None;
+                    }
                     let ext = pkt.get(off..off + 2)?;
                     nh = ext[0];
                     let len = (usize::from(ext[1]) + 1) * 8;
                     off = off.checked_add(len)?;
+                    if off > end {
+                        return None;
+                    }
                 }
                 44 => return None, // fragment header
                 _ => break,
@@ -2238,7 +2319,7 @@ fn parse_inner(pkt: &[u8], v6: bool) -> Option<InnerView<'_>> {
             src,
             dst,
             proto: nh,
-            l4: pkt.get(off..)?,
+            l4: pkt.get(off..end)?,
         })
     } else {
         if pkt.len() < 20 || pkt[0] >> 4 != 4 {
@@ -2287,14 +2368,20 @@ fn parse_tcp(l4: &[u8]) -> Option<TcpView> {
     })
 }
 
-/// UDP source/dest ports (the payload starts at offset 8).
-fn parse_udp_ports(l4: &[u8]) -> Option<(u16, u16)> {
+/// Parse UDP header ports and clip payload to the declared UDP length field
+/// (rejecting packets whose header length is `< 8` or exceeds `l4.len()`).
+fn parse_udp(l4: &[u8]) -> Option<(u16, u16, &[u8])> {
     if l4.len() < 8 {
+        return None;
+    }
+    let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]]));
+    if udp_len < 8 || udp_len > l4.len() {
         return None;
     }
     Some((
         u16::from_be_bytes([l4[0], l4[1]]),
         u16::from_be_bytes([l4[2], l4[3]]),
+        &l4[8..udp_len],
     ))
 }
 
@@ -3295,6 +3382,7 @@ mod tests {
         // or a v4 nibble in the v6 path drops too.
         let mut v6 = vec![0u8; 48];
         v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&8u16.to_be_bytes());
         v6[6] = 17;
         v6[8] = 0xfd;
         v6[24] = 0xfd;
@@ -3310,6 +3398,7 @@ mod tests {
         // walking — it must not surface as TCP/UDP to the demux.
         let mut deep = vec![0u8; 40 + 9 * 8];
         deep[0] = 0x60;
+        deep[4..6].copy_from_slice(&((9 * 8) as u16).to_be_bytes());
         deep[6] = 0; // hop-by-hop, each 8B header pointing at the next
         for i in 0..9 {
             deep[40 + i * 8] = 0;
@@ -4107,5 +4196,239 @@ mod tests {
                 other => panic!("client must decrypt datagram {i}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn parse_inner_v6_and_parse_udp_enforce_declared_lengths() {
+        // IPv6 packet with trailing padding beyond payload_len must clip l4.
+        let mut v6 = vec![0u8; 40 + 12 + 4];
+        v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&12u16.to_be_bytes());
+        v6[6] = 17; // UDP
+        v6[40..42].copy_from_slice(&1000u16.to_be_bytes());
+        v6[42..44].copy_from_slice(&53u16.to_be_bytes());
+        v6[44..46].copy_from_slice(&10u16.to_be_bytes()); // UDP len = 10 (2B payload)
+        v6[48..52].copy_from_slice(b"hiXX");
+        let view = parse_inner(&v6, true).expect("valid v6 packet");
+        assert_eq!(view.l4.len(), 12);
+        let (sp, dp, payload) = parse_udp(view.l4).expect("valid udp");
+        assert_eq!((sp, dp, payload), (1000, 53, b"hi".as_slice()));
+
+        // IPv6 payload_len exceeding packet length must be rejected.
+        let mut trunc_v6 = v6.clone();
+        trunc_v6[4..6].copy_from_slice(&999u16.to_be_bytes());
+        assert!(parse_inner(&trunc_v6, true).is_none());
+
+        // UDP length < 8 or > l4.len() must be rejected.
+        let mut short_udp = [0u8; 10];
+        short_udp[4..6].copy_from_slice(&7u16.to_be_bytes());
+        assert!(parse_udp(&short_udp).is_none());
+        short_udp[4..6].copy_from_slice(&11u16.to_be_bytes());
+        assert!(parse_udp(&short_udp).is_none());
+    }
+
+    #[tokio::test]
+    async fn post_poll_retains_pending_syn_while_rx_hold_is_non_empty() {
+        let mut actor = test_actor();
+        let key: InnerTuple = (
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            50000,
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            443,
+        );
+        actor.pending_syn.insert(key, 0);
+        actor.in_flight_syns.insert(key);
+        // Simulate a SYN staged in `rx_hold` when `poll_stack` broke early.
+        actor.device.rx_hold.push_back(vec![0x45; 40].into());
+
+        actor.post_poll();
+        assert_eq!(
+            actor.pending_syn.get(&key),
+            Some(&0),
+            "pending_syn must survive post_poll while rx_hold still holds packets"
+        );
+        assert!(actor.in_flight_syns.contains(&key));
+
+        // Once rx_queue and rx_hold are drained, unaccepted entries clear.
+        actor.device.rx_hold.clear();
+        actor.post_poll();
+        assert!(actor.pending_syn.is_empty());
+        assert!(actor.in_flight_syns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn syn_burst_over_cap_admits_up_to_max_connections() {
+        let mut actor = test_actor();
+        actor.max_connections = 3;
+        let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
+
+        // Feed 2*max_connections SYNs in one burst: the first 3 must get
+        // listeners and be admitted, never falsely aborted by over-cap SYNs
+        // inflating `in_flight_syns`.
+        for sport in 41000..41006 {
+            let syn = syn_v4(client, target, sport, 443);
+            feed_tcp(&mut actor, 0, &syn);
+        }
+        assert_eq!(actor.in_flight_syns.len(), 3);
+        poll_once(&mut actor);
+        assert_eq!(
+            actor.tcp.len(),
+            3,
+            "first max_connections SYNs in a burst must be admitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_dying_drains_before_recycled_handle_cap_abort() {
+        let mut actor = test_actor();
+        actor.max_connections = 1;
+        let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
+        let k1: InnerTuple = (client.into(), 42001, target.into(), 443);
+        let k2: InnerTuple = (client.into(), 42002, target.into(), 443);
+
+        // Pass 1: admit k1, then abort so it enters `dead_dying` on reap.
+        feed_tcp(&mut actor, 0, &syn_v4(client, target, 42001, 443));
+        poll_once(&mut actor);
+        let h1 = actor.tcp_by_tuple[&k1];
+        actor.sockets.get_mut::<tcp::Socket>(h1).abort();
+        actor.service_tcp();
+        poll_once(&mut actor);
+        actor.drain_device_tx();
+        assert_eq!(actor.dead_dying, vec![h1]);
+
+        // Pass 2: occupy the 1 live slot with k_live, and allocate a listener
+        // that recycles slot `h1` for k2, then hit the cap gate in `post_poll`.
+        let k_live: InnerTuple = (client.into(), 42000, target.into(), 444);
+        feed_tcp(&mut actor, 0, &syn_v4(client, target, 42000, 444));
+        poll_once(&mut actor);
+        assert_eq!(actor.tcp.len(), 1);
+        assert!(actor.tcp_by_tuple.contains_key(&k_live));
+        assert!(
+            !actor.tcp_by_tuple.contains_key(&k1),
+            "k1 must be erased at the top of post_poll, never leaked"
+        );
+
+        // Feed k2 while at live capacity: even if its listener reuses a handle
+        // previously in `dead_dying`, `post_poll` must keep `k2` in `tcp_dying`
+        // for the next-pass RST rather than deleting it immediately.
+        actor.ensure_listener(0, 443);
+        feed_tcp(&mut actor, 0, &syn_v4(client, target, 42002, 443));
+        poll_once(&mut actor);
+        assert_eq!(actor.tcp.len(), 1);
+        assert!(
+            actor.tcp_dying.values().any(|&(_, k)| k == k2),
+            "cap-refused k2 must remain in tcp_dying until its RST drains"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_buf_budget_caps_inbound_burst_and_reclaims() {
+        let mut actor = test_actor();
+        actor.max_connections = 64;
+        let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
+
+        for i in 0..32u16 {
+            feed_tcp(&mut actor, 0, &syn_v4(client, target, 43000 + i, 443));
+        }
+        poll_once(&mut actor);
+        assert_eq!(actor.tcp.len(), 32);
+        let peak = actor.tcp_buf_budget.live_bytes();
+        assert!(
+            peak < 32 * 2 * TCP_SOCKET_BUF,
+            "32 inbound flows should taper below naive 256 MiB, got {peak}"
+        );
+
+        let handles: Vec<_> = actor.tcp.keys().copied().collect();
+        for h in handles {
+            actor.sockets.get_mut::<tcp::Socket>(h).abort();
+        }
+        actor.service_tcp();
+        poll_once(&mut actor);
+        poll_once(&mut actor);
+        assert!(actor.tcp.is_empty());
+        assert_eq!(actor.tcp_buf_budget.live_bytes(), 0);
+        assert!(actor.tcp_bufs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rst_hint_survives_cross_pass_rx_hold_and_tx_queue_residue() {
+        let mut actor = test_actor_peers(2);
+        let ep_b: SocketAddr = "192.0.2.1:51002".parse().unwrap();
+        actor.table.peers_mut()[1].endpoint = Some(ep_b);
+        actor.max_connections = 1;
+
+        let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
+        // Occupy the single live slot on peer 0.
+        feed_tcp(&mut actor, 0, &syn_v4(client, target, 44000, 443));
+        poll_once(&mut actor);
+        actor.drain_device_tx();
+        assert_eq!(actor.tcp.len(), 1);
+
+        // Feed an over-cap SYN from peer 1, plus keep a synthetic residue in
+        // `rx_hold` so the first `drain_device_tx` runs while ingress is still
+        // pending (modeling a burst that crossed `POLL_BURST` / `TX_DRAIN_BUDGET`).
+        let refused_key: InnerTuple = (client.into(), 44001, target.into(), 8443);
+        let refused_syn = syn_v4(client, target, 44001, 8443);
+        feed_tcp(&mut actor, 1, &refused_syn);
+        assert_eq!(actor.rst_hint.get(&refused_key), Some(&1));
+
+        // Simulate `drain_device_tx` running before `rx_queue` was drained:
+        // `rst_hint` must survive for the subsequent poll that actually emits
+        // the RST.
+        actor.drain_device_tx();
+        assert_eq!(
+            actor.rst_hint.get(&refused_key),
+            Some(&1),
+            "rst_hint must not clear while rx_queue/rx_hold still hold packets"
+        );
+
+        // Now poll so smoltcp emits the RST into `tx_queue`. Saturate the
+        // outbox so the first `drain_device_tx` leaves the RST in `tx_queue`.
+        poll_once(&mut actor);
+        assert!(!actor.device.tx_queue.is_empty());
+        while actor.outbox.len() < OUTBOX_DATA_CAP {
+            actor.outbox.push_back((ep_b, vec![0u8; 4]));
+        }
+        actor.drain_device_tx();
+        assert!(!actor.device.tx_queue.is_empty());
+        assert_eq!(
+            actor.rst_hint.get(&refused_key),
+            Some(&1),
+            "rst_hint must not clear while tx_queue still holds undrained packets"
+        );
+
+        // Free outbox room: the next pass routes the RST to peer 1 and then
+        // clears `rst_hint` once all queues are empty.
+        actor.outbox.clear();
+        actor.drain_device_tx();
+        assert!(actor.device.tx_queue.is_empty());
+        assert!(actor.rst_hint.is_empty());
+        assert!(
+            actor.outbox.iter().any(|(addr, _)| *addr == ep_b),
+            "deferred RST must still route to peer 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn rst_hint_is_bounded_under_stray_spray() {
+        let mut actor = test_actor();
+        actor.max_connections = 1;
+        let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
+        feed_tcp(&mut actor, 0, &syn_v4(client, target, 45000, 443));
+        poll_once(&mut actor);
+
+        // Spray more than RST_HINT_CAP distinct unclaimed 4-tuples without
+        // draining queues: map length must stay capped at RST_HINT_CAP.
+        for i in 0..(RST_HINT_CAP + 128) {
+            let sport = 1024 + (i % 60000) as u16;
+            let dport = 1000 + (i / 60000) as u16;
+            feed_tcp(&mut actor, 0, &syn_v4(client, target, sport, dport));
+        }
+        assert_eq!(actor.rst_hint.len(), RST_HINT_CAP);
     }
 }

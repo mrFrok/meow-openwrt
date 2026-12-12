@@ -41,7 +41,6 @@ proxies:
     reality-opts:
       public-key: <redacted-reality-public-key>
       short-id: <redacted-short-id>
-      support-x25519mlkem768: false
 ```
 
 `/tmp/meow-reality-one.yml` is a local test sample and must not be committed.
@@ -91,8 +90,17 @@ Out of scope:
   32-byte X25519 public key.
 - `short-id`: hex string up to 8 bytes. The decoded value is zero-padded to
   8 bytes.
+- `mldsa65-verify`: optional ML-DSA-65 public key, 1952 bytes, unpadded
+  base64url or standard base64. Share links copy `pqv` here. A `pqv` on a
+  link that is not `security=reality` is a parse error. When the key is
+  set, the leaf's first extension must verify as an ML-DSA-65 signature
+  over `HMAC-SHA512(authKey, ed25519_pub || ClientHello || ServerHello)`;
+  a missing or mismatched signature fails the handshake. When the key is
+  absent, the HMAC-only check is unchanged.
 - `support-x25519mlkem768`: boolean. Offers an X25519MLKEM768 key share (with
-  its own X25519 key) ahead of X25519; Xray REALITY servers >= 26.9.8 require it.
+  its own X25519 key) ahead of X25519. Omitted or null defaults to true;
+  Xray REALITY servers >= 26.9.8 require the share. `false` opts out. A
+  non-boolean value is off.
 
 Config constraints:
 

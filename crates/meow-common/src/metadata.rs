@@ -7,12 +7,33 @@ use std::sync::Arc;
 
 // M2 layout change (ADR-0011 T1/T4/T5):
 //   String fields → SmolStr (inline ≤23 B, heap-backed above that)
-//   Vec<String> geo-IP fields → Vec<SmolStr> (same 24-B struct, cheaper elements)
+//   dead Vec<SmolStr> geo-IP fields → zero-sized EmptyGeoIp JSON markers (-48 B)
 //   Option<String> in_user → Option<SmolStr>
 //   special_proxy/special_rules (2 × SmolStr, 48 B on every flow for a
 //   per-listener feature) → special_route: Option<Arc<InboundRouteOverride>>
 //   (8 B, allocated only where a named listener carries the override)
 // Breaking change permitted per ADR-0009 §"Public-API stability stance".
+
+/// Zero-sized JSON compatibility marker for `sourceGeoIP`/`destinationGeoIP`
+/// on [`Metadata`]: serializes as `[]` for third-party `/connections`
+/// dashboards and accepts any incoming JSON value on deserialize without
+/// occupying space on [`Metadata`] (ADR-0011).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EmptyGeoIp;
+
+impl Serialize for EmptyGeoIp {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        serializer.serialize_seq(Some(0))?.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for EmptyGeoIp {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(Self)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Metadata {
@@ -55,10 +76,12 @@ pub struct Metadata {
         deserialize_with = "dscp_json::deserialize"
     )]
     pub dscp: Option<u8>,
-    #[serde(rename = "sourceGeoIP")]
-    pub src_geo_ip: Vec<SmolStr>,
-    #[serde(rename = "destinationGeoIP")]
-    pub dst_geo_ip: Vec<SmolStr>,
+    #[doc(hidden)]
+    #[serde(rename = "sourceGeoIP", default)]
+    pub src_geo_ip: EmptyGeoIp,
+    #[doc(hidden)]
+    #[serde(rename = "destinationGeoIP", default)]
+    pub dst_geo_ip: EmptyGeoIp,
     #[serde(rename = "sniffHost")]
     pub sniff_host: SmolStr,
     #[serde(rename = "inboundName")]
@@ -231,7 +254,6 @@ impl Metadata {
     pub fn swap_src_dst(&mut self) {
         std::mem::swap(&mut self.src_ip, &mut self.dst_ip);
         std::mem::swap(&mut self.src_port, &mut self.dst_port);
-        std::mem::swap(&mut self.src_geo_ip, &mut self.dst_geo_ip);
     }
 
     /// The listener `proxy:` override this flow carries (upstream
@@ -282,17 +304,12 @@ impl Metadata {
         self.special_route = InboundRouteOverride::new(proxy, rule).map(Arc::new);
     }
 
-    /// A *domain-carrying* UDP association request (`dialer-proxy` inner
-    /// hops, issue #657): `host` set, `dst_ip` absent.
+    /// A *domain-carrying* UDP association request: `host` set, `dst_ip`
+    /// absent. Used by lazy UDP flows and by `dialer-proxy` hops (#657).
     ///
-    /// Listener-facing UDP dispatch always resolves `dst_ip` before calling
-    /// `dial_udp`, so a host-only destination only ever arrives via the
-    /// dialer layer asking the front to bind an association to the *name* —
-    /// the front resolves it with its own (remote-server) view, matching
-    /// where the chained TCP leg landed. An adapter that cannot express a
-    /// domain target on the wire must answer `NotSupported` — never bind a
-    /// conn whose `write_packet` stamps the caller's `SocketAddr` arg,
-    /// since the caller holds no literal for a `Name` target.
+    /// The adapter binds the association to the name so its peer can
+    /// resolve it. An adapter that cannot carry a name must return
+    /// `NotSupported`: the caller has no literal address for writes.
     pub fn domain_udp_target(&self) -> Option<(&SmolStr, u16)> {
         (self.network == Network::Udp && self.dst_ip.is_none() && !self.host.is_empty())
             .then_some((&self.host, self.dst_port))
@@ -314,8 +331,8 @@ impl Default for Metadata {
             process_path: SmolStr::default(),
             uid: None,
             dscp: None,
-            src_geo_ip: Vec::new(),
-            dst_geo_ip: Vec::new(),
+            src_geo_ip: EmptyGeoIp,
+            dst_geo_ip: EmptyGeoIp,
             sniff_host: SmolStr::default(),
             in_name: SmolStr::default(),
             in_port: 0,
@@ -343,36 +360,21 @@ impl fmt::Debug for AddrDisplay<'_> {
 impl PartialEq<&str> for AddrDisplay<'_> {
     fn eq(&self, other: &&str) -> bool {
         use std::fmt::Write;
-        let mut buf = CompactAddrBuf::new();
-        let _ = write!(buf, "{self}");
-        buf.as_str() == *other
+        let mut writer = StrEqWriter(other.as_bytes());
+        write!(writer, "{self}").is_ok() && writer.0.is_empty()
     }
 }
 
-struct CompactAddrBuf {
-    buf: [u8; 64],
-    len: usize,
-}
+/// Zero-allocation `fmt::Write` sink that verifies the formatted bytes match
+/// an expected byte slice prefix-by-prefix with no length cap.
+struct StrEqWriter<'a>(&'a [u8]);
 
-impl CompactAddrBuf {
-    fn new() -> Self {
-        Self {
-            buf: [0u8; 64],
-            len: 0,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
-    }
-}
-
-impl std::fmt::Write for CompactAddrBuf {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let remaining = self.buf.len() - self.len;
-        let to_copy = s.len().min(remaining);
-        self.buf[self.len..self.len + to_copy].copy_from_slice(&s.as_bytes()[..to_copy]);
-        self.len += to_copy;
+impl fmt::Write for StrEqWriter<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let Some(rest) = self.0.strip_prefix(s.as_bytes()) else {
+            return Err(fmt::Error);
+        };
+        self.0 = rest;
         Ok(())
     }
 }
@@ -472,9 +474,9 @@ impl Metadata {
             process_path: self.process_path.clone(),
             uid: self.uid,
             dscp: self.dscp,
-            src_geo_ip: Vec::new(),
-            dst_geo_ip: Vec::new(),
-            sniff_host: SmolStr::default(),
+            src_geo_ip: EmptyGeoIp,
+            dst_geo_ip: EmptyGeoIp,
+            sniff_host: self.sniff_host.clone(),
             in_name: SmolStr::default(),
             in_port: 0,
             in_user: None,
@@ -495,7 +497,7 @@ impl fmt::Display for Metadata {
         if !self.host.is_empty() {
             write!(
                 f,
-                "{}: --> {}:{} ({})",
+                "{} --> {}:{} ({})",
                 self.source_address(),
                 self.host,
                 self.dst_port,
@@ -626,8 +628,6 @@ mod tests {
             dst_ip: Some("203.0.113.7".parse().unwrap()),
             src_port: 12345,
             dst_port: 443,
-            src_geo_ip: vec!["CN".into()],
-            dst_geo_ip: vec!["US".into()],
             host: "example.com".into(),
             process: "curl".into(),
             in_name: "mixed".into(),
@@ -639,8 +639,6 @@ mod tests {
         assert_eq!(m.dst_ip, before.src_ip);
         assert_eq!(m.src_port, before.dst_port);
         assert_eq!(m.dst_port, before.src_port);
-        assert_eq!(m.src_geo_ip, before.dst_geo_ip);
-        assert_eq!(m.dst_geo_ip, before.src_geo_ip);
         // Everything else is untouched.
         assert_eq!(m.host, before.host);
         assert_eq!(m.sniff_host, before.sniff_host);
@@ -837,5 +835,31 @@ mod tests {
         let mut m = Metadata::default();
         m.set_rematch_name("stage1");
         assert_eq!(m.pure().rematch_name(), "stage1");
+    }
+
+    #[test]
+    fn addr_display_eq_handles_long_hosts_without_truncation() {
+        let long_host = format!("{}.example.com", "a".repeat(80));
+        let m = Metadata {
+            host: long_host.clone().into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let expected = format!("{long_host}:443");
+        let wrong_port = format!("{long_host}:444");
+        assert!(m.remote_address() == expected.as_str());
+        assert!(m.remote_address() != wrong_port.as_str());
+    }
+
+    #[test]
+    fn metadata_display_has_no_extra_colon() {
+        let m = Metadata {
+            src_ip: Some("127.0.0.1".parse().unwrap()),
+            src_port: 1234,
+            host: "example.com".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(m.to_string(), "127.0.0.1:1234 --> example.com:443 (tcp)");
     }
 }

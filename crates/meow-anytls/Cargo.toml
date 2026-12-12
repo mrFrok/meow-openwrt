@@ -12,7 +12,7 @@
 # dependents' `use anytls_rs::...` paths are unchanged.
 [package]
 name = "meow-anytls"
-version = "0.30.0"
+version = "0.31.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Vendored AnyTLS protocol implementation (madeye fork) for the meow-rs proxy kernel."
@@ -37,13 +37,10 @@ server = [
     "dep:tokio-rustls",
     "dep:rustls-pemfile",
     "dep:rcgen",
-    "dep:notify",
-    "dep:x509-parser",
-    "dep:time",
 ]
 
 [dependencies]
-meow-common = { path = "../meow-common", version = "0.30.0" }
+meow-common = { path = "../meow-common", version = "0.31.1" }
 tokio = { version = "1.48", features = [
     "macros",
     "rt-multi-thread",
@@ -74,18 +71,11 @@ md5 = "0.8"
 rand = "0.9"
 
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 once_cell = "1.21"
 socket2 = "0.6"
 trust-dns-resolver = { version = "0.23", default-features = false, features = ["tokio-runtime"] }
 
 thiserror = "2.0"
-anyhow = "1.0"
-
-notify = { version = "8.2", optional = true }
-x509-parser = { version = "0.18", optional = true }
-# (meow-rs RUSTSEC-2026-0543) `time` replaces upstream chrono for cert display.
-time = { workspace = true, optional = true }
 
 # libc is only used by the Android / OpenHarmony socket-protect helper (EINPROGRESS check on
 # the non-blocking connect). Off-Android the helper compiles down to a direct
@@ -97,3 +87,9 @@ libc = "0.2"
 # `test-util` adds tokio::time::pause/advance + `start_paused` for the
 # session watchdog tests (the real 3 s deadline would slow the suite).
 tokio = { version = "1.48", features = ["test-util"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Vendored fork — explicitly opt out of `[workspace.lints]` inheritance so
+# Cargo's `missing_lints_inheritance` lint stays silent without forcing
+# workspace pedantic lints onto upstream code.
+[lints]

@@ -30,7 +30,7 @@ doh-h2 = ["encrypted", "dep:h2", "dep:http", "dep:bytes"]
 # feature adds no second crypto library. It implies `encrypted`: the DoH3
 # fallback rides the plain DoH path (HTTP/2 with `doh-h2`, else HTTP/1.1) and both share one certificate
 # decision.
-quic-dns = ["encrypted", "dep:quiche", "dep:boring", "dep:webpki-root-certs"]
+quic-dns = ["encrypted", "dep:quiche", "dep:boring"]
 # `dns-server` historically gated hickory-server; the in-tree server now uses
 # only `hickory-proto`, so the feature is a no-op kept for API stability.
 dns-server = []
@@ -49,8 +49,6 @@ quiche = { workspace = true, optional = true }
 # BoringSSL `SslContextBuilder` for the quiche TLS config (one shared verify
 # store with the DoT/DoH path).
 boring = { workspace = true, optional = true }
-# Mozilla CA roots for the quiche verify store, same bundle as meow-transport.
-webpki-root-certs = { workspace = true, optional = true }
 rand = { workspace = true }
 lru = { workspace = true }
 dashmap = { workspace = true }
@@ -71,6 +69,25 @@ smol_str = { workspace = true }
 # class of "compiles on macOS host, fails on the Android target" bug
 # we just fixed. Cost is negligible (one proc-macro crate, build-time only).
 async-trait = { workspace = true }
+
+# `if_nametoindex` for IPv6 zone names in system nameserver discovery.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# macOS primary-service DNS and DHCP Option 6 discovery (captive portal support).
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+system-configuration-sys = "0.6"
+
+# Windows native adapter DNS enumeration via `GetAdaptersAddresses`.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
+] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

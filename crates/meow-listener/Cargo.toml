@@ -11,7 +11,7 @@ homepage.workspace = true
 [features]
 default = ["listener-http", "listener-socks5", "listener-mixed", "listener-tproxy"]
 listener-http = []
-listener-socks5 = []
+listener-socks5 = ["dep:bytes"]
 listener-tproxy = []
 listener-mixed = ["listener-http", "listener-socks5"]
 # lwIP from libc malloc instead of static pools (meow-lwip `libc-malloc`).
@@ -34,15 +34,17 @@ listener-tun = [
     "dep:netlink-packet-route",
     "dep:netlink-sys",
 ]
-# Shadowsocks encrypted-server inbound. Reuses the `shadowsocks` crate's
-# server-side ProxyListener/ProxySocket (the same crate already used by the
-# outbound `ss` adapter) and the shared simple-obfs codec from meow-transport.
-# Off by default in this crate; the app's `full` bundle (the release
-# binaries) turns it on, `minimal` leaves it out.
+# Shadowsocks encrypted-server inbound. AEAD-v1 TCP uses meow-proxy's fast
+# server codec; other TCP ciphers and the UDP relay reuse the `shadowsocks`
+# crate's server-side ProxyListener/ProxySocket, with simple-obfs from
+# meow-transport. Off by default in this crate; the app's `full` bundle (the
+# release binaries) turns it on, `minimal` leaves it out.
 listener-shadowsocks = [
+    "dep:bytes",
     "dep:shadowsocks",
     "dep:meow-transport",
     "meow-transport/simple-obfs",
+    "meow-proxy/ss",
 ]
 # WireGuard inbound (`listeners: - type: wireguard`): meow is the WG
 # responder on one UDP port serving a static peer table; inner TCP flows
@@ -74,6 +76,28 @@ listener-anytls = [
     "dep:meow-config",
     "dep:bytes",
 ]
+# VLESS server inbound (`listeners: - type: vless`) with XTLS Vision:
+# TLS 1.3/REALITY termination, UUID auth and TCP routing through the
+# tunnel. Opt-in; `full` carries it, `minimal` does not.
+listener-vless = [
+    "dep:meow-config",
+    "dep:meow-transport",
+    "meow-transport/tls",
+    "meow-transport/reality",
+    "dep:bytes",
+    "meow-proxy/vless-vision",
+    # The XUDP server codec lives in meow-proxy's `mux` module (it shares
+    # Mux.Cool wire constants with the client session driver). In every
+    # app build that carries this listener `mux` is already present
+    # (`full` bundles both, `minimal` neither), so this edge costs real
+    # binaries nothing; splitting the server codec out of the client
+    # feature is a meow-proxy-side follow-up.
+    "meow-proxy/mux",
+    # REALITY cover self-loop detection enumerates local interface
+    # addresses through GetAdaptersAddresses on Windows (the dep itself is
+    # target-gated, so this edge is inert elsewhere).
+    "dep:windows-sys",
+]
 
 [dependencies]
 meow-common = { workspace = true }
@@ -82,7 +106,7 @@ meow-tunnel = { workspace = true }
 base64 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-# Accepted-socket TCP keepalive (`keepalive::apply`) — unconditional: the
+# Accepted-socket TCP keepalive (`tcp_posture::apply`) — unconditional: the
 # helper is `#[cfg]`-gated internally per platform, not dep-gated.
 socket2 = { workspace = true }
 libc = "0.2"
@@ -113,11 +137,16 @@ tokio-boring = { workspace = true, optional = true }
 # listener-anytls: the vendored AnyTLS session/padding/UoT codec (its
 # `server` feature stays off — that fixture is rustls-based).
 meow-anytls = { workspace = true, optional = true }
-# listener-anytls: `resolve_home_contained` for `certificate`/
-# `private-key` path resolution (same contract the API TLS endpoint
-# keeps).
+# listener-anytls/listener-vless: `resolve_home_contained` for
+# `certificate`/`private-key` path resolution (same contract the API TLS
+# endpoint keeps).
 meow-config = { workspace = true, optional = true }
 meow-transport = { workspace = true, optional = true }
+# udp_route primes nested UDP group selections through meow-proxy's
+# featureless group machinery. Listener protocol features opt into only the
+# narrow codec/adapter features they need (the workspace edge is
+# default-features = false).
+meow-proxy = { workspace = true }
 parking_lot.workspace = true
 anyhow = { workspace = true }
 
@@ -128,7 +157,10 @@ tokio = { workspace = true, features = ["test-util"] }
 meow-dns = { workspace = true }
 meow-trie = { workspace = true }
 ipnet = { workspace = true }
-shadowsocks = { workspace = true }
+# Test-only replay-filter build: feature unification makes listener
+# integration binaries exercise the fast codec with upstream's #442
+# salt-registration machinery present. Release builds are unaffected.
+shadowsocks = { workspace = true, features = ["security-replay-attack-detect"] }
 async-trait = { workspace = true }
 tracing-subscriber = { workspace = true }
 smol_str = { workspace = true }
@@ -137,6 +169,18 @@ smol_str = { workspace = true }
 meow-proxy = { workspace = true, features = ["wireguard"] }
 x25519-dalek = { workspace = true }
 base64 = { workspace = true }
+rcgen = "0.13"
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+hex = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+# vless_reality_mimic_finished.rs: the controlled client-Finished tests
+# re-seal TLS 1.3 records with independently derived keys (the whole point
+# is a client-side key schedule that shares no code with the transport's).
+aes-gcm = { workspace = true }
+tempfile = { workspace = true }
 
 # listener-tun: the Wintun adapter's addresses are assigned through IP
 # Helper (`tun/windows_device.rs`) so they come up Preferred, not tentative.
@@ -148,7 +192,7 @@ tun-rs = { workspace = true, optional = true, features = ["address-management"] 
 route_manager = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.60", optional = true, features = [
+windows-sys = { workspace = true, optional = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

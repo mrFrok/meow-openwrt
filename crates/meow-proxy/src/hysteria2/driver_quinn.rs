@@ -15,6 +15,7 @@ use super::params::{
 };
 use super::proto::{self, UdpMessage};
 use super::tcp::{DuplexStream, WRITE_BUFFER_BYTES};
+use super::udp::{UdpCloseState, UdpRegistration};
 use super::{auth, Config, Error, Result};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
@@ -32,6 +33,11 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 
 /// App → driver commands.
+struct UdpSessionEntry {
+    tx: mpsc::Sender<UdpMessage>,
+    close: UdpCloseState,
+}
+
 pub(crate) enum Cmd {
     OpenTcp {
         first_frame: Vec<u8>,
@@ -44,7 +50,8 @@ pub(crate) enum Cmd {
         permit: OwnedSemaphorePermit,
     },
     RegisterUdp {
-        reply: oneshot::Sender<(u32, mpsc::Receiver<UdpMessage>)>,
+        reply: oneshot::Sender<Result<UdpRegistration>>,
+        close: UdpCloseState,
     },
     UnregisterUdp {
         session_id: u32,
@@ -53,6 +60,7 @@ pub(crate) enum Cmd {
         session_id: u32,
         addr: smol_str::SmolStr,
         data: Vec<u8>,
+        close: UdpCloseState,
     },
 }
 
@@ -262,7 +270,7 @@ struct Driver {
     read_notify: Arc<Notify>,
     streams: HashMap<u64, StreamEntry>,
     next_stream_id: u64,
-    udp_sessions: HashMap<u32, mpsc::Sender<UdpMessage>>,
+    udp_sessions: HashMap<u32, UdpSessionEntry>,
     next_udp_session_id: u32,
     next_packet_id: u16,
     udp_out: Vec<u8>,
@@ -356,29 +364,46 @@ impl Driver {
                     let _ = s.tx.send(StreamMsg::Data(data, permit));
                 }
             }
-            Cmd::RegisterUdp { reply } => {
+            Cmd::RegisterUdp { reply, close } => {
                 let session_id = self.next_udp_session_id;
                 self.next_udp_session_id = session_id.wrapping_add(1);
                 let (tx, rx) = mpsc::channel(UDP_SESSION_QUEUE);
-                self.udp_sessions.insert(session_id, tx);
-                let _ = reply.send((session_id, rx));
+                self.udp_sessions.insert(
+                    session_id,
+                    UdpSessionEntry {
+                        tx,
+                        close: close.clone(),
+                    },
+                );
+                let _ = reply.send(Ok(UdpRegistration::new(session_id, rx, close)));
             }
             Cmd::UnregisterUdp { session_id } => {
-                self.udp_sessions.remove(&session_id);
+                if let Some(entry) = self.udp_sessions.remove(&session_id) {
+                    entry.close.mark_driver_done();
+                }
             }
             Cmd::SendUdp {
                 session_id,
                 addr,
                 data,
-            } => self.send_udp(session_id, &addr, &data),
+                close,
+            } => {
+                let current = self
+                    .udp_sessions
+                    .get(&session_id)
+                    .is_some_and(|entry| UdpCloseState::same(&entry.close, &close));
+                if current && !close.is_closed() {
+                    self.send_udp(session_id, &addr, &data);
+                }
+            }
         }
     }
 
     fn on_datagram(&mut self, d: &[u8]) {
         match proto::decode_udp_message(d) {
             Ok(msg) => {
-                if let Some(tx) = self.udp_sessions.get(&msg.session_id) {
-                    if let Err(TrySendError::Full(_)) = tx.try_send(msg) {
+                if let Some(entry) = self.udp_sessions.get(&msg.session_id) {
+                    if let Err(TrySendError::Full(_)) = entry.tx.try_send(msg) {
                         self.udp_dropped += 1;
                         if self.udp_dropped.is_power_of_two() {
                             tracing::info!(

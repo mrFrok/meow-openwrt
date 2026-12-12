@@ -1,6 +1,5 @@
 use crate::relay::{
-    copy_bidirectional_buf_tracked_wg, proxy_conn_tcp_view, proxy_conn_write_bytes_view,
-    RELAY_BUF_SIZE,
+    proxy_conn_tcp_view, proxy_conn_write_bytes_view, RelayOptions, RELAY_BUF_SIZE,
 };
 use crate::statistics::Statistics;
 use crate::tunnel::{MatchedRule, ResolvedTarget, TunnelInner, UsingProxy};
@@ -394,6 +393,25 @@ pub async fn handle_tcp(
     route_inbound_tcp(tunnel, &mut conn, metadata, &prefix).await;
 }
 
+/// [`handle_tcp`] for an inbound that hands over a concrete netstack stream
+/// (such as desktop TUN's `lwip::TcpStream`) plus an already-buffered
+/// `prefix`. Runs [`crate::sniff::sniff_unnamed_with_prefix`] so stale or
+/// unmapped FakeIP flows still recover their hostname even when the listener
+/// sniffer is disabled, then routes directly on the concrete stream without
+/// per-flow `Box`/`Mutex` wrapping (ADR-0008).
+#[doc(hidden)]
+pub async fn handle_tcp_stream<C>(
+    tunnel: &TunnelInner,
+    conn: &mut C,
+    mut metadata: Metadata,
+    prefix: &mut Vec<u8>,
+) where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    crate::sniff::sniff_unnamed_with_prefix(tunnel, conn, &mut metadata, prefix).await;
+    route_inbound_tcp(tunnel, conn, metadata, prefix).await;
+}
+
 /// [`handle_tcp`] for an inbound that hands over a kernel socket with a
 /// known original destination (the TUN's system stack). The
 /// name sniff peeks instead of reading, so no prefix is replayed and a
@@ -458,9 +476,9 @@ pub async fn handle_tcp_socket(
 /// into it too.
 ///
 /// A bare `TcpStream` inbound relayed to a DIRECT remote is spliced in the
-/// kernel on Linux and Android (see [`copy_bidirectional_buf_tracked_splice`]).
+/// kernel on Linux and Android (see [`RelayOptions::with_tcp_views`]).
 ///
-/// [`copy_bidirectional_buf_tracked_splice`]: crate::copy_bidirectional_buf_tracked_splice
+/// [`RelayOptions::with_tcp_views`]: crate::RelayOptions::with_tcp_views
 #[doc(hidden)]
 pub async fn route_inbound_tcp<C>(
     inner: &TunnelInner,
@@ -617,26 +635,27 @@ async fn route_inbound_tcp_scoped<C>(
                             .stats
                             .record_upload(&up, prefix.len() as meow_common::atomic::Int);
                     }
-                    match copy_bidirectional_buf_tracked_wg(
-                        conn,
-                        &mut *remote,
-                        &mut buf_up,
-                        &mut buf_dn,
-                        (inbound_tcp_view, proxy_conn_tcp_view),
-                        (inbound_write_bytes_view, proxy_conn_write_bytes_view),
-                        |n| {
-                            inner
-                                .stats
-                                .record_upload(&up, n as meow_common::atomic::Int);
-                        },
-                        |n| {
-                            inner
-                                .stats
-                                .record_download(&dn, n as meow_common::atomic::Int);
-                        },
-                        inner.tcp_idle_timeout(),
-                    )
-                    .await
+                    match RelayOptions::new()
+                        .with_tcp_views(inbound_tcp_view, proxy_conn_tcp_view)
+                        .with_write_bytes_views(
+                            inbound_write_bytes_view,
+                            proxy_conn_write_bytes_view,
+                        )
+                        .with_callbacks(
+                            |n| {
+                                inner
+                                    .stats
+                                    .record_upload(&up, n as meow_common::atomic::Int);
+                            },
+                            |n| {
+                                inner
+                                    .stats
+                                    .record_download(&dn, n as meow_common::atomic::Int);
+                            },
+                        )
+                        .with_idle_timeout(inner.tcp_idle_timeout())
+                        .run(conn, &mut *remote, &mut buf_up, &mut buf_dn)
+                        .await
                     {
                         Ok((up, down)) => {
                             debug!(
@@ -1383,6 +1402,76 @@ mod tests {
         };
         route_one(&tunnel, meta).await;
         assert!(tunnel.statistics().recently_closed().is_empty());
+    }
+
+    fn assert_no_path_token_leak(text: &str) {
+        const PATH_TOKEN: &str = "q7X9vB2mK8pR4tZ6nL3w";
+        assert!(
+            !text.contains(PATH_TOKEN),
+            "the diagnostic leaks the full path query credential: {text}"
+        );
+        for window in PATH_TOKEN.as_bytes().windows(4) {
+            let fragment = std::str::from_utf8(window).unwrap();
+            assert!(
+                !text.contains(fragment),
+                "the diagnostic leaks fragment {fragment:?} of the path query credential: {text}"
+            );
+        }
+    }
+
+    /// A malformed GOST path becomes the dead placeholder's dial reason.
+    /// Drive the real routing entry, not the adapter directly: both the
+    /// tunnel's dial WARN and the connection's closing Dial note must carry
+    /// the field failure without the query credential (codex r4).
+    #[test]
+    fn gost_path_dial_warn_and_note_never_carry_query_credential() {
+        const PATH_TOKEN: &str = "q7X9vB2mK8pR4tZ6nL3w";
+        let yaml = format!(
+            "connection-notes: true\nproxies:\n  - name: gost-path\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;path=/ws?token={PATH_TOKEN}&label=bad value\"\nrules:\n  - MATCH,gost-path\n"
+        );
+        let logs = capture_info(async {
+            let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(&yaml).unwrap();
+            let rebuilt = meow_config::rebuild_from_raw(&raw).unwrap();
+            let tunnel = test_tunnel();
+            tunnel.update_routing(
+                rebuilt.proxies,
+                rebuilt.rules,
+                Default::default(),
+                Default::default(),
+            );
+            tunnel.set_connection_notes(true);
+            let meta = Metadata {
+                host: "gost-target.test".into(),
+                dst_port: 443,
+                ..metadata()
+            };
+            route_one(&tunnel, meta).await;
+
+            let notes = only_closed_notes(&tunnel).join("\n");
+            assert!(
+                notes.contains("Dialing gost-target.test:443 via gost-path"),
+                "the routed flow must dial the dead node, not slide past it: {notes}"
+            );
+            let failure = notes
+                .lines()
+                .find(|line| line.starts_with("Failed after "))
+                .unwrap_or_else(|| panic!("the failed dial must close with a Dial note: {notes}"));
+            assert!(failure.contains("invalid configuration"), "{notes}");
+            assert!(
+                failure.contains("'path' contains an invalid character"),
+                "{notes}"
+            );
+            assert_no_path_token_leak(&notes);
+        });
+        assert!(
+            logs.contains("proxies: 'gost-path' failed to parse"),
+            "the build warning must be present: {logs}"
+        );
+        assert!(
+            logs.contains("dial error using gost-path"),
+            "the routed dial warning must be present: {logs}"
+        );
+        assert_no_path_token_leak(&logs);
     }
 
     /// Run `f` on a current-thread runtime and return what it logged at

@@ -14,6 +14,7 @@ use super::auth::Auth;
 use super::obfs::{HopState, Obfs};
 use super::proto::{self, UdpMessage};
 use super::tcp::{DuplexStream, WRITE_BUFFER_BYTES};
+use super::udp::{UdpCloseState, UdpRegistration};
 use super::udp_io;
 use super::{Config, Error, Result};
 use meow_transport::datagram::{try_poll_recv_once, SocketIo};
@@ -40,7 +41,8 @@ pub(crate) enum Cmd {
         permit: OwnedSemaphorePermit,
     },
     RegisterUdp {
-        reply: oneshot::Sender<(u32, mpsc::Receiver<UdpMessage>)>,
+        reply: oneshot::Sender<Result<UdpRegistration>>,
+        close: UdpCloseState,
     },
     UnregisterUdp {
         session_id: u32,
@@ -49,6 +51,7 @@ pub(crate) enum Cmd {
         session_id: u32,
         addr: smol_str::SmolStr,
         data: Vec<u8>,
+        close: UdpCloseState,
     },
 }
 
@@ -67,12 +70,88 @@ pub(crate) struct ConnHandle {
     _task: DriverTask,
 }
 
+/// Connection-local registry of UDP close states. The driver task owns one
+/// copy while it runs; the task owner keeps another outside the future so an
+/// abort — which drops the future without executing its graceful tail — still
+/// closes admission and publishes driver-side termination for every registered
+/// association.
+#[derive(Clone, Default)]
+struct DriverUdpLifecycle {
+    inner: Arc<std::sync::Mutex<DriverUdpLifecycleInner>>,
+}
+
+#[derive(Default)]
+struct DriverUdpLifecycleInner {
+    terminated: bool,
+    sessions: HashMap<u32, UdpCloseState>,
+}
+
+impl DriverUdpLifecycle {
+    fn terminate_close(close: &UdpCloseState) {
+        close.close();
+        close.mark_driver_done();
+    }
+
+    fn register(&self, session_id: u32, close: &UdpCloseState) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.terminated {
+            drop(inner);
+            Self::terminate_close(close);
+            return false;
+        }
+        inner.sessions.insert(session_id, close.clone());
+        true
+    }
+
+    fn unregister(&self, session_id: u32) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
+            .remove(&session_id);
+    }
+
+    fn terminate(&self) {
+        let sessions: Vec<UdpCloseState> = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inner.terminated {
+                return;
+            }
+            inner.terminated = true;
+            inner.sessions.drain().map(|(_, close)| close).collect()
+        };
+        for close in sessions {
+            Self::terminate_close(&close);
+        }
+    }
+}
+
 /// Own the task before the first await, including during authentication.
-struct DriverTask(tokio::task::JoinHandle<()>);
+struct DriverTask {
+    join: tokio::task::JoinHandle<()>,
+    lifecycle: DriverUdpLifecycle,
+}
+
+impl DriverTask {
+    #[cfg(test)]
+    fn detached(join: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            join,
+            lifecycle: DriverUdpLifecycle::default(),
+        }
+    }
+}
 
 impl Drop for DriverTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.join.abort();
+        self.lifecycle.terminate();
     }
 }
 
@@ -340,6 +419,11 @@ impl DriverSocket {
     }
 }
 
+struct UdpSessionEntry {
+    tx: mpsc::Sender<UdpMessage>,
+    close: UdpCloseState,
+}
+
 /// Driver state that is NOT the `quiche::Connection`, so helpers can borrow it
 /// alongside `&mut conn`.
 struct State {
@@ -352,8 +436,11 @@ struct State {
     read_notify: Arc<Notify>,
     streams: HashMap<u64, StreamState>,
     next_stream_id: u64,
-    udp_sessions: HashMap<u32, mpsc::Sender<UdpMessage>>,
-    next_udp_session_id: u32,
+    udp_sessions: HashMap<u32, UdpSessionEntry>,
+    udp_lifecycle: DriverUdpLifecycle,
+    /// Monotonic for the connection lifetime: an id may still name queued
+    /// or in-flight datagrams after its association unregisters.
+    next_udp_session_id: Option<u32>,
     next_packet_id: u16,
     /// Reused encode buffer for outgoing UDP messages.
     udp_out: Vec<u8>,
@@ -414,6 +501,7 @@ pub(crate) async fn spawn(
         // says whether this kernel has GRO.
         let _ = udp_io::enable_gro(socket);
     }
+    let udp_lifecycle = DriverUdpLifecycle::default();
     let state = State {
         socket,
         local,
@@ -425,7 +513,8 @@ pub(crate) async fn spawn(
         streams: HashMap::new(),
         next_stream_id: FIRST_PROXY_STREAM_ID,
         udp_sessions: HashMap::new(),
-        next_udp_session_id: 0,
+        udp_lifecycle: udp_lifecycle.clone(),
+        next_udp_session_id: Some(0),
         next_packet_id: 0,
         udp_out: Vec::new(),
         closed: Arc::clone(&closed),
@@ -444,10 +533,13 @@ pub(crate) async fn spawn(
         rx_bps: cfg.rx_bps,
     };
     let closed_task = Arc::clone(&closed);
-    let task = DriverTask(tokio::spawn(async move {
-        run(state, conn, auth, ready_tx).await;
-        closed_task.store(true, Ordering::Relaxed);
-    }));
+    let task = DriverTask {
+        join: tokio::spawn(async move {
+            run(state, conn, auth, ready_tx).await;
+            closed_task.store(true, Ordering::Relaxed);
+        }),
+        lifecycle: udp_lifecycle,
+    };
 
     let udp_enabled = ready_rx
         .await
@@ -544,6 +636,7 @@ async fn run(
                             let Ok(cmd) = st.cmd_rx.try_recv() else { break };
                             handle_cmd(&mut st, &mut conn, cmd);
                         }
+                        purge_closed_udp_sessions(&mut st, &mut conn);
                     }
                     None => { let _ = conn.close(true, 0x0, b"done"); }
                 }
@@ -654,7 +747,11 @@ async fn run(
     // Only a received QUIC FIN is a clean EOF. Closing channels here makes
     // the stream report connection failure after any already queued data.
     st.streams.clear();
-    st.udp_sessions.clear();
+    for (_, entry) in st.udp_sessions.drain() {
+        entry.close.close();
+        entry.close.mark_driver_done();
+    }
+    st.udp_lifecycle.terminate();
     st.closed.store(true, Ordering::Relaxed);
 }
 
@@ -708,21 +805,47 @@ fn handle_cmd(st: &mut State, conn: &mut super::QuicConn, cmd: Cmd) {
                 }
             }
         }
-        Cmd::RegisterUdp { reply } => {
-            let session_id = st.next_udp_session_id;
-            st.next_udp_session_id = st.next_udp_session_id.wrapping_add(1);
+        Cmd::RegisterUdp { reply, close } => {
+            let Some(session_id) = st.next_udp_session_id else {
+                let _ = reply.send(Err(Error::Quic("UDP session id space exhausted".into())));
+                return;
+            };
+            st.next_udp_session_id = session_id.checked_add(1);
+            if !st.udp_lifecycle.register(session_id, &close) {
+                let _ = reply.send(Err(Error::Closed));
+                return;
+            }
             let (tx, rx) = mpsc::channel(UDP_SESSION_QUEUE);
-            st.udp_sessions.insert(session_id, tx);
-            let _ = reply.send((session_id, rx));
+            st.udp_sessions.insert(
+                session_id,
+                UdpSessionEntry {
+                    tx,
+                    close: close.clone(),
+                },
+            );
+            if let Err(response) = reply.send(Ok(UdpRegistration::new(session_id, rx, close))) {
+                debug_assert!(response.is_ok());
+                drop(response);
+                cleanup_udp_session(st, conn, session_id);
+            }
         }
         Cmd::UnregisterUdp { session_id } => {
-            st.udp_sessions.remove(&session_id);
+            cleanup_udp_session(st, conn, session_id);
         }
         Cmd::SendUdp {
             session_id,
             addr,
             data,
-        } => send_udp(st, conn, session_id, &addr, &data),
+            close,
+        } => {
+            let current = st
+                .udp_sessions
+                .get(&session_id)
+                .is_some_and(|entry| UdpCloseState::same(&entry.close, &close));
+            if current && !close.is_closed() {
+                send_udp(st, conn, session_id, &addr, &data);
+            }
+        }
     }
 }
 
@@ -949,8 +1072,8 @@ fn pump_datagrams(st: &mut State, conn: &mut super::QuicConn, buf: &mut [u8]) ->
                     frag_count = msg.frag_count,
                     "hysteria2 decoded UDP fragment"
                 );
-                if let Some(tx) = st.udp_sessions.get(&msg.session_id) {
-                    if let Err(TrySendError::Full(_)) = tx.try_send(msg) {
+                if let Some(entry) = st.udp_sessions.get(&msg.session_id) {
+                    if let Err(TrySendError::Full(_)) = entry.tx.try_send(msg) {
                         st.udp_dropped += 1;
                         if st.udp_dropped.is_power_of_two() {
                             tracing::info!(
@@ -965,6 +1088,35 @@ fn pump_datagrams(st: &mut State, conn: &mut super::QuicConn, buf: &mut [u8]) ->
         }
     }
     delivered
+}
+
+fn purge_udp_session(conn: &mut super::QuicConn, session_id: u32) {
+    let prefix = session_id.to_be_bytes();
+    conn.dgram_purge_outgoing(|frame| frame.starts_with(&prefix));
+}
+
+/// Release one UDP association through the single teardown path shared by
+/// explicit unregister commands and close scanning. Either event may arrive
+/// first (or, for a full mailbox, never arrive as a command), so each removes
+/// both lookup tables before finishing the close barrier.
+fn cleanup_udp_session(st: &mut State, conn: &mut super::QuicConn, session_id: u32) {
+    let entry = st.udp_sessions.remove(&session_id);
+    st.udp_lifecycle.unregister(session_id);
+    purge_udp_session(conn, session_id);
+    if let Some(entry) = entry {
+        entry.close.mark_driver_done();
+    }
+}
+
+fn purge_closed_udp_sessions(st: &mut State, conn: &mut super::QuicConn) {
+    let closed = st
+        .udp_sessions
+        .iter()
+        .filter_map(|(&id, entry)| entry.close.is_closed().then_some(id))
+        .collect::<Vec<_>>();
+    for session_id in closed {
+        cleanup_udp_session(st, conn, session_id);
+    }
 }
 
 fn send_udp(st: &mut State, conn: &mut super::QuicConn, session_id: u32, addr: &str, data: &[u8]) {
@@ -992,7 +1144,7 @@ fn send_udp(st: &mut State, conn: &mut super::QuicConn, session_id: u32, addr: &
             frag_id: 0,
             frag_count: 1,
         };
-        send_one_udp(conn, &mut st.udp_out, h, addr, data);
+        let _ = send_one_udp(conn, &mut st.udp_out, h, addr, data);
         return;
     }
     let frag_count = data.len().div_ceil(payload_limit);
@@ -1006,7 +1158,11 @@ fn send_udp(st: &mut State, conn: &mut super::QuicConn, session_id: u32, addr: &
             frag_id: i as u8,
             frag_count: frag_count as u8,
         };
-        send_one_udp(conn, &mut st.udp_out, h, addr, chunk);
+        if !send_one_udp(conn, &mut st.udp_out, h, addr, chunk) {
+            // Later fragments meet the same queue state — the datagram
+            // is already incomplete, so stop spending encode passes on it.
+            break;
+        }
     }
 }
 
@@ -1016,12 +1172,15 @@ fn send_one_udp(
     h: proto::UdpHeader,
     addr: &str,
     data: &[u8],
-) {
+) -> bool {
     if proto::encode_udp_into(out, h, addr, data).is_ok() {
         if let Err(e) = conn.dgram_send(out) {
             tracing::debug!("hysteria2 could not queue UDP datagram: {e}");
+            return false;
         }
+        return true;
     }
+    false
 }
 
 /// `true` when a RESET_STREAM/STOP_SENDING was queued — same flush rule as
@@ -1056,6 +1215,7 @@ async fn flush_send(
     out: &mut [u8],
 ) -> std::io::Result<()> {
     loop {
+        purge_closed_udp_sessions(st, conn);
         let (write, info) = match conn.send(out) {
             Ok(v) => v,
             Err(quiche::Error::Done) => return flush_batch(st).await,

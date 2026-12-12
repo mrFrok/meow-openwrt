@@ -54,7 +54,7 @@ cargo clippy --all-targets
 ## Architecture
 
 ```
-Listeners (HTTP/SOCKS5/Mixed/TProxy/TUN)
+Listeners (HTTP/SOCKS5/Mixed/TProxy/TUN/WireGuard/AnyTLS/VLESS)
         |
         v
     Tunnel (routing engine)  <-->  DNS Resolver (Snooping/Cache/FakeIP)
@@ -79,7 +79,7 @@ The workspace has 17 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md)
 |-------|---------|
 | `meow-common` | Core traits and types (`ProxyAdapter`, `Rule`, `Metadata`, `ConnContext`) — the "contracts" crate |
 | `meow-trie` | Domain trie for efficient pattern matching |
-| `meow-anytls` | Vendored fork of `anytls-rs` (lib name `anytls_rs`); MIT-licensed, in-tree to provide `Stream::close()` (see [#262](https://github.com/madeye/meow-rs/issues/262)). Pulled in only by `meow-proxy`'s opt-in `anytls` feature |
+| `meow-anytls` | Vendored fork of `anytls-rs` (lib name `anytls_rs`); MIT-licensed, in-tree to provide `Stream::close()` (see [#262](https://github.com/meow-rs/meow-rs/issues/262)). Pulled in by `meow-proxy`'s opt-in `anytls` feature and `meow-listener`'s `listener-anytls` |
 | `meow-lwip` | Vendored fork of `lwip` (madeye/lwip); MIT/Apache-2.0 bindings over BSD-3 lwIP C sources, in-tree because crates.io forbids `git` deps. Lib name `lwip`; pulled in only by `meow-listener`'s `listener-tun` feature |
 | `meow-wireguard` | Vendored fork of `boringtun` 0.7.1 (BSD-3, Cloudflare): `noise/` + serialization only, `ring` patched onto workspace RustCrypto crates — see `PATCHES.md` for the replay list. Pulled in by `meow-proxy`'s opt-in `wireguard` feature and `meow-listener`'s `listener-wireguard` |
 | `meow-wgstack` | Shared smoltcp/Tokio plumbing for WireGuard adapters/listeners (channel-backed smoltcp `Device`, per-conn `WgStream` AsyncRead/AsyncWrite shim, queue/buffer constants, endpoint `SO_RCVBUF` enlarger); consumed by `meow-proxy`'s opt-in `wireguard` feature and the WG inbound listener |
@@ -88,7 +88,7 @@ The workspace has 17 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md)
 | `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, process, logic composition) |
 | `meow-dns` | DNS resolver, cache, DNS snooping (IP→domain reverse table), UDP server |
 | `meow-tunnel` | Core routing engine: TCP/UDP relay, rule matching dispatch, connection statistics |
-| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy, plus TUN behind the opt-in `listener-tun` feature and the WireGuard responder behind `listener-wireguard`) |
+| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy, plus TUN behind `listener-tun`, WireGuard behind `listener-wireguard`, AnyTLS behind `listener-anytls`, and the VLESS Vision/REALITY server behind `listener-vless`) |
 | `meow-config` | YAML configuration parsing into typed structs |
 | `meow-api` | REST API server (Axum) for proxies, rules, connections, configs, traffic, DNS query |
 | `meow-app` | CLI entry point (`main.rs`) — wires config → tunnel → listeners → DNS → API → health checks → subscription refresh |
@@ -97,13 +97,13 @@ The workspace has 17 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md)
 
 ### Startup Flow
 
-`meow-app/src/main.rs` → parse CLI args → `meow_config::load_config()` → create `Tunnel` → spawn health checks for fallback/url-test groups → spawn DNS server, API server, listeners (Mixed/SOCKS/HTTP/TProxy) as tokio tasks → await SIGINT/SIGTERM.
+`meow-app/src/main.rs` → parse CLI args → `meow_config::load_config()` → create `Tunnel` → spawn health checks for fallback/url-test groups → spawn DNS server, API server, and every configured listener (Mixed/SOCKS/HTTP/TProxy/TUN plus feature-gated server inbounds) as tokio tasks → await SIGINT/SIGTERM.
 
 ### Transparent-proxy gateway
 
 The built-in TProxy listener firewall (`meow-listener/src/tproxy/firewall.rs`) is `output`-chain/REDIRECT-based and only covers the **host's own** traffic — it is *not* a forwarding LAN gateway. To proxy *other* devices' traffic you add prerouting rules + a DNS hijack yourself. Helper scripts automate this: `scripts/tproxy-gateway-linux.sh` (nftables) and `scripts/tproxy-gateway-macos.sh` (pf, experimental). Full setup, DNS-mode (fake-ip vs redir-host) trade-offs, and systemd wiring are in [docs/tproxy-gateway.md](docs/tproxy-gateway.md). macOS *local* tproxy (managed pf anchor + manual `route-to lo0` for real outbound traffic, IPv4 TCP only) is documented in [docs/tproxy-macos.md](docs/tproxy-macos.md). Note: the top-level `tproxy-port` hard-binds `127.0.0.1`; a gateway must declare the listener via `listeners:` with a non-loopback `listen`.
 
-A `tproxy` listener can opt into **UDP TPROXY** (`udp: true`, Linux/IPv4 only, requires `firewall: false` since the deployer owns the `prerouting` TPROXY rules + policy routing): `meow-listener/src/tproxy/udp.rs` recovers the original destination via `IP_RECVORIGDSTADDR` cmsg, keys flows on `(client, orig_dst)` — so fake-IP replies keep the fake-IP source identity — and replies from per-destination `IP_TRANSPARENT` sockets. `udp-timeout` bounds idle flows; `max-connections` bounds flow count (`0` = unlimited). A `listeners:` tproxy entry also accepts `firewall: false` (issue #563) to delegate all rule management to an external system — meow installs/probes/removes nothing and only accepts the REDIRECT'd TCP.
+A `tproxy` listener can opt into **UDP TPROXY** (`udp: true`, Linux only, requires `firewall: false` since the deployer owns the per-family `prerouting` TPROXY rules + policy routing): `meow-listener/src/tproxy/udp.rs` recovers the original destination via the per-family `IP_RECVORIGDSTADDR`/`IPV6_RECVORIGDSTADDR` cmsg, keys flows on `(client, orig_dst)` — so fake-IP replies keep the fake-IP source identity — and replies from per-destination transparent sockets in the matching family. IPv4 and unscoped, non-link-local IPv6 listens are supported; `listen: "::"` binds one UDP socket per family. `udp-timeout` bounds idle flows; `max-connections` bounds flow count (`0` = unlimited). A `listeners:` tproxy entry also accepts `firewall: false` (issue #563) to delegate all rule management to an external system — meow installs/probes/removes nothing and only accepts the REDIRECT'd TCP.
 
 ### TUN inbound (Windows transparent proxy)
 
@@ -112,6 +112,10 @@ The `tun:` config section (issue #326, feature `listener-tun`, in the `full` bun
 ### WireGuard inbound (responder listener)
 
 `listeners: - type: wireguard` (feature `listener-wireguard`, in `full`, never `minimal`) makes meow a static multi-peer WireGuard *server* — "a TUN carried over WireGuard". Implementation: `meow-listener/src/wireguard/` (`mod.rs` socket + spec, `peer.rs`/`demux.rs` peer table + dispatch, `actor.rs` the single-threaded wire loop + smoltcp AnyIP stack + listen pool, `inner_udp.rs` the per-flow UDP path). One UDP socket per listener; handshake-init datagrams dispatch on the anonymous-decrypted static pubkey, everything else on `receiver_idx >> 8` (each peer's `Tunn` owns a disjoint index namespace). The listener-level `RateLimiter` verifies mac1/cookies before any per-peer work; peers roam only on ACL-admitted inner packets; `allowed-ips` is the inner-source ACL. Inner TCP terminates in a lazy 64-entry smoltcp listen pool and routes through `route_inbound_tcp` (with the shared `stream_sniff` window); inner UDP goes through `TunnelInner::dial_udp` keyed on `(peer, inner src, inner dst)`. `metadata.type` reports `"wireguard"`. Docs: [docs/wireguard.md](docs/wireguard.md), spec [docs/specs/proxy-wireguard-server.md](docs/specs/proxy-wireguard-server.md).
+
+### VLESS Vision inbound (TLS/REALITY server listener)
+
+`listeners: - type: vless` (feature `listener-vless`, in `full`, never `minimal`) terminates XTLS `xtls-rprx-vision` servers over standard TLS 1.3 or REALITY. Implementation: `meow-listener/src/vless.rs` owns multi-address accept, the shared 15 s handshake deadline, connection caps, cover dialing/self-loop defense and `IN-USER` metadata; `meow-proxy/src/vless/` owns the bounded request decoder and Vision server codec; `meow-listener/src/vless_xudp.rs` owns XUDP control/data-plane sessions; `meow-transport/src/reality_server.rs` and `tls/server.rs` own the outer handshakes. Every address binds atomically on one listener instance. REALITY unauthenticated traffic is transparently relayed to fixed `reality-config.dest` (256 handshake slots, 64 cover slots, 3 s cover dial); authenticated flows never dial the cover. Metadata uses `ConnType::Vless`, matchable by `IN-TYPE,VLESS` as well as `IN-NAME`/`IN-PORT`/`IN-USER` or listener override. Spec: [docs/specs/listener-vless.md](docs/specs/listener-vless.md).
 
 ### Key Patterns
 
@@ -126,7 +130,7 @@ The `tun:` config section (issue #326, feature `listener-tun`, in the `full` bun
 
 1. Implement `ProxyAdapter` trait in a new file under `meow-proxy/src/`
 2. Add the adapter type variant to `AdapterType` enum in `meow-common/src/adapter_type.rs`
-3. Register parsing in `meow-config/src/lib.rs` proxy config section
+3. Register parsing in `meow-config/src/proxy_parser.rs` (or a protocol submodule under `meow-config/src/proxy_parser/`)
 
 ### Adding New Rule Types
 
@@ -235,8 +239,8 @@ cargo test -p meow-config --no-default-features --test wireguard_listener_config
 # `ss`-only meow-config: locks the "reserved plugin names never fall back
 # to the external spawn path" contract and the compiled-out-name dead-
 # placeholder pins (they compile only in this feature set); mirrors the
-# CI leg "meow-config ss-only unit tests" in the features job. The
-# meow-proxy leg underneath pins the adapter-side reserved-name guard.
+# CI leg `features (transport, dns, config ss-only)`. The meow-proxy leg
+# underneath pins the adapter-side reserved-name guard.
 cargo test -p meow-config --no-default-features --features ss --lib
 cargo test -p meow-proxy --no-default-features --features ss --lib
 
@@ -246,10 +250,11 @@ cargo test -p meow-proxy --no-default-features --features ss --lib
 # lands `main` red.
 cargo test --lib --bin meow --bin meow-bench --bin meow-cli \
   --test socks5_udp_user --test ss_listener_integration --test host_validation \
-  --test direct_udp_binding \
-  --test common_test --test dns_cache_test --test dns_response_rules --test config_test \
+  --test direct_udp_binding --test socket_factory_snapshot \
+  --test common_test --test dns_cache_test --test dns_response_rules \
+  --test proxy_routed_dns --test config_test \
   --test tun_config_test --test sniffer_config_test --test dialer_proxy_group \
-  --test statistics_test --test rules_test \
+  --test statistics_test --test rule_target_missing_falls_back_visibly --test rules_test \
   --test api_test --test api_endpoint_test --test api_logs_ws_test --test meow_cli_test \
   --test raii_guard_test --test http_connection_close \
   --test config_persistence_test --test systemd_config_test \
@@ -342,14 +347,14 @@ Four ADRs define the quantitative bar for this codebase:
 
 | ADR | Axis | Gate |
 |-----|------|------|
-| [ADR-0006](docs/adr/0006-performance-targets.md) | Throughput + latency (W1–W5 workloads) | Median ≥ 0.98× baseline at M2 open |
-| [ADR-0007](docs/adr/0007-binary-size-caps.md) | Stripped binary size | Hard caps by profile + target; no breach |
-| [ADR-0008](docs/adr/0008-zero-alloc-invariants.md) | Hot-path allocation count | HP-1/HP-2/HP-3 reproducers never increase |
+| [ADR-0006](docs/adr/0006-m2-benchmark-methodology.md) | Throughput + latency (W1–W5 workloads) | Median ≥ 0.98× baseline at M2 open |
+| [ADR-0007](docs/adr/0007-m2-footprint-budget.md) | Stripped binary size | Hard caps by profile + target; no breach |
+| [ADR-0008](docs/adr/0008-m2-allocator-audit.md) | Hot-path allocation count | HP-1/HP-2/HP-3 reproducers never increase |
 | [ADR-0011](docs/adr/0011-m2-footprint-targets.md) | Key-type struct sizes | Per-type targets; byte delta mandatory in commit body |
 
 Any PR touching these types **must** include before/after byte counts (from `-Zprint-type-sizes`) in the commit body:
 
-- `Metadata` (`crates/meow-common/src/metadata.rs`) — M2 baseline 272 B struct / heap via SmolStr
+- `Metadata` (`crates/meow-common/src/metadata.rs`) — M2 baseline 272 B, reduced to 224 B in #1119 / heap via SmolStr
 - `ConnectionInfo` (`crates/meow-tunnel/src/statistics.rs`) — M2 exit 120 B
 - `UdpSession` (`crates/meow-tunnel/src/udp.rs`) — M2 exit 40 B
 - DNS `CacheEntry` / `ReverseEntry` (`crates/meow-dns/src/cache.rs`) — M2 exit 72 B per `CacheEntry` (the LRU `.val`; full `LruEntry` slot incl. key + links is ~104 B on macOS)
@@ -375,14 +380,14 @@ cargo test -p meow-tunnel --test rule_ir_synthetic_footprint --release -- --igno
 
 ### Benchmark baselines (docs/benchmarks/)
 
-See [docs/benchmarks/index.md](docs/benchmarks/index.md) for a collated table of M2 deltas and pointers to all baseline documents. The full M2 exit gauntlet results live in `docs/benchmarks/m2-exit-summary.md` (produced by QA at M2 close).
+See [docs/benchmarks/index.md](docs/benchmarks/index.md) for a collated table of M2 deltas and pointers to all baseline documents, including [docs/benchmarks/m2-exit-local.md](docs/benchmarks/m2-exit-local.md).
 
 ## Key Dependencies
 
 - **Async runtime**: tokio (multi-threaded)
 - **Proxy protocols**: `shadowsocks` crate for SS; TLS for Trojan/VLESS/VMess/HTTP/SOCKS5 goes through `meow_transport::tls::TlsLayer`
 - **TLS/crypto backend**: BoringSSL is the single crypto library. `meow-transport`'s `tls` feature *is* BoringSSL (`boring`/`tokio-boring`; `boring-tls` is a no-op alias); health probes, the internal HTTP fetcher (`meow-config/src/internal_http.rs`, which replaced `reqwest`), DoT/DoH, and the vendored anytls client (via its `TlsConnect` hook) all reuse the same `TlsLayer`. Hysteria2's QUIC uses `quiche` with the `boringssl-boring-crate` feature, so it links the SAME vendored BoringSSL — no rustls, no second crypto lib. **`boring`, `tokio-boring` and `boring-sys` are bumped together** (workspace table, currently 5.2): quiche 0.30+ accepts `boring >=4.19,<6` and detects the major via `DEP_BORINGSSL_VERSION_MAJOR`, so a single `links = "boringssl"` copy is shared; a stale `boring-sys` pin is a second `links` package and cargo refuses to resolve. rustls survives only as a dev-dependency for the loopback TLS test servers. `boring-sys` needs cmake + a C++ compiler on every build
-- **DNS**: `hickory-resolver`/`hickory-server`/`hickory-proto`
+- **DNS**: `hickory-proto` (in-tree client, caching resolver, FakeIP, and UDP/TCP server)
 - **Web framework**: axum + tower
 - **GeoIP**: `maxminddb`
 - **Logbook storage**: `rusqlite` with `bundled` (SQLite compiled in) on every target but iOS/tvOS, which link the system libsqlite3 to spare the size-capped Network Extension (embedders pass `-lsqlite3`); optional behind meow-common's `logbook` feature; `minimal` leaves it out (ADR-0007)

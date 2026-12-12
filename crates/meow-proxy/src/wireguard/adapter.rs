@@ -37,25 +37,13 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 struct PumpHandle {
     tx: mpsc::Sender<ActorMsg>,
     task: Option<tokio::task::JoinHandle<()>>,
-    /// Whether the pump's endpoint is a `dialer-proxy` front conn. Only
-    /// a proxy endpoint has a *terminal* recv failure (the front conn
-    /// dying exits the pump task), so only its handles are checked for
-    /// a dead task on the `ensure_pump` fast path — batch endpoints
-    /// keep the unchecked fast path they always had.
-    is_proxy: bool,
 }
 
 impl PumpHandle {
-    /// `true` when this handle wraps a proxy endpoint and the pump
-    /// task has already exited — a stale handle `ensure_pump` must not
-    /// return as live (the front conn is dead; handing out the mailbox
-    /// would let callers queue dials into a void). Batch endpoints
-    /// return `false` unconditionally: their pump survives socket recv
-    /// errors by contract, so the check stays off the hot path.
-    fn is_proxy_dead(&self) -> bool {
-        if !self.is_proxy {
-            return false;
-        }
+    /// `true` when the pump task has already exited — a stale handle
+    /// `ensure_pump` must not return as live (the endpoint is dead;
+    /// handing out the mailbox would let callers queue dials into a void).
+    fn is_dead(&self) -> bool {
         self.task
             .as_ref()
             .is_some_and(tokio::task::JoinHandle::is_finished)
@@ -346,85 +334,28 @@ impl WireGuardAdapter {
         // leave the front permanently "unused" while user traffic flows
         // (issue #555 boundary — the same rule `ProxyDialer`'s kcptun
         // `dial_udp_endpoint` arm documents in dialer.rs).
-        let (conn, endpoint_addr) = match dialer.dial_udp_conn(target.clone(), false).await {
-            Ok(conn) => {
-                let endpoint_addr = match &target {
-                    UdpTarget::Addr(addr) => *addr,
-                    UdpTarget::Name { .. } => {
-                        // The front resolved the endpoint with its own
-                        // view and bound the conn to it — its
-                        // `write_packet` ignores the stamped addr, so this
-                        // never reaches the wire. It still feeds the TX
-                        // bridge's defensive arg and the pump's warn logs,
-                        // so stamp a real candidate from a local
-                        // resolution rather than `write_dst`'s unspecified
-                        // placeholder. A failed local lookup must not
-                        // unbind a dial that succeeded — the placeholder
-                        // is inert on a bound conn; warn and keep it.
-                        match self
-                            .resolve_checked(&self.config.server, self.config.port)
-                            .await
-                        {
-                            Ok(addrs) => match addrs.into_iter().next() {
-                                Some(addr) => addr,
-                                None => {
-                                    warn!(
-                                        "wireguard {}: front bound {target} but local \
-                                         resolution returned no address — endpoint_addr \
-                                         stays unspecified (inert on the bound conn)",
-                                        self.config.name
-                                    );
-                                    target.write_dst()
-                                }
-                            },
-                            Err(e) => {
-                                warn!(
-                                    "wireguard {}: front bound {target} but local \
-                                     resolution failed ({e}) — endpoint_addr stays \
-                                     unspecified (inert on the bound conn)",
-                                    self.config.name
-                                );
-                                target.write_dst()
-                            }
-                        }
-                    }
-                };
-                (conn, endpoint_addr)
+        let label = format!("wireguard {}", self.config.name);
+        let (conn, endpoint_addr) = match crate::dialer::dial_udp_with_name_fallback(
+            dialer.as_ref(),
+            target,
+            false,
+            true,
+            &label,
+            || self.resolve_checked(&self.config.server, self.config.port),
+        )
+        .await
+        {
+            Ok((conn, _, peer)) => (conn, peer),
+            Err(crate::dialer::UdpNameFallbackError::Resolve(e)) => return Err(e),
+            Err(crate::dialer::UdpNameFallbackError::Dial { error, .. }) => {
+                return Err(MeowError::Io(error));
             }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::Unsupported
-                    && matches!(target, UdpTarget::Name { .. }) =>
-            {
-                let endpoints = self
-                    .resolve_checked(&self.config.server, self.config.port)
-                    .await?;
-                let mut last_err: Option<std::io::Error> = None;
-                let mut bound = None;
-                for addr in endpoints {
-                    // `internal` false here too — same association, same
-                    // lazy-front accounting rule as the `Name` dial above.
-                    match dialer.dial_udp_conn(UdpTarget::Addr(addr), false).await {
-                        Ok(conn) => {
-                            bound = Some((conn, addr));
-                            break;
-                        }
-                        Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
-                    }
-                }
-                match bound {
-                    Some(v) => v,
-                    None => {
-                        return Err(match last_err {
-                            Some(e) => MeowError::Io(e),
-                            None => MeowError::Proxy(format!(
-                                "wireguard {}: no usable endpoint address",
-                                self.config.name
-                            )),
-                        });
-                    }
-                }
+            Err(crate::dialer::UdpNameFallbackError::NoCandidates) => {
+                return Err(MeowError::Proxy(format!(
+                    "wireguard {}: no usable endpoint address",
+                    self.config.name
+                )));
             }
-            Err(e) => return Err(MeowError::Io(e)),
         };
         let local_addr = conn.local_addr().unwrap_or_else(|_| {
             warn!(
@@ -442,21 +373,19 @@ impl WireGuardAdapter {
         ))
     }
 
-    /// Publish a spawned pump under the mutex — the loser of a
-    /// double-spawn race takes the winner's handle, and a spawn that
-    /// began before `reset_sessions` bumps the generation discards its
-    /// handle rather than resurrecting the killed session.
+    /// Publish a spawned pump under the mutex (called under `self.spawn_lock`
+    /// after clearing any dead/empty slot). A spawn that began before
+    /// `reset_sessions` bumped `pump_gen` discards its handle rather than
+    /// resurrecting the killed session.
     fn install_pump(
         &self,
         gen: u64,
-        is_proxy: bool,
         tx: mpsc::Sender<ActorMsg>,
         task: tokio::task::JoinHandle<()>,
     ) -> Result<Arc<PumpHandle>> {
         let handle = Arc::new(PumpHandle {
             tx,
             task: Some(task),
-            is_proxy,
         });
         let mut guard = self
             .pump
@@ -470,9 +399,7 @@ impl WireGuardAdapter {
                 self.config.name
             )));
         }
-        if let Some(existing) = guard.as_ref() {
-            return Ok(Arc::clone(existing));
-        }
+        debug_assert!(guard.is_none(), "spawn_lock serializes install_pump");
         *guard = Some(Arc::clone(&handle));
         Ok(handle)
     }
@@ -492,7 +419,7 @@ impl WireGuardAdapter {
                 // out as live — fall through to respawn; the stale slot
                 // is cleared inside the spawn-lock critical section so
                 // a racing respawner cannot double-dial the front.
-                if !h.is_proxy_dead() {
+                if !h.is_dead() {
                     return Ok(Arc::clone(h));
                 }
             }
@@ -506,7 +433,7 @@ impl WireGuardAdapter {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match guard.take() {
-                Some(h) if !h.is_proxy_dead() => {
+                Some(h) if !h.is_dead() => {
                     *guard = Some(Arc::clone(&h));
                     return Ok(h);
                 }
@@ -533,7 +460,7 @@ impl WireGuardAdapter {
         if let Some(dialer) = &self.dialer {
             let (endpoint, addr) = self.bind_via_dialer(dialer).await?;
             let (tx, task) = pump::spawn_pump(&self.config, endpoint, addr);
-            return self.install_pump(gen, true, tx, task);
+            return self.install_pump(gen, tx, task);
         }
 
         let endpoints = self
@@ -544,7 +471,7 @@ impl WireGuardAdapter {
             match self.bind_endpoint(addr).await {
                 Ok(endpoint) => {
                     let (tx, task) = pump::spawn_pump(&self.config, endpoint, addr);
-                    return self.install_pump(gen, false, tx, task);
+                    return self.install_pump(gen, tx, task);
                 }
                 Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
             }
@@ -966,7 +893,7 @@ mod tests {
 
         let h1 = adapter.ensure_pump().await.expect("first pump");
         assert_eq!(dialer.dial_count.load(Ordering::Relaxed), 1);
-        assert!(!h1.is_proxy_dead());
+        assert!(!h1.is_dead());
 
         // The front conn dies → the bridge RX task exits → endpoint
         // recv reports `ConnectionReset` → the pump must stop, not
@@ -974,7 +901,7 @@ mod tests {
         // `is_finished`, so the deadline below doubles as the
         // no-warn-storm assertion).
         wire_a.kill();
-        wait_until(|| h1.is_proxy_dead(), "pump exit on conn death").await;
+        wait_until(|| h1.is_dead(), "pump exit on conn death").await;
 
         // `ensure_pump` detects the stale handle, clears the slot and
         // redials the front hop — a fresh handle, same `pump_gen`.
@@ -985,7 +912,7 @@ mod tests {
             "a dead proxy pump must redial the front"
         );
         assert!(!Arc::ptr_eq(&h1, &h2), "fresh handle, not the stale one");
-        assert!(!h2.is_proxy_dead(), "the respawned pump is running");
+        assert!(!h2.is_dead(), "the respawned pump is running");
 
         // conn_a's lifecycle is properly closed by the TX bridge on
         // the way out of the dead endpoint.
@@ -1030,7 +957,7 @@ mod tests {
 
         let h = adapter.ensure_pump().await.expect("pump");
         wire.kill();
-        wait_until(|| h.is_proxy_dead(), "pump exit on conn death").await;
+        wait_until(|| h.is_dead(), "pump exit on conn death").await;
         // Give any would-be storm a few IDLE_SLEEP beats — if the arm
         // still slept-and-retired, several more warns would land here.
         tokio::time::sleep(Duration::from_millis(100)).await;

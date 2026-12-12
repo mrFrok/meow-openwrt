@@ -111,8 +111,14 @@ pub trait ProxyPacketConn: Send + Sync {
         Ok((scratch[..n].to_vec(), from))
     }
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize>;
+
     fn local_addr(&self) -> Result<SocketAddr>;
     fn close(&self) -> Result<()>;
+
+    /// Wait until datagrams accepted before `close` can no longer be
+    /// emitted by this conn's internal queues. The default conn hands
+    /// writes synchronously to its transport and has no such queue.
+    async fn writes_quiesced(&self) {}
 
     /// This conn's synchronous-poll view, if it has one — a capability
     /// interface in the spirit of [`ProxyConn::tcp_stream`]: `Some` only
@@ -129,6 +135,37 @@ pub trait ProxyPacketConn: Send + Sync {
     fn poll_packet_conn(self: Arc<Self>) -> Option<Arc<dyn PollPacketConn>> {
         let _ = self;
         None
+    }
+
+    /// The peer a datagram written with `requested` as the write address
+    /// actually reaches through this conn — locally-known evidence for
+    /// reply-source attribution (a server inbound restoring a domain
+    /// target onto replies must key on where the dial truly went, not on
+    /// the pre-dial resolution: a DIRECT outbound under
+    /// `dns.direct-nameserver` re-resolves and `connect()`s elsewhere).
+    ///
+    /// `Some` only where the answer is local fact: a `connect()`ed raw
+    /// socket answers its bound peer; an unbound raw socket answers the
+    /// canonical form of `requested` (that is where its `send_to` goes).
+    /// The default `None` covers every conn whose datagrams are routed
+    /// beyond local visibility — proxied, remote-resolution,
+    /// stream-framed and synthetic paths — where no local evidence ties
+    /// a reply to the dialed peer and attribution must stay honest by
+    /// not rewriting. Transparent counting/shim wrappers forward the
+    /// inner conn's answer.
+    fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
+        let _ = requested;
+        None
+    }
+
+    /// Whether the successful association delegated its target as a hostname
+    /// for remote resolution. `true` means a pre-dial local answer is not
+    /// evidence of the peer that will reply: the remote resolver's answer may
+    /// legitimately diverge. The conservative default is literal dispatch;
+    /// name-bound protocol conns override this and transparent wrappers
+    /// forward the successful dispatch's verdict.
+    fn udp_target_is_delegated(&self) -> bool {
+        false
     }
 }
 

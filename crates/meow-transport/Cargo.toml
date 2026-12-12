@@ -33,6 +33,7 @@ tls = [
     "dep:foreign-types",
     "dep:rand",
     "dep:webpki-root-certs",
+    "dep:rustls-native-certs",
 ]
 # boring-tls: compatibility alias for `tls` (+ `reality`, which it always
 # implied) so existing `--features boring-tls` invocations and downstream
@@ -46,18 +47,24 @@ boring-crypto = ["dep:boring"]
 sha1-digest = ["crypto", "dep:sha1"]
 mlkem = ["crypto", "boring?/mlkem", "dep:ml-kem"]
 p256-share = ["crypto", "dep:p256"]
-# reality: xray REALITY client handshake (issue #377). The record layer, the
-# X25519 / HKDF crypto and the browser-shaped ClientHello builder
-# (`reality_hello.rs`, issue #708) are all in-tree (`reality_tls.rs`) on top
-# of the always-present aes-gcm/hmac/sha2 deps. BoringSSL (`tls`) seals and
-# opens the records, all three TLS 1.3 suites, and mints the decoy P-256 key
-# share of the `firefox` profile.
+# reality: xray REALITY client handshake (issue #377) and inbound acceptor
+# (upstream 0.31). The record layer, the X25519 / HKDF crypto and the
+# browser-shaped ClientHello builder (`reality_hello.rs`, issue #708) are all
+# in-tree (`reality_tls.rs`) on top of the always-present aes-gcm/hmac/sha2
+# deps. BoringSSL (`tls`) seals and opens the records, all three TLS 1.3
+# suites, and mints the decoy P-256 key share of the `firefox` profile; the
+# hybrid ML-KEM-768 share and the ML-DSA-65 handshake signature come from
+# BoringSSL where it exists and from the in-tree `ml-kem` crate otherwise
+# (big-endian MIPS, `full-be`).
 reality = [
     "tls",
     "mlkem",
     "p256-share",
+    "boring?/mldsa",
     "dep:rand",
     "dep:x25519-dalek",
+    "dep:subtle",
+    "dep:zeroize",
 ]
 ws = [
     "dep:tokio-tungstenite",
@@ -103,6 +110,7 @@ shadow-tls = ["tls", "sha1-digest", "dep:subtle"]
 # primitives; blake3/x25519-dalek/rand are its deps alone.
 restls = [
     "tls",
+    "boring/mlkem",
     "dep:subtle",
     "dep:blake3",
     "dep:x25519-dalek",
@@ -179,6 +187,11 @@ httparse = { version = "1", optional = true }
 
 # reality feature — pure-Rust X25519 for the REALITY handshake.
 x25519-dalek = { workspace = true, optional = true }
+# reality feature — RAII erasure of caller-owned handshake secrets (static
+# and ephemeral X25519 private keys, ECDH/ML-KEM shared secrets, AuthKey, the
+# HKDF chain and Finished intermediates).  zeroize's volatile-write Drop is
+# the part a plain `fill(0)` cannot guarantee the compiler keeps.
+zeroize = { version = "1.9", optional = true }
 
 # kcptun feature — see the `kcptun` feature comment above for why aes is pinned
 # to the cipher-0.5 line while vmess's aes stays on 0.8.
@@ -222,6 +235,11 @@ socket2 = { workspace = true, optional = true }
 # parity with rustls and makes verification work uniformly across
 # platforms. Adds ~150 KB of DER blobs to the .rlib.
 webpki-root-certs  = { workspace = true, optional = true }
+# Optional native trust anchors for `TlsLayer::with_system_roots` (internal
+# HTTPS). Loads certificates; BoringSSL still verifies. Not a rustls
+# verifier. Platform discovery is the crate's (schannel / Keychain /
+# openssl-probe) — no hardcoded bundle path.
+rustls-native-certs = { workspace = true, optional = true }
 # The rustls backend (`cfg(not(boring))`, see build.rs): big-endian targets.
 # On little-endian builds it is compiled but unreferenced, so LTO drops it.
 rustls             = { workspace = true, optional = true }
@@ -236,6 +254,7 @@ boring-sys         = { workspace = true, optional = true }
 foreign-types      = { workspace = true, optional = true }
 
 [dev-dependencies]
+libc = "0.2"
 # `test-util` enables paused-time tests (start_paused / time::advance) —
 # not part of tokio's `full` set.
 tokio        = { workspace = true, features = ["test-util"] }
@@ -261,6 +280,10 @@ sha1 = { workspace = true }
 
 [[test]]
 name = "boring_tls_test"
+required-features = ["tls"]
+
+[[test]]
+name = "tls_server_test"
 required-features = ["tls"]
 
 [[test]]

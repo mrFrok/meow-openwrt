@@ -11,7 +11,7 @@ use super::driver::DriverSocket;
 use super::driver::{self, Cmd, ConnHandle};
 use super::proto;
 use super::tcp::DuplexStream;
-use super::udp::UdpSession;
+use super::udp::{UdpCloseState, UdpSession};
 use super::{Error, Result};
 use crate::dialer::{PacketConnSocket, TcpDialer, UdpTarget};
 use meow_common::atomic::{AtomicU, Uint};
@@ -188,13 +188,24 @@ impl ReconnectableClient {
             return Err(Error::protocol("UDP disabled by hysteria2 server"));
         }
         let (reply_tx, reply_rx) = oneshot::channel();
+        let close = UdpCloseState::new();
         handle
             .cmd_tx
-            .send(Cmd::RegisterUdp { reply: reply_tx })
+            .send(Cmd::RegisterUdp {
+                reply: reply_tx,
+                close: close.clone(),
+            })
             .await
             .map_err(|_| Error::Closed)?;
-        let (session_id, rx) = reply_rx.await.map_err(|_| Error::Closed)?;
-        Ok(UdpSession::new(session_id, handle.cmd_tx.clone(), rx))
+        let registration = reply_rx.await.map_err(|_| Error::Closed)??;
+        let (session_id, rx, registration_close) = registration.into_parts();
+        debug_assert!(UdpCloseState::same(&registration_close, &close));
+        Ok(UdpSession::new(
+            session_id,
+            handle.cmd_tx.clone(),
+            rx,
+            close,
+        ))
     }
 
     /// Round-robin over the pool and hand out the claimed slot's live
@@ -394,64 +405,25 @@ async fn dial_server_association(
     dialer: &Arc<dyn TcpDialer>,
 ) -> Result<(Arc<dyn ProxyPacketConn>, SocketAddr)> {
     let target = UdpTarget::named(&server.host, server.port);
-    // `internal` stays false on every dial below: this association is the
-    // only dial signal a lazy front hop sees for the QUIC connection's
-    // whole lifetime — marking it internal would leave the front
-    // permanently "unused" while user traffic flows (issue #555 boundary,
-    // the same rule `ProxyDialer::dial_udp_endpoint` documents).
-    match dialer.dial_udp_conn(target.clone(), false).await {
-        Ok(conn) => {
-            let peer = match &target {
-                UdpTarget::Addr(addr) => *addr,
-                UdpTarget::Name { .. } => match resolve_server_host(server).await {
-                    Ok(addrs) => match addrs.into_iter().next() {
-                        Some(addr) => addr,
-                        None => {
-                            warn!(
-                                "hysteria2: front bound {target} but local resolution \
-                                     returned no address — peer addr stays unspecified \
-                                     (inert on the bound conn)"
-                            );
-                            target.write_dst()
-                        }
-                    },
-                    Err(e) => {
-                        warn!(
-                            "hysteria2: front bound {target} but local resolution \
-                                 failed ({e}) — peer addr stays unspecified (inert on \
-                                 the bound conn)"
-                        );
-                        target.write_dst()
-                    }
-                },
-            };
-            Ok((conn, peer))
-        }
-        Err(e)
-            if e.kind() == std::io::ErrorKind::Unsupported
-                && matches!(target, UdpTarget::Name { .. }) =>
-        {
-            let addrs = resolve_server_host(server).await?;
-            let mut last_err: Option<std::io::Error> = None;
-            let mut bound = None;
-            for addr in addrs {
-                match dialer.dial_udp_conn(UdpTarget::Addr(addr), false).await {
-                    Ok(conn) => {
-                        bound = Some((conn, addr));
-                        break;
-                    }
-                    Err(e) => last_err = meow_common::MeowError::prefer_errno_io(last_err, e),
-                }
-            }
-            bound.ok_or_else(|| match last_err {
-                Some(e) => Error::Io(e),
-                None => Error::Resolve(format!(
-                    "hysteria2: {}:{} resolved to no address",
-                    server.host, server.port
-                )),
-            })
-        }
-        Err(e) => Err(Error::Io(e)),
+    // `internal` stays false: this association is the only dial signal a lazy
+    // front hop sees for the QUIC connection's whole lifetime (issue #555).
+    match crate::dialer::dial_udp_with_name_fallback(
+        dialer.as_ref(),
+        target,
+        false,
+        true,
+        "hysteria2",
+        || resolve_server_host(server),
+    )
+    .await
+    {
+        Ok((conn, _, peer)) => Ok((conn, peer)),
+        Err(crate::dialer::UdpNameFallbackError::Resolve(e)) => Err(e),
+        Err(crate::dialer::UdpNameFallbackError::Dial { error, .. }) => Err(Error::Io(error)),
+        Err(crate::dialer::UdpNameFallbackError::NoCandidates) => Err(Error::Resolve(format!(
+            "hysteria2: {}:{} resolved to no address",
+            server.host, server.port
+        ))),
     }
 }
 
@@ -615,7 +587,8 @@ async fn connect_quiche(
     mtu_hint: Option<usize>,
     coalesce: driver::AckCoalesce,
 ) -> Result<ConnHandle> {
-    let mut config = super::tls::build_quiche_config(cfg)?;
+    let verify_ip = super::tls::parse_ip_literal(server_name);
+    let mut config = super::tls::build_quiche_config(cfg, verify_ip)?;
     if let Some(mtu) = mtu_hint {
         config.set_max_send_udp_payload_size(mtu);
     }
@@ -624,14 +597,16 @@ async fn connect_quiche(
         *b = rand::random();
     }
     let scid = quiche::ConnectionId::from_ref(&scid);
-    let conn = quiche::connect_with_buffer_factory(
-        Some(server_name),
-        &scid,
-        local,
-        server_addr,
-        &mut config,
-    )
-    .map_err(|e| Error::Quic(format!("connect start: {e}")))?;
+    // RFC 6066 §3 forbids IP literals in TLS SNI, and quiche's `set_host_name`
+    // uses `X509_VERIFY_PARAM_set1_host` which never matches `iPAddress` SANs.
+    let quiche_sni = if verify_ip.is_some() {
+        None
+    } else {
+        Some(server_name)
+    };
+    let conn =
+        quiche::connect_with_buffer_factory(quiche_sni, &scid, local, server_addr, &mut config)
+            .map_err(|e| Error::Quic(format!("connect start: {e}")))?;
 
     driver::spawn(cfg, socket, local, server_addr, conn, coalesce).await
 }

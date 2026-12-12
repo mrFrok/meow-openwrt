@@ -1,10 +1,10 @@
 //! AnyTLS server inbound listener (`listeners: - type: anytls`),
 //! mihomo/Clash Meta compatible.
 //!
-//! Pipeline per accepted connection: TCP keepalive → BoringSSL TLS
-//! accept (or the explicitly opted-in plaintext mode) → AnyTLS auth
-//! preface (`SHA256(password)` + padding) against the multi-user table →
-//! v1/v2 session. Every SYN'd logical stream carries a SOCKS-serialized
+//! Pipeline per accepted connection: accepted-socket TCP posture →
+//! BoringSSL TLS accept (or the explicitly opted-in plaintext mode) →
+//! AnyTLS auth preface (`SHA256(password)` + padding) against the multi-user
+//! table → v1/v2 session. Every SYN'd logical stream carries a SOCKS-serialized
 //! destination: ordinary destinations route through
 //! [`route_inbound_tcp`] like every other inbound; exactly
 //! `sp.v2.udp-over-tcp.arpa:0` opens a UoT v2 association whose packets
@@ -47,7 +47,7 @@ const AUTH_PREFACE_TIMEOUT: Duration = DEFAULT_HANDSHAKE_TIMEOUT;
 /// users/certificate pairing/security modes and hands plain values here
 /// (mirroring `WgListenerSpec`'s relationship to `WgListenerConfig`).
 /// `certificate`/`private_key` stay AS WRITTEN (PEM literal or path);
-/// resolution happens in [`AnytlsListener::prepare`].
+/// resolution happens in [`AnytlsListener::new`].
 pub struct AnytlsListenerSpec {
     /// `(username, SHA256(password))` pairs in declaration order. An
     /// empty table is the upstream reject-all state — the listener
@@ -95,57 +95,80 @@ pub struct AnytlsListener {
     /// knows REMAINING permits, so saturation diagnostics must read
     /// this, not the semaphore (N07).
     conn_max: usize,
-    /// Keepalive posture applied to every accepted socket (see
-    /// [`crate::keepalive`]); `enabled: false` writes no sockopts.
+    /// Keepalive knobs applied to every accepted socket (see
+    /// [`crate::tcp_posture`]); `enabled: false` writes no keepalive
+    /// sockopts. `TCP_NODELAY` is unconditional.
     tcp_keepalive: TcpKeepaliveConfig,
     /// `listeners[].proxy`/`rule` — the named-listener route override
     /// stamped onto every flow's `Metadata` (TCP and UoT).
     route_override: Option<meow_common::InboundRouteOverride>,
 }
 
+type AnytlsBuildResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn padding_factory_from_spec(spec: &AnytlsListenerSpec) -> AnytlsBuildResult<Arc<PaddingFactory>> {
+    // `padding-scheme: ""` is the absent form — mihomo treats an explicit
+    // empty string as "no scheme", i.e. the default factory. Non-empty
+    // values keep their bytes VERBATIM (padding-md5 is computed over them).
+    Ok(match spec.padding_scheme.as_deref() {
+        Some(scheme) if !scheme.is_empty() => {
+            Arc::new(PaddingFactory::new(scheme.as_bytes()).map_err(|e| {
+                meow_common::MeowError::Config(format!("anytls listener: padding-scheme: {e}"))
+            })?)
+        }
+        _ => PaddingFactory::default(),
+    })
+}
+
+fn acceptor_from_spec(
+    spec: &AnytlsListenerSpec,
+) -> AnytlsBuildResult<Option<boring::ssl::SslAcceptor>> {
+    match (&spec.certificate, &spec.private_key) {
+        (Some(cert), Some(key)) => {
+            let (cert_pem, key_pem) = meow_config::load_tls_identity_pair(cert, key, "anytls")
+                .map_err(|e| meow_common::MeowError::Config(e.to_string()))?;
+            Ok(Some(build_tls_acceptor(&cert_pem, &key_pem).map_err(
+                |e| meow_common::MeowError::Config(e.to_string()),
+            )?))
+        }
+        (None, None) if spec.allow_insecure => Ok(None),
+        _ => Err(Box::new(meow_common::MeowError::Config(
+            concat!(
+                "anytls listener: certificate + private-key must be provided together, ",
+                "or allow-insecure: true set"
+            )
+            .into(),
+        ))),
+    }
+}
+
+/// Validate the offline-checkable AnyTLS listener construction inputs with
+/// the exact loading/parsing path [`AnytlsListener::new`] uses: padding
+/// scheme construction plus PEM identity resolution, certificate/key parsing
+/// and key-pair matching. This performs bounded local file I/O for path-form
+/// PEM but binds no socket and performs no network access.
+pub fn validate_listener_spec(spec: &AnytlsListenerSpec) -> AnytlsBuildResult<()> {
+    let _ = padding_factory_from_spec(spec)?;
+    let _ = acceptor_from_spec(spec)?;
+    Ok(())
+}
+
 impl AnytlsListener {
-    /// Build the listener's non-TLS state. TLS material resolves in
-    /// [`Self::prepare`] so a missing/invalid PEM surfaces eagerly at
-    /// spawn — never inside a detached accept task.
+    /// Build the listener, eagerly resolving TLS material and padding scheme
+    /// so a missing/invalid PEM surfaces at construction time rather than
+    /// inside a detached accept task.
     pub fn new(
         tunnel: Tunnel,
         name: String,
         spec: AnytlsListenerSpec,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let padding = padding_factory_from_spec(&spec)?;
+        let acceptor = acceptor_from_spec(&spec)?.map(Arc::new);
         let users: UserMap = spec
             .users
             .into_iter()
             .map(|(name, digest)| (digest, name))
             .collect();
-        // `padding-scheme: ""` is the absent form — mihomo treats an
-        // explicit empty string as "no scheme", i.e. the default
-        // factory. Non-empty values keep their bytes VERBATIM (the
-        // padding-md5 is computed over them).
-        let padding = match spec.padding_scheme.as_deref() {
-            Some(scheme) if !scheme.is_empty() => {
-                Arc::new(PaddingFactory::new(scheme.as_bytes()).map_err(|e| {
-                    meow_common::MeowError::Config(format!("anytls listener: padding-scheme: {e}"))
-                })?)
-            }
-            _ => PaddingFactory::default(),
-        };
-        let acceptor = match (&spec.certificate, &spec.private_key) {
-            (Some(cert), Some(key)) => {
-                let (cert_pem, key_pem) = load_identity_pair(cert, key)
-                    .map_err(|e| meow_common::MeowError::Config(e.to_string()))?;
-                Some(Arc::new(build_tls_acceptor(&cert_pem, &key_pem).map_err(
-                    |e| meow_common::MeowError::Config(e.to_string()),
-                )?))
-            }
-            (None, None) if spec.allow_insecure => None,
-            _ => {
-                return Err(Box::new(meow_common::MeowError::Config(
-                    "anytls listener: certificate + private-key must be provided together, \
-                     or allow-insecure: true set"
-                        .into(),
-                )));
-            }
-        };
         Ok(Self {
             tunnel,
             name,
@@ -158,13 +181,6 @@ impl AnytlsListener {
             tcp_keepalive: TcpKeepaliveConfig::default(),
             route_override: None,
         })
-    }
-
-    /// No-op placeholder for parity with other listeners' prepare/step
-    /// split — `new` already resolves TLS eagerly, so there is nothing
-    /// deferred. Kept so the spawn arm reads like its neighbours.
-    pub fn prepare(self) -> Self {
-        self
     }
 
     /// Override the concurrent-inbound cap (default
@@ -250,7 +266,7 @@ impl AnytlsListener {
                 None
             };
 
-            crate::keepalive::apply(&stream, self.tcp_keepalive, &self.name);
+            crate::tcp_posture::apply(&stream, self.tcp_keepalive, &self.name);
 
             let listener = Arc::clone(self);
             tokio::spawn(async move {
@@ -463,7 +479,7 @@ async fn handle_stream_inner(
         route_override,
     } = &ctx;
     let stream_id = stream.id();
-    let mut io = StreamIo(Arc::clone(&stream));
+    let mut io = StreamIo::new(Arc::clone(&stream));
     let dest = match tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, uot::read_socks_addr(&mut io))
         .await
     {
@@ -585,69 +601,6 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'st
 {
 }
 
-/// `certificate`/`private-key` → PEM bytes: both `-----BEGIN` strings
-/// are inline material; anything else is a pair of file paths resolved
-/// through the shared home-contained resolver — the same contract
-/// `external-controller-tls` keeps (`load_identity_pair` in meow-api),
-/// duplicated here so the listener crate does not depend on the API.
-fn load_identity_pair(cert: &str, key: &str) -> Result<(Vec<u8>, Vec<u8>), anyhow::Error> {
-    let cert_inline = cert.contains("-----BEGIN");
-    let key_inline = key.contains("-----BEGIN");
-    if cert_inline != key_inline {
-        anyhow::bail!(
-            "anytls certificate and private-key must be both inline PEM or both file paths"
-        );
-    }
-    if cert_inline {
-        return Ok((cert.as_bytes().to_vec(), key.as_bytes().to_vec()));
-    }
-    let cert_path = std::path::Path::new(cert);
-    let key_path = std::path::Path::new(key);
-    let cert_resolved = meow_config::resolve_home_contained(cert_path)
-        .map_err(|e| anyhow::anyhow!("anytls certificate: {e}"))?;
-    let key_resolved = meow_config::resolve_home_contained(key_path)
-        .map_err(|e| anyhow::anyhow!("anytls private-key: {e}"))?;
-    Ok((
-        read_pem_file(&cert_resolved, "anytls certificate")?,
-        read_pem_file(&key_resolved, "anytls private-key")?,
-    ))
-}
-
-/// PEM files are capped like the API endpoint's (`MAX_PEM_FILE_BYTES`
-/// there): a certificate chain is tens of KiB, never megabytes.
-const MAX_PEM_FILE_BYTES: u64 = 1 << 20;
-
-/// Bounded regular-file PEM read — regular files only, `O_NONBLOCK`
-/// against FIFOs, hard byte cap (same discipline as meow-api's
-/// `read_pem_file`).
-fn read_pem_file(path: &std::path::Path, what: &str) -> Result<Vec<u8>, anyhow::Error> {
-    use std::io::Read;
-    let meta = std::fs::metadata(path)
-        .map_err(|e| anyhow::anyhow!("{what}: cannot stat {}: {e}", path.display()))?;
-    if !meta.is_file() {
-        anyhow::bail!("{what}: {} is not a regular file", path.display());
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
-    let file = opts
-        .open(path)
-        .map_err(|e| anyhow::anyhow!("{what}: cannot open {}: {e}", path.display()))?;
-    let mut buf = Vec::new();
-    file.take(MAX_PEM_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| anyhow::anyhow!("{what}: cannot read {}: {e}", path.display()))?;
-    if buf.len() as u64 > MAX_PEM_FILE_BYTES {
-        anyhow::bail!(
-            "{what}: {} exceeds {} bytes",
-            path.display(),
-            MAX_PEM_FILE_BYTES
-        );
-    }
-    Ok(buf)
-}
-
 /// BoringSSL acceptor for the AnyTLS inbound: `mozilla_intermediate_v5`
 /// (TLS 1.2+), certificate chain + key from PEM — and deliberately NO
 /// ALPN. AnyTLS carries no ALPN contract (upstream sets none on the
@@ -696,6 +649,7 @@ mod tests {
     use super::*;
     use anytls_rs::hash_password;
     use anytls_rs::padding::{PaddingFactory, DEFAULT_PADDING_SCHEME};
+    use sha2::{Digest, Sha256};
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
@@ -808,7 +762,114 @@ mod tests {
         }
     }
 
-    fn echo_tunnel(proxy: &Arc<EchoTcpProxy>) -> Tunnel {
+    type SinkValidation = Result<(usize, [u8; 32]), String>;
+    type SharedSinkValidation = Arc<StdMutex<Option<SinkValidation>>>;
+
+    /// Routed upload sink: consume exactly the test payload while the stream
+    /// stays open, validate byte count and hash, then write one reply.
+    struct SinkTcpProxy {
+        dials: AtomicUsize,
+        expected_len: usize,
+        expected_hash: [u8; 32],
+        validation: SharedSinkValidation,
+        health: meow_common::ProxyHealth,
+    }
+
+    impl SinkTcpProxy {
+        fn new(expected_len: usize, expected_hash: [u8; 32]) -> Self {
+            Self {
+                dials: AtomicUsize::new(0),
+                expected_len,
+                expected_hash,
+                validation: Arc::new(StdMutex::new(None)),
+                health: meow_common::ProxyHealth::new(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for SinkTcpProxy {
+        fn name(&self) -> &str {
+            "sink-tcp"
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Direct
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            let (io, mut peer) = tokio::io::duplex(1 << 16);
+            let expected_len = self.expected_len;
+            let expected_hash = self.expected_hash;
+            let validation = Arc::clone(&self.validation);
+            tokio::spawn(async move {
+                let mut received = 0usize;
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 8192];
+                while received < expected_len {
+                    match peer.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            received += n;
+                            hasher.update(&buf[..n]);
+                        }
+                    }
+                }
+                let digest: [u8; 32] = hasher.finalize().into();
+                let result = if received != expected_len {
+                    Err(format!(
+                        "received {received} bytes, expected {expected_len}"
+                    ))
+                } else if digest != expected_hash {
+                    Err("upload hash mismatch".to_string())
+                } else {
+                    Ok((received, digest))
+                };
+                *validation.lock().unwrap() = Some(result);
+                // The client deliberately keeps the stream open; reaching the
+                // fixed upload size is the application-level reply trigger.
+                let _ = peer.write_all(b"upload-ok").await;
+            });
+            Ok(Box::new(EchoConn(io)))
+        }
+        async fn dial_udp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            Err(meow_common::MeowError::NotSupported("no udp".into()))
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl meow_common::Proxy for SinkTcpProxy {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    fn tunnel_with_proxy(name: &str, proxy: Arc<dyn meow_common::Proxy>) -> Tunnel {
         let resolver = std::sync::Arc::new(meow_dns::Resolver::new(
             vec![],
             vec![],
@@ -820,15 +881,14 @@ mod tests {
         let tunnel = Tunnel::new(resolver);
         let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
         let mut proxies = res.proxies;
-        proxies.insert(
-            "echo-tcp".into(),
-            Arc::clone(proxy) as Arc<dyn meow_common::Proxy>,
-        );
+        proxies.insert(name.into(), proxy);
         tunnel.update_proxies(proxies, res.dialer_registry);
-        tunnel.update_rules(vec![Box::new(meow_rules::final_rule::FinalRule::new(
-            "echo-tcp",
-        ))]);
+        tunnel.update_rules(vec![Box::new(meow_rules::final_rule::FinalRule::new(name))]);
         tunnel
+    }
+
+    fn echo_tunnel(proxy: &Arc<EchoTcpProxy>) -> Tunnel {
+        tunnel_with_proxy("echo-tcp", Arc::clone(proxy) as Arc<dyn meow_common::Proxy>)
     }
 
     fn digest(password: &str) -> [u8; 32] {
@@ -871,6 +931,61 @@ mod tests {
         v.extend_from_slice(host.as_bytes());
         v.extend_from_slice(&port.to_be_bytes());
         v
+    }
+
+    /// `validate_listener_spec` (`-t`) and `AnytlsListener::new` (runtime)
+    /// share `acceptor_from_spec`; both diagnostic surfaces are scanned so a
+    /// PEM marker accidentally omitted from private-key material can never
+    /// be echoed as a pseudo-path.
+    #[test]
+    fn tls_identity_errors_never_echo_private_key_on_either_constructor_path() {
+        const PRIVATE_KEY: &str = "ak7A9f2Qm8Zx4Lw1Vc6N3y";
+        let dir = tempfile::tempdir().unwrap();
+        meow_common::set_home_dir(dir.path().to_path_buf());
+        // Keep the one-shot process home alive even if another test won the
+        // OnceLock first; either way the cert lives under the effective home.
+        let home = meow_common::resolved_home_dir();
+        let unique = home.join(format!("anytls-pem-test-{}", std::process::id()));
+        std::fs::create_dir_all(&unique).unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(unique.join("cert.pem"), cert.cert.pem()).unwrap();
+        let cert_rel = unique
+            .strip_prefix(&home)
+            .unwrap()
+            .join("cert.pem")
+            .to_string_lossy()
+            .into_owned();
+        let spec = || AnytlsListenerSpec {
+            users: vec![("alice".into(), digest("pw"))],
+            certificate: Some(cert_rel.clone()),
+            private_key: Some(PRIVATE_KEY.into()),
+            allow_insecure: false,
+            padding_scheme: None,
+        };
+
+        let validate_err = validate_listener_spec(&spec()).unwrap_err().to_string();
+        let proxy = Arc::new(EchoTcpProxy {
+            dials: AtomicUsize::new(0),
+            seen: StdMutex::new(Vec::new()),
+            health: meow_common::ProxyHealth::new(),
+        });
+        let runtime_err = match AnytlsListener::new(echo_tunnel(&proxy), "in-a".into(), spec()) {
+            Ok(_) => panic!("path-shaped private-key material must fail listener construction"),
+            Err(err) => err.to_string(),
+        };
+        for err in [validate_err, runtime_err] {
+            assert!(err.contains("private-key"), "{err}");
+            assert!(!err.contains(PRIVATE_KEY), "{err}");
+            for window in PRIVATE_KEY.as_bytes().windows(4) {
+                let fragment = std::str::from_utf8(window).unwrap();
+                assert!(
+                    !err.contains(fragment),
+                    "constructor diagnostic leaks fragment {fragment:?}: {err}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&unique);
+        std::mem::forget(dir);
     }
 
     /// F21: auth → settings → healthy stream (SynAck + echo data) →
@@ -997,6 +1112,95 @@ mod tests {
         })
         .await
         .expect("production entry test timed out");
+    }
+
+    /// Loopback regression for receive-queue backpressure: an unthrottled
+    /// 32 MiB upload crosses the production listener, tunnel, and routed sink
+    /// byte-exactly while the stream remains open until the sink's reply.
+    #[tokio::test]
+    async fn production_entry_unthrottled_32mib_upload_reaches_routed_sink() {
+        const UPLOAD_LEN: usize = 32 * 1024 * 1024;
+        const FRAME_CHUNK: usize = 32 * 1024;
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let payload: Vec<u8> = (0..UPLOAD_LEN).map(|i| (i % 251) as u8).collect();
+            let expected_hash: [u8; 32] = Sha256::digest(&payload).into();
+            let proxy = Arc::new(SinkTcpProxy::new(UPLOAD_LEN, expected_hash));
+            let tunnel = tunnel_with_proxy(
+                "sink-tcp",
+                Arc::clone(&proxy) as Arc<dyn meow_common::Proxy>,
+            );
+            let listener = AnytlsListener::new(
+                tunnel,
+                "in-upload".into(),
+                AnytlsListenerSpec {
+                    users: vec![("alice".into(), digest("pw"))],
+                    certificate: None,
+                    private_key: None,
+                    allow_insecure: true,
+                    padding_scheme: None,
+                },
+            )
+            .unwrap();
+            let bound = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = bound.local_addr().unwrap().port();
+            let server = tokio::spawn(async move { Arc::new(listener).run_on(bound).await });
+
+            let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            client.write_all(&digest("pw")).await.unwrap();
+            client.write_u16(0).await.unwrap();
+            let md5 = PaddingFactory::new(DEFAULT_PADDING_SCHEME.as_bytes())
+                .unwrap()
+                .md5()
+                .to_string();
+            write_frame(
+                &mut client,
+                4,
+                0,
+                format!("v=2\npadding-md5={md5}").as_bytes(),
+            )
+            .await;
+            let (cmd, _sid, _) = read_frame(&mut client).await;
+            assert_eq!(cmd, 10, "expected ServerSettings, got cmd {cmd}");
+
+            write_frame(&mut client, 1, 9, &[]).await;
+            write_frame(&mut client, 2, 9, &socks_ipv4([10, 0, 0, 8], 443)).await;
+            let (cmd, sid, _) = read_frame(&mut client).await;
+            assert_eq!((cmd, sid), (7, 9), "expected SynAck sid=9");
+
+            // No pacing or application-level chunks beyond the wire frame
+            // size: socket/TCP backpressure is the only throttle. No FIN or
+            // shutdown is sent before the reply, so this exercises upload
+            // backpressure rather than half-close recovery.
+            for chunk in payload.chunks(FRAME_CHUNK) {
+                write_frame(&mut client, 2, 9, chunk).await;
+            }
+
+            let (cmd, sid, data) = read_frame(&mut client).await;
+            assert_eq!(
+                (cmd, sid),
+                (2, 9),
+                "the first post-upload frame must be the sink reply, not an overflow FIN"
+            );
+            assert_eq!(data, b"upload-ok");
+            let validation = proxy
+                .validation
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("sink finished without recording validation");
+            assert_eq!(validation, Ok((UPLOAD_LEN, expected_hash)));
+            assert_eq!(proxy.dials.load(Ordering::SeqCst), 1);
+
+            client.shutdown().await.unwrap();
+            drop(client);
+            server.abort();
+            let _ = server.await;
+        })
+        .await
+        .expect("32 MiB upload regression timed out");
     }
 
     /// F21 auth edge: a wrong digest gets NO response bytes — the

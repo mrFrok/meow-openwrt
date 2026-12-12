@@ -10,12 +10,39 @@ use super::{Config, Error, Result};
 use boring::ssl::{SslContextBuilder, SslMethod, SslVerifyMode};
 use boring::x509::X509StoreContextRef;
 use sha2::{Digest, Sha256};
+use std::net::IpAddr;
 
 pub(crate) use super::params::MAX_SEND_UDP_PAYLOAD;
 use super::params::*;
 
+/// Parse an IP literal from a TLS server name (accepting optional IPv6
+/// brackets such as `[::1]`).
+pub(super) fn parse_ip_literal(name: &str) -> Option<IpAddr> {
+    let bare = name
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(name);
+    bare.parse().ok()
+}
+
 /// Build a client `quiche::Config` for the given hysteria2 config.
-pub fn build_quiche_config(config: &Config) -> Result<quiche::Config> {
+///
+/// When `verify_ip` is `Some(ip)`, the caller omits TLS SNI from
+/// `quiche::connect` (RFC 6066 §3 forbids IP literals in SNI) and WebPKI mode
+/// pins `set_ip(ip)` on the verify store so BoringSSL matches the certificate's
+/// `iPAddress` SAN.
+pub(super) fn build_quiche_config(
+    config: &Config,
+    verify_ip: Option<IpAddr>,
+) -> Result<quiche::Config> {
+    build_quiche_config_inner(config, verify_ip, &[])
+}
+
+fn build_quiche_config_inner(
+    config: &Config,
+    verify_ip: Option<IpAddr>,
+    extra_roots: &[&boring::x509::X509],
+) -> Result<quiche::Config> {
     let mut ssl = SslContextBuilder::new(SslMethod::tls())
         .map_err(|e| Error::tls(format!("boring SslContextBuilder: {e}")))?;
 
@@ -28,7 +55,7 @@ pub fn build_quiche_config(config: &Config) -> Result<quiche::Config> {
         }
         CertVerifier::Insecure => ssl.set_verify(SslVerifyMode::NONE),
         CertVerifier::WebPki => {
-            seed_roots(&mut ssl)?;
+            seed_roots(&mut ssl, verify_ip, extra_roots)?;
             ssl.set_verify_callback(
                 SslVerifyMode::PEER,
                 meow_transport::tls::distrust::verify_callback,
@@ -36,9 +63,11 @@ pub fn build_quiche_config(config: &Config) -> Result<quiche::Config> {
         }
     }
 
-    // quiche installs the SNI as the verify-param hostname per connection and
-    // only touches the verify mode through `verify_peer`, which the client
-    // never calls, so the choice above is what BoringSSL enforces.
+    // For a DNS name, quiche installs the SNI as the verify-param hostname per
+    // connection and only touches the verify mode through `verify_peer`, which
+    // the client never calls, so the choice above is what BoringSSL enforces.
+    // For an IP literal, `quiche::connect` receives `None` and `seed_roots`
+    // pins `set_ip` on the store so BoringSSL verifies the `iPAddress` SAN.
     let mut quic = quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, ssl)
         .map_err(|e| Error::tls(format!("quiche config: {e}")))?;
 
@@ -139,13 +168,28 @@ fn leaf_matches_pin(ctx: &mut X509StoreContextRef, expected: &[u8; 32]) -> bool 
 /// pre-parsed and shared (`meow_transport::tls::mozilla_roots`): parsing
 /// ~150 certificates each time cost CPU per connect and kept a private copy
 /// alive with every connection.
-fn seed_roots(ssl: &mut SslContextBuilder) -> Result<()> {
+fn seed_roots(
+    ssl: &mut SslContextBuilder,
+    verify_ip: Option<IpAddr>,
+    extra_roots: &[&boring::x509::X509],
+) -> Result<()> {
     let mut store = boring::x509::store::X509StoreBuilder::new()
         .map_err(|e| Error::tls(format!("X509StoreBuilder: {e}")))?;
     for x509 in meow_transport::tls::mozilla_roots() {
         store
             .add_cert(x509.clone())
             .map_err(|e| Error::tls(format!("root store add_cert: {e}")))?;
+    }
+    for x509 in extra_roots {
+        store
+            .add_cert((*x509).clone())
+            .map_err(|e| Error::tls(format!("extra root add_cert: {e}")))?;
+    }
+    if let Some(ip) = verify_ip {
+        store
+            .verify_param_mut()
+            .set_ip(ip)
+            .map_err(|e| Error::tls(format!("verify IP {ip}: {e}")))?;
     }
     ssl.set_cert_store_builder(store);
     Ok(())
@@ -181,7 +225,7 @@ mod tests {
             insecure: true,
             ..Config::default()
         };
-        assert!(build_quiche_config(&cfg).is_ok());
+        assert!(build_quiche_config(&cfg, None).is_ok());
     }
 
     /// `skip-cert-verify: true` alongside a `fingerprint` used to win, quietly
@@ -345,9 +389,17 @@ mod tests {
         client_cfg: &Config,
         server_ssl: SslContextBuilder,
     ) -> std::result::Result<(), String> {
+        handshake_with_roots(client_cfg, server_ssl, &[]).await
+    }
+
+    async fn handshake_with_roots(
+        client_cfg: &Config,
+        server_ssl: SslContextBuilder,
+        extra_roots: &[&X509],
+    ) -> std::result::Result<(), String> {
         tokio::time::timeout(
             Duration::from_secs(10),
-            handshake_inner(client_cfg, server_ssl),
+            handshake_inner(client_cfg, server_ssl, extra_roots),
         )
         .await
         .map_err(|_| "local QUIC handshake must finish".to_string())?
@@ -356,6 +408,7 @@ mod tests {
     async fn handshake_inner(
         client_cfg: &Config,
         server_ssl: SslContextBuilder,
+        extra_roots: &[&X509],
     ) -> std::result::Result<(), String> {
         let mut server_config =
             quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, server_ssl)
@@ -373,10 +426,17 @@ mod tests {
         let server_addr = server_sock.local_addr().unwrap();
         let client_addr = client_sock.local_addr().unwrap();
 
-        let mut client_config = build_quiche_config(client_cfg).map_err(|e| e.to_string())?;
+        let verify_ip = parse_ip_literal(&client_cfg.server_name);
+        let mut client_config = build_quiche_config_inner(client_cfg, verify_ip, extra_roots)
+            .map_err(|e| e.to_string())?;
         let scid = quiche::ConnectionId::from_ref(&[7u8; quiche::MAX_CONN_ID_LEN]);
+        let quiche_sni = if verify_ip.is_some() {
+            None
+        } else {
+            Some(client_cfg.server_name.as_str())
+        };
         let mut client = quiche::connect(
-            Some(&client_cfg.server_name),
+            quiche_sni,
             &scid,
             client_addr,
             server_addr,
@@ -436,6 +496,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Production `build_quiche_config` never calls `set_curves_list`, and
+    /// quiche keeps the BoringSSL context it is given. The handshake must
+    /// therefore select X25519MLKEM768. quiche's `Connection` does not
+    /// expose the group; the server info callback records it.
+    #[tokio::test]
+    async fn production_quic_config_negotiates_x25519mlkem768() {
+        let server = self_signed("hy2.example");
+        let mut ssl = server_ssl(&server, None);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = std::sync::Arc::clone(&seen);
+        ssl.set_info_callback(move |ssl, _mode, _value| {
+            if let Some(name) = ssl.curve_name() {
+                *slot.lock().expect("curve slot") = Some(name.to_owned());
+            }
+        });
+        handshake(&client_config("hy2.example", true, ""), ssl)
+            .await
+            .expect("production QUIC config must complete");
+        assert_eq!(
+            seen.lock().expect("curve slot").as_deref(),
+            Some("X25519MLKEM768"),
+            "quiche must keep BoringSSL's default hybrid group"
+        );
     }
 
     /// The point of pinning: a self-signed server plus the matching
@@ -505,6 +590,30 @@ mod tests {
         )
         .await;
         let err = result.expect_err("an unrelated leaf must be rejected");
+        assert!(is_tls_alert(&err), "expected a TLS alert, got {err}");
+    }
+
+    /// Bare-IP targets verify against `iPAddress` SANs via `set_ip` (without
+    /// sending an invalid IP SNI) and reject mismatched IP SAN certificates.
+    #[tokio::test]
+    async fn webpki_verifies_ip_literal_san() {
+        let matching = self_signed("127.0.0.1");
+        handshake_with_roots(
+            &client_config("127.0.0.1", false, ""),
+            server_ssl(&matching, None),
+            &[&matching.cert],
+        )
+        .await
+        .expect("matching iPAddress SAN must succeed");
+
+        let mismatched = self_signed("127.0.0.2");
+        let err = handshake_with_roots(
+            &client_config("127.0.0.1", false, ""),
+            server_ssl(&mismatched, None),
+            &[&mismatched.cert],
+        )
+        .await
+        .expect_err("mismatched iPAddress SAN must be rejected");
         assert!(is_tls_alert(&err), "expected a TLS alert, got {err}");
     }
 }

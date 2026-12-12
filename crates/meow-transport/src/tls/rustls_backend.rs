@@ -102,6 +102,25 @@ fn mozilla_store() -> &'static rustls::RootCertStore {
     })
 }
 
+/// Native trust anchors from the platform store, loaded once. Consulted
+/// only when [`super::TlsLayer::with_system_roots`] asks for them (internal
+/// HTTPS), mirroring the BoringSSL backend; outbound proxy TLS stays on the
+/// Mozilla bundle.
+fn native_roots() -> &'static [CertificateDer<'static>] {
+    static ROOTS: OnceLock<Vec<CertificateDer<'static>>> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let loaded = rustls_native_certs::load_native_certs();
+        if !loaded.errors.is_empty() {
+            warn!(
+                errors = loaded.errors.len(),
+                "rustls: native CA store reported errors; continuing with the \
+                 certificates it returned"
+            );
+        }
+        loaded.certs
+    })
+}
+
 pub(crate) fn fingerprint_is_known(_fp: &str) -> bool {
     false
 }
@@ -261,6 +280,7 @@ impl ServerCertVerifier for MeowVerifier {
 #[derive(PartialEq, Eq, Hash)]
 struct ConfigKey {
     skip_cert_verify: bool,
+    include_system_roots: bool,
     alpn: Vec<String>,
     curves: Option<String>,
     min_version: Option<TlsVersion>,
@@ -291,7 +311,7 @@ fn versions(
     Ok(v)
 }
 
-fn build_config(config: &TlsConfig) -> Result<rustls::ClientConfig> {
+fn build_config(config: &TlsConfig, include_system_roots: bool) -> Result<rustls::ClientConfig> {
     let mut provider = (*provider()).clone();
     if let Some(curves) = &config.curves {
         provider.kx_groups = kx_groups(curves)?;
@@ -301,10 +321,23 @@ fn build_config(config: &TlsConfig) -> Result<rustls::ClientConfig> {
         .with_protocol_versions(&versions(config.min_version, config.max_version)?)
         .map_err(|e| TransportError::Tls(format!("rustls protocol versions: {e}")))?;
 
-    let roots = if config.additional_roots.is_empty() {
+    let roots = if config.additional_roots.is_empty() && !include_system_roots {
         Arc::new(mozilla_store().clone())
     } else {
         let mut s = mozilla_store().clone();
+        if include_system_roots {
+            let native = native_roots();
+            let (added, bad) = s.add_parsable_certificates(native.iter().cloned());
+            if bad > 0 {
+                tracing::debug!("rustls: {bad} native roots unparsable, skipped");
+            }
+            if added == 0 && !native.is_empty() {
+                tracing::debug!(
+                    "rustls: no native root added ({} present, all already covered)",
+                    native.len()
+                );
+            }
+        }
         for der in &config.additional_roots {
             s.add(CertificateDer::from(der.clone())).map_err(|e| {
                 TransportError::Config(format!("additional_roots: invalid CA cert: {e}"))
@@ -356,13 +389,17 @@ fn build_config(config: &TlsConfig) -> Result<rustls::ClientConfig> {
 
 /// A shared `ClientConfig` per shaping key (each owns a root-store clone);
 /// configs with extra roots or a client certificate are built privately.
-fn shared_config(config: &TlsConfig) -> Result<Arc<rustls::ClientConfig>> {
+fn shared_config(
+    config: &TlsConfig,
+    include_system_roots: bool,
+) -> Result<Arc<rustls::ClientConfig>> {
     static CACHE: OnceLock<Mutex<HashMap<ConfigKey, Arc<rustls::ClientConfig>>>> = OnceLock::new();
     if !config.additional_roots.is_empty() || config.client_cert.is_some() {
-        return Ok(Arc::new(build_config(config)?));
+        return Ok(Arc::new(build_config(config, include_system_roots)?));
     }
     let key = ConfigKey {
         skip_cert_verify: config.skip_cert_verify,
+        include_system_roots,
         alpn: config.alpn.clone(),
         curves: config.curves.clone(),
         min_version: config.min_version,
@@ -378,7 +415,7 @@ fn shared_config(config: &TlsConfig) -> Result<Arc<rustls::ClientConfig>> {
     {
         return Ok(Arc::clone(c));
     }
-    let built = Arc::new(build_config(config)?);
+    let built = Arc::new(build_config(config, include_system_roots)?);
     let mut map = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -389,7 +426,7 @@ fn shared_config(config: &TlsConfig) -> Result<Arc<rustls::ClientConfig>> {
 /// hysteria2 quinn driver hands to QUIC.
 pub fn client_config(config: &TlsConfig) -> Result<Arc<rustls::ClientConfig>> {
     RustlsInner::validate(config)?;
-    shared_config(config)
+    shared_config(config, false)
 }
 
 // ─── connector ────────────────────────────────────────────────────────────────
@@ -426,6 +463,13 @@ impl RustlsInner {
     }
 
     pub(super) fn new(config: &TlsConfig) -> Result<Self> {
+        Self::new_with_system_roots(config, false)
+    }
+
+    pub(super) fn new_with_system_roots(
+        config: &TlsConfig,
+        include_system_roots: bool,
+    ) -> Result<Self> {
         Self::validate(config)?;
         if let Some(fp) = &config.fingerprint {
             warn_fingerprint_once(fp);
@@ -434,7 +478,10 @@ impl RustlsInner {
         let server_name = ServerName::try_from(unbracket_ip_literal(sni).to_owned())
             .map_err(|e| TransportError::Config(format!("invalid SNI '{sni}': {e}")))?;
         Ok(Self {
-            connector: tokio_rustls::TlsConnector::from(shared_config(config)?),
+            connector: tokio_rustls::TlsConnector::from(shared_config(
+                config,
+                include_system_roots,
+            )?),
             server_name,
         })
     }

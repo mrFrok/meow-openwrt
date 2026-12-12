@@ -37,7 +37,8 @@
 //!
 //! The per-process BoringSSL `SSL_CTX` is memoised keyed on the
 //! [`TlsConfig`] fields that shape it (`fingerprint`, `curves`,
-//! `alpn`, `skip_cert_verify`).  A subscription with hundreds of TLS
+//! `alpn`, `skip_cert_verify`) plus whether [`TlsLayer::with_system_roots`]
+//! asked for a native-store snapshot.  A subscription with hundreds of TLS
 //! proxies therefore costs one context per distinct key rather than
 //! one per proxy.
 //! Configs carrying `additional_roots` / `client_cert` (or the
@@ -57,6 +58,8 @@ pub(crate) mod boring_stream;
 pub mod distrust;
 #[cfg(not(boring))]
 pub mod rustls_backend;
+#[cfg(boring)]
+pub mod server;
 
 /// The Mozilla CA bundle, parsed once per process. `X509` is refcounted,
 /// so a store built from these clones shares the parsed certificates.
@@ -75,9 +78,10 @@ use rustls_backend::RustlsInner as Inner;
 /// Source of the ECH config list.
 ///
 /// DNS-sourced ECH (`ech-opts.enable = true` without `ech-opts.config`) is
-/// resolved by `meow_config::ech_dns` before this layer is built — the DNS
-/// HTTPS-record answer lands here as `Config` bytes, so the enum only ever
-/// carries an inline list.
+/// resolved by `meow_config::ech_dns` before this layer is built — a
+/// successful HTTPS-record answer lands here as `Config` bytes. A failed
+/// lookup leaves [`TlsConfig::ech_required`] set and this field empty, so
+/// the dial fails instead of sending a cleartext ClientHello.
 #[derive(Debug, Clone)]
 pub enum EchOpts {
     /// Inline ECH config list bytes, base64-decoded by `meow-config` before
@@ -89,13 +93,22 @@ pub enum EchOpts {
 
 /// REALITY client authentication parameters for TLS-based outbound proxies.
 ///
+/// Raw ML-DSA-65 public key size (FIPS 204). `reality-opts.mldsa65-verify`
+/// and a share link's `pqv` must decode to this many bytes.
+pub const MLDSA65_PUBLIC_KEY_LEN: usize = 1952;
+
 /// Built by `meow-config` from `reality-opts:`. The public key is the server's
 /// X25519 public key, and `short_id` is the decoded, zero-padded short id.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RealityConfig {
     pub public_key: [u8; 32],
     pub short_id: [u8; 8],
     pub support_x25519_mlkem768: bool,
+    /// Server ML-DSA-65 public key from `reality-opts.mldsa65-verify` /
+    /// share-link `pqv`. `None` keeps the HMAC-only REALITY check. `Some`
+    /// requires the leaf's first extension to be a signature over
+    /// `HMAC-SHA512(authKey, ed25519_pub || ClientHello || ServerHello)`.
+    pub mldsa65_verify: Option<Box<[u8; MLDSA65_PUBLIC_KEY_LEN]>>,
     /// Clock for the REALITY auth-payload timestamp. `meow-config` sets
     /// this to the daemon's protocol clock (`meow_common::protocol_now`)
     /// so an `ntp:`-observed offset reaches the one protocol field a
@@ -103,6 +116,24 @@ pub struct RealityConfig {
     /// (issue #974). A bare `fn` keeps `meow-transport` dependency-free
     /// (ADR-0001).
     pub protocol_clock: Option<fn() -> std::time::SystemTime>,
+}
+
+impl std::fmt::Debug for RealityConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealityConfig")
+            .field("public_key", &self.public_key)
+            .field("short_id", &self.short_id)
+            .field("support_x25519_mlkem768", &self.support_x25519_mlkem768)
+            .field(
+                "mldsa65_verify",
+                &self
+                    .mldsa65_verify
+                    .as_ref()
+                    .map(|_| format!("<{MLDSA65_PUBLIC_KEY_LEN} bytes>")),
+            )
+            .field("protocol_clock", &self.protocol_clock.is_some())
+            .finish()
+    }
 }
 
 /// TLS layer configuration, built by `meow-config` from YAML and passed
@@ -166,14 +197,26 @@ pub struct TlsConfig {
     pub fingerprint: Option<String>,
 
     /// `supported_groups` override (BoringSSL colon-separated names, e.g.
-    /// `"X25519:P-256:P-384"`).  `None` → BoringSSL's default — which in
-    /// the BoringSSL vendored by boring-sys ≥5.x includes the
-    /// `X25519MLKEM768` post-quantum key share (boring-pq.patch).
-    /// Protocols that must not offer hybrid PQ (shadow-tls v2: upstream
-    /// strips it because it breaks v2 servers) pin a classic list here.
+    /// `"X25519:P-256:P-384"`).  `None` → the resolved fingerprint's
+    /// list, or BoringSSL's default when no profile resolves. That
+    /// default, in the BoringSSL vendored by boring-sys ≥5.x, includes
+    /// the `X25519MLKEM768` post-quantum key share. Unversioned `chrome`
+    /// and `firefox` put that group first; `chrome120` and `firefox120`
+    /// keep the historical lists.
+    ///
     /// Applied after — and therefore overriding — a resolved
     /// [`fingerprint`](Self::fingerprint) profile's own curve list.
     pub curves: Option<String>,
+
+    /// Remove hybrid post-quantum groups after fingerprint shaping.
+    ///
+    /// shadow-tls v2 sets this. A hybrid key share breaks those servers,
+    /// and the removal has to keep the rest of the profile's group list
+    /// (Firefox's P-521, Android's P-256-first order). `random` is
+    /// stripped after the parrot is drawn. When no profile resolves,
+    /// BoringSSL's default hello includes `X25519MLKEM768`, so the flag
+    /// pins `X25519:P-256:P-384` instead.
+    pub strip_hybrid_pq: bool,
 
     /// Extra CA certificates (DER-encoded) added to the root store in
     /// addition to `webpki-roots`.  Used in tests with self-signed certs;
@@ -185,9 +228,18 @@ pub struct TlsConfig {
     /// `Some(EchOpts::Config(bytes))` → inline ECH config list.
     /// DNS-sourced ECH arrives here already resolved; see [`EchOpts`].
     ///
-    /// Applied per connection by BoringSSL; a server `ech_required`
-    /// rejection rotates the stored config to the supplied `retry_configs`.
+    /// Applied per connection by BoringSSL. A server rejection rotates the
+    /// stored config only when the replacement list contains a suite this
+    /// client can offer. BoringSSL otherwise treats an unsupported list as
+    /// success and sends the real SNI in cleartext; this layer refuses
+    /// that handshake.
     pub ech: Option<EchOpts>,
+
+    /// `ech-opts.enable: true` was requested. A dial with no usable
+    /// [`ech`](Self::ech) list fails before any ClientHello is written.
+    /// Unset when ECH was not requested, including a REALITY node whose
+    /// cover SNI makes the option inapplicable.
+    pub ech_required: bool,
 
     /// REALITY authentication options. When present, TLS uses the dedicated
     /// REALITY TLS 1.3 path because the ClientHello session_id must be computed
@@ -210,8 +262,10 @@ impl TlsConfig {
             client_cert: None,
             fingerprint: None,
             curves: None,
+            strip_hybrid_pq: false,
             additional_roots: Vec::new(),
             ech: None,
+            ech_required: false,
             reality: None,
         }
     }
@@ -221,9 +275,9 @@ impl TlsConfig {
 /// actually shapes (`chrome`, `firefox`, `safari`, `ios`, `android`,
 /// `edge`, `random`, plus version-pinned aliases).  Unknown names fall
 /// back to BoringSSL defaults with a warning — callers that must reason
-/// about the *effective* ClientHello (e.g. shadow-tls v2's ML-KEM pin)
-/// use this to tell a resolved profile's own group list from the
-/// default hello.
+/// about the *effective* ClientHello use this to tell a resolved
+/// profile's own group list from the default hello. shadow-tls v2
+/// strips hybrid groups after that resolution (`TlsConfig::strip_hybrid_pq`).
 pub fn is_supported_fingerprint(fp: &str) -> bool {
     #[cfg(boring)]
     {
@@ -296,6 +350,21 @@ impl TlsLayer {
     /// * [`TransportError::Config`] — `client_cert` PEM is unparseable.
     /// * [`TransportError::Tls`] — client cert + key don't match.
     pub fn new(config: &TlsConfig) -> Result<Self> {
+        Self::from_config(config, false)
+    }
+
+    /// Like [`Self::new`], but the verify store is the Mozilla bundle plus a
+    /// process-lifetime snapshot of the OS trust store.
+    ///
+    /// Internal HTTPS (`meow-config::internal_http`) uses this unless
+    /// `MEOW_HTTP_SYSTEM_CA=false`. Outbound proxy TLS stays on [`Self::new`].
+    /// Hostname, chain, and distrust checks are unchanged. Native anchors
+    /// are loaded once; restart to pick up trust-store changes.
+    pub fn with_system_roots(config: &TlsConfig) -> Result<Self> {
+        Self::from_config(config, true)
+    }
+
+    fn from_config(config: &TlsConfig, include_system_roots: bool) -> Result<Self> {
         #[cfg(not(feature = "reality"))]
         if config.reality.is_some() {
             return Err(crate::TransportError::Config(
@@ -349,11 +418,15 @@ impl TlsLayer {
                 fingerprint = ?config.fingerprint,
                 ech = config.ech.is_some(),
                 sni = ?config.sni,
+                include_system_roots,
                 "TLS: BoringSSL backend (lazy init)"
             );
             let fingerprint = config.fingerprint.clone();
             Ok(Self {
-                backend: TlsBackend::Boring(Box::new(LazyBoringInner::new(config))),
+                backend: TlsBackend::Boring(Box::new(LazyBoringInner::new(
+                    config,
+                    include_system_roots,
+                ))),
                 fingerprint,
             })
         }
@@ -361,7 +434,10 @@ impl TlsLayer {
         {
             let fingerprint = config.fingerprint.clone();
             Ok(Self {
-                backend: TlsBackend::Rustls(Box::new(Inner::new(&config)?)),
+                backend: TlsBackend::Rustls(Box::new(Inner::new_with_system_roots(
+                    &config,
+                    include_system_roots,
+                )?)),
                 fingerprint,
             })
         }

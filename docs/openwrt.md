@@ -2,9 +2,9 @@
 
 Official `.ipk` (opkg) and `.apk` (apk-tools v3, OpenWrt 25.12+) packages for
 aarch64 and x86_64 OpenWrt devices are attached to every
-[GitHub release](https://github.com/madeye/meow-rs/releases) (issues
-[#284](https://github.com/madeye/meow-rs/issues/284) and
-[#466](https://github.com/madeye/meow-rs/issues/466); x86_64 since
+[GitHub release](https://github.com/meow-rs/meow-rs/releases) (issues
+[#284](https://github.com/meow-rs/meow-rs/issues/284) and
+[#466](https://github.com/meow-rs/meow-rs/issues/466); x86_64 since
 [#725](https://github.com/meow-rs/meow-rs/issues/725)):
 
 | Package | Architectures |
@@ -25,7 +25,7 @@ that `opkg` accepts the package on your device. The `x86_64` package is for
 OpenWrt's x86/64 target (VMs and mini-PCs).
 
 Rolling alpha `.ipk`s and `.apk`s from `main` are published on the
-[`Prerelease-Alpha`](https://github.com/madeye/meow-rs/releases/tag/Prerelease-Alpha)
+[`Prerelease-Alpha`](https://github.com/meow-rs/meow-rs/releases/tag/Prerelease-Alpha)
 prerelease (unstable). Their version is `<last-release>-alpha.<YYYYMMDDHHMM>.<sha7>-1`,
 which opkg orders above the last stable release and below the next one;
 the `.apk`s use `<last-release>_git<YYYYMMDDHHMM>-r1`, which apk orders the
@@ -155,7 +155,7 @@ not reimplement a dashboard:
   panel password; config path and working directory under Advanced) and the
   transparent proxy (on/off with live status, TCP+UDP or TCP only, LAN
   interface, DNS handling; ports, IPv6 and bypass networks under Advanced).
-  "Proxy IPv6" is offered only in TCP-only mode, the one mode that supports it.
+  "Proxy IPv6" is supported in both TCP+UDP (`tproxy`) and TCP-only (`redirect`) modes.
 - **Log**: meow's entries from the system log, oldest first and following the
   newest entry; text filter, level filter (all / warnings and errors / errors),
   errors in red and warnings in orange, Pause/Resume, and Download.
@@ -175,9 +175,9 @@ contacts only the router's loopback API.
 ## Transparent proxy (gateway / side router)
 
 Enable **Settings → Transparent proxy** (or `uci set meow.tproxy.enabled=1`).
-The default mode needs `kmod-nft-socket` and `kmod-nft-tproxy`; install them
-with `opkg install` (`apk add` on newer OpenWrt). Startup checks the generated
-rules and logs an install hint when kernel support is missing.
+The default mode needs `kmod-nft-tproxy`; install it with `opkg install`
+(`apk add` on newer OpenWrt). Startup checks the generated rules and logs an
+install hint when kernel support is missing.
 `/usr/share/meow/gateway.sh` then loads an nftables table
 `inet meow_gateway` for traffic arriving on the chosen LAN interface:
 
@@ -210,14 +210,22 @@ Saving **Settings** synchronizes the selected local YAML before saving UCI:
   It replaces the router-local `tproxy-port` shorthand and sets
   `routing-mark: 9527` to match the gateway firewall bypass mark.
 - DNS hijacking enables the resolver and sets `dns.listen` to
-  `0.0.0.0:<DNS port>`. Loopback `proxy-server-nameserver` entries pointing
-  at the old DNS listener port are moved to the new port as well. Other
-  upstream DNS settings are retained.
+  `0.0.0.0:<DNS port>` (or `[::]:<DNS port>` when IPv6 capture is enabled).
+  Loopback `proxy-server-nameserver` entries pointing at the old DNS listener
+  port are moved to the new port as well. Other upstream DNS settings are
+  retained.
 - Disabling transparent proxy removes only `tproxy-lan`; custom listeners,
   proxies and rules remain intact. Disabling DNS hijacking stops the firewall
   redirect but leaves the resolver configured for meow's own use.
-- IPv6 capture uses a dual-stack TCP listener in REDIRECT mode. IPv6 with
-  UDP TPROXY is rejected because that listener supports only IPv4.
+- IPv6 capture (`option ipv6 '1'`) works in both `redirect` (dual-stack TCP) and
+  `tproxy` (dual-stack TCP REDIRECT + family-split `tproxy ip`/`tproxy ip6` UDP
+  with `ip -6 rule` policy routing). Link-local (`fe80::/10`) and multicast
+  (`ff00::/8`, e.g. NDP/mDNS) stay bypassed ahead of IPv6 DNS hijacking, and
+  `gateway.sh` intentionally omits a `socket transparent` divert shortcut so
+  sustained UDP flows are not swallowed by meow's write-only transparent reply
+  sockets. If you configure a ULA `dns.fake-ip-range6` pool (inside `fc00::/7`),
+  set `uci set meow.tproxy.fake_ip_range6='<cidr>'` so it is captured ahead of
+  `@reserved6`.
 
 The candidate YAML is checked with `meow -t` before replacement. Validation
 and upload errors prevent the UCI save; a subsequent UCI save failure restores

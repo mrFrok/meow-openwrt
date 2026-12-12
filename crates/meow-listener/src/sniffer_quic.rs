@@ -189,6 +189,10 @@ impl QuicSniffer {
                     let Some(end) = off.checked_add(len) else {
                         return false;
                     };
+                    if len == 0 {
+                        p = q;
+                        continue;
+                    }
                     if len > q.len() || end > MAX_CRYPTO {
                         return false;
                     }
@@ -201,12 +205,7 @@ impl QuicSniffer {
                         self.chunks.push((o, q[o - off..o - off + l].to_vec()));
                         self.total += l;
                     }
-                    // Defensive belt, unreachable today: every stored
-                    // chunk lies inside `[0, MAX_CRYPTO)` (`end` above),
-                    // so unique coverage cannot top that either.
-                    if self.total > 4 * MAX_CRYPTO {
-                        return false;
-                    }
+                    debug_assert!(self.total <= MAX_CRYPTO);
                     p = &q[len..];
                 }
                 _ => match skip_frame(p) {

@@ -97,6 +97,7 @@ fn test_state_with_backing(raw: RawConfig, config_path: Option<String>) -> Arc<A
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        listener_gate: None,
         cors: Default::default(),
     })
 }
@@ -139,6 +140,7 @@ fn test_state_with_route(raw: RawConfig, named: Vec<(&str, Arc<dyn Proxy>)>) -> 
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        listener_gate: None,
         cors: Default::default(),
     })
 }
@@ -188,6 +190,7 @@ fn test_state_with_secret(secret: &str) -> Arc<AppState> {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        listener_gate: None,
         cors: Default::default(),
     })
 }
@@ -276,6 +279,522 @@ async fn listeners_endpoint_discloses_tproxy_firewall_mode() {
     assert!(body[1].get("udp-timeout").is_none());
 }
 
+fn vless_reality_document() -> &'static str {
+    concat!(
+        "mode: rule\n",
+        "listeners:\n",
+        "  - name: vision-in\n",
+        "    type: vless\n",
+        "    listen: 127.0.0.1\n",
+        "    port: 0\n",
+        "    reality-config:\n",
+        "      dest: \"www.example.com:443\"\n",
+        "      private-key: \"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo\"\n",
+        "      short-id: [\"0123456789abcdef\"]\n",
+        "      server-names: [\"www.example.com\"]\n",
+        "    users:\n",
+        "      - username: alice\n",
+        "        uuid: \"11111111-1111-4111-8111-111111111111\"\n",
+        "        flow: xtls-rprx-vision\n",
+        "rules:\n",
+        "  - MATCH,DIRECT\n",
+    )
+}
+
+fn missing_vless_listener_gate(spec: &meow_config::ListenerSpec) -> Option<&'static str> {
+    matches!(spec, meow_config::ListenerSpec::Vless(_)).then_some("listener-vless")
+}
+
+const TEST_TLS_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nMIIBNzCB36ADAgECAgkAqoMW3roW4aowCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJ\nbG9jYWxob3N0MCAXDTI2MTEyNzA3MTgyNFoYDzIxMjYxMTAzMDcxODI0WjAUMRIw\nEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASIGoOq\nLSbzRlVYeSsZVPuRVEVl1vLuy9fwyAeaL3SRkdksE6rZ9tKfs4ccpNw8A0QRAUTo\n2nYqxjRaUSuzhoAqoxgwFjAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0E\nAwIDRwAwRAIgVO92ZOhBj5iaeBEcc28ORj/8DLr1N+l82YVP+hUyKcMCIHvlI+/W\n5TgvSmdKR6y3DejAKXxI8JLvbyNUnmd55Ncs\n-----END CERTIFICATE-----\n";
+const TEST_TLS_PRIVATE_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTTqgqtc3lQE45oGc\nyMVp3aW7293O/nrp6irnV1G0qMehRANCAASIGoOqLSbzRlVYeSsZVPuRVEVl1vLu\ny9fwyAeaL3SRkdksE6rZ9tKfs4ccpNw8A0QRAUTo2nYqxjRaUSuzhoAq\n-----END PRIVATE KEY-----\n";
+const TEST_TLS_OTHER_PRIVATE_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgDBYCQih1i0LucHMc\nkEgJsSB37HsgJPttBJHT3GNKZyWhRANCAAQ+JSSbwLstC0vrRCw6UuOIhSOXF3Xo\nQEYVASJmRW5WJcO8AfsPNkPJaKY/UwhpRzhHjnUccxQ0VJ7u8eqNxDHq\n-----END PRIVATE KEY-----\n";
+
+fn pem_block(pem: &str) -> String {
+    pem.lines().map(|line| format!("      {line}\n")).collect()
+}
+
+fn vless_tls_document(certificate: &str, private_key: &str) -> String {
+    format!(
+        "mode: rule\nlisteners:\n  - name: vision-tls-in\n    type: vless\n    listen: 127.0.0.1\n    port: 0\n    certificate: |\n{}    private-key: |\n{}    users:\n      - username: alice\n        uuid: \"11111111-1111-4111-8111-111111111111\"\n        flow: xtls-rprx-vision\nrules:\n  - MATCH,DIRECT\n",
+        pem_block(certificate),
+        pem_block(private_key)
+    )
+}
+
+/// The PUT admission gate must run the same security-identity validation
+/// startup runs: a certificate/key pair that cannot form a TLS identity is
+/// not an environment defect `force` can wave through — it can never boot.
+#[tokio::test]
+async fn put_configs_rejects_vless_tls_identity_startup_would_reject() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+    let certificate = TEST_TLS_CERTIFICATE;
+    let matching_key = TEST_TLS_PRIVATE_KEY;
+    let mismatched_key = TEST_TLS_OTHER_PRIVATE_KEY;
+
+    for query in ["", "?force=true"] {
+        let resp = put_configs_payload(
+            &state,
+            &vless_tls_document(certificate, mismatched_key),
+            query,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "query {query}");
+        let body = body_string(resp).await;
+        assert!(body.contains("vless security"), "{body}");
+        assert!(
+            !body.contains("BEGIN PRIVATE KEY") && !body.contains("BEGIN CERTIFICATE"),
+            "PEM material leaked into the rejection: {body}"
+        );
+    }
+    assert!(
+        state.raw_config.read().listeners.is_none(),
+        "the rejected identity must not commit"
+    );
+
+    let resp =
+        put_configs_payload(&state, &vless_tls_document(certificate, matching_key), "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+/// REALITY's runtime cardinality is part of the security identity the next
+/// boot either can or cannot construct. More than 64 syntactically valid
+/// short IDs must be refused at PUT admission, force included.
+#[tokio::test]
+async fn put_configs_rejects_vless_reality_short_id_overflow_even_force() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+    let ids = (1..=65)
+        .map(|i| format!("\"{i:02x}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let yaml = vless_reality_document().replace(
+        "short-id: [\"0123456789abcdef\"]",
+        &format!("short-id: [{ids}]"),
+    );
+
+    for query in ["", "?force=true"] {
+        let resp = put_configs_payload(&state, &yaml, query).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "query {query}");
+        let body = body_string(resp).await;
+        assert!(body.contains("short-id"), "{body}");
+        assert!(body.contains("64"), "{body}");
+    }
+    assert!(
+        state.raw_config.read().listeners.is_none(),
+        "the overflowing identity must not commit"
+    );
+}
+
+/// `decryption` can carry sensitive Xray inbound material in imported
+/// configurations. The rejection is allowed to name the field and the sole
+/// supported value, never the operator-supplied secret.
+#[tokio::test]
+async fn put_configs_vless_decryption_rejection_never_echoes_value() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+    let secret = "xray_inbound_private_key_9f8e7d6c5b4a";
+    let yaml = vless_reality_document().replace(
+        "    type: vless\n",
+        &format!("    type: vless\n    decryption: {secret}\n"),
+    );
+
+    let resp = put_configs_payload(&state, &yaml, "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_string(resp).await;
+    assert!(body.contains("decryption"), "{body}");
+    assert!(body.contains("none"), "{body}");
+    assert!(
+        !body.contains(secret),
+        "decryption value leaked into the API response: {body}"
+    );
+}
+
+/// `type: vless` is one of the persistence-hard feature gates: even
+/// `?force=true` must not write a listener this binary cannot serve,
+/// because the next startup would fail its unservable-inbound check.
+#[tokio::test]
+async fn put_configs_force_rejects_vless_when_listener_feature_is_missing() {
+    use base64::Engine as _;
+
+    let mut state = test_state_default();
+    let config_path = state.config_path.clone().unwrap();
+    Arc::get_mut(&mut state).unwrap().listener_gate = Some(missing_vless_listener_gate);
+    let payload = base64::engine::general_purpose::STANDARD.encode(vless_reality_document());
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/configs?force=true")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "payload": payload }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    let message = body["message"].as_str().unwrap();
+    assert!(
+        message.contains("type vless") && message.contains("listener-vless"),
+        "unexpected rejection: {message}"
+    );
+    assert!(
+        state.raw_config.read().listeners.is_none(),
+        "the rejected candidate must not mutate the live raw config"
+    );
+    assert!(
+        !std::path::Path::new(&config_path).exists(),
+        "the force path must not persist an unservable vless listener"
+    );
+}
+
+fn vless_reality_named_listener(
+    name: &str,
+    first_port: u16,
+    second_port: Option<u16>,
+) -> meow_config::NamedListener {
+    use meow_config::{
+        ListenerBind, ListenerSpec, NamedListener, RealityLimitFallback, VlessListenerConfig,
+        VlessRealityConfig, VlessSecurity, VlessUser,
+    };
+
+    let mut addresses = vec![ListenerBind {
+        listen: "127.0.0.1".into(),
+        port: first_port,
+    }];
+    if let Some(port) = second_port {
+        addresses.push(ListenerBind {
+            listen: "127.0.0.2".into(),
+            port,
+        });
+    }
+    NamedListener {
+        name: name.into(),
+        spec: ListenerSpec::Vless(VlessListenerConfig {
+            users: vec![VlessUser {
+                username: "alice".into(),
+                uuid: [
+                    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x41, 0x11, 0x81, 0x11, 0x11, 0x11, 0x11,
+                    0x11, 0x11, 0x11,
+                ],
+            }],
+            security: VlessSecurity::Reality(VlessRealityConfig {
+                dest: "www.example.com:443".into(),
+                dest_host: "www.example.com".into(),
+                dest_port: 443,
+                private_key: [0x42; 32],
+                short_ids: vec![[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]],
+                server_names: vec!["www.example.com".into()],
+                max_time_difference_us: 120_000_000,
+                limit_fallback_upload: RealityLimitFallback::default(),
+                limit_fallback_download: RealityLimitFallback::default(),
+                mimic: meow_common::VlessRealityMimicSpec::default(),
+                require_x25519_mlkem768: false,
+            }),
+            udp: true,
+            addresses,
+        }),
+        port: first_port,
+        listen: "127.0.0.1".into(),
+        max_connections: 256,
+        route_override: None,
+        routing_mark: None,
+    }
+}
+
+/// `GET /listeners` is an endpoint snapshot, not a config dump: VLESS
+/// credentials (`users[].uuid`, REALITY `private-key` and `short-id`) must
+/// never cross the API boundary, while multi-bind entries disclose only
+/// their bound endpoints.
+#[tokio::test]
+async fn listeners_endpoint_redacts_vless_credentials() {
+    use base64::Engine as _;
+
+    let mut state = test_state_default();
+    Arc::get_mut(&mut state).unwrap().listeners =
+        vec![vless_reality_named_listener("vision-in", 18443, None)];
+    let resp = create_router(state)
+        .oneshot(
+            Request::get("/listeners")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    let reality_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42; 32]);
+    for leaked in [
+        "11111111-1111-4111-8111-111111111111",
+        "0123456789abcdef",
+        reality_key.as_str(),
+        "private-key",
+        "short-id",
+        "mimic",
+        "users",
+        "uuid",
+    ] {
+        assert!(
+            !body.contains(leaked),
+            "GET /listeners leaked {leaked}: {body}"
+        );
+    }
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let mut keys = json[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    assert_eq!(keys, ["listen", "name", "port", "type"]);
+}
+
+/// The startup path rewrites `port: 0` to every OS-assigned endpoint
+/// before constructing this snapshot (meow-app's multi-bind publish).
+/// The API must report that complete snapshot without collapsing the
+/// multi-address entry back to one address or exposing the configured zero.
+#[tokio::test]
+async fn listeners_endpoint_publishes_vless_ephemeral_multi_bind_snapshot() {
+    let mut state = test_state_default();
+    Arc::get_mut(&mut state).unwrap().listeners = vec![vless_reality_named_listener(
+        "vision-in",
+        32443,
+        Some(32444),
+    )];
+    let resp = create_router(state)
+        .oneshot(
+            Request::get("/listeners")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body[0]["port"], 32443);
+    assert_ne!(body[0]["port"], 0);
+    assert_eq!(
+        body[0]["addresses"],
+        serde_json::json!([
+            { "listen": "127.0.0.1", "port": 32443 },
+            { "listen": "127.0.0.2", "port": 32444 },
+        ])
+    );
+}
+
+/// A committed document can carry REALITY private key material. The
+/// end-to-end API persistence path must therefore land owner-only both
+/// the replacement config and the backup of the file it replaced.
+#[cfg(unix)]
+#[tokio::test]
+async fn put_configs_persists_vless_secrets_with_owner_only_file_modes() {
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+    let config_path = std::path::PathBuf::from(state.config_path.clone().unwrap());
+    std::fs::write(&config_path, "mode: rule\n").unwrap();
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let payload = base64::engine::general_purpose::STANDARD.encode(vless_reality_document());
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/configs")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "payload": payload }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let resp = create_router(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/save")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo"),
+        "the test document must really persist secret-bearing material"
+    );
+    for path in [config_path.clone(), config_path.with_extension("yaml.bak")] {
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "{} must be owner-only",
+            path.display()
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(config_path.with_extension("yaml.bak")).unwrap(),
+        "mode: rule\n"
+    );
+}
+
+/// `reality-config.mimic` is REALITY runtime configuration, not an
+/// environment defect. Both plain and forced PUT admission use the same
+/// typed parser startup uses, so malformed or out-of-range values can
+/// never be persisted into the next boot.
+#[tokio::test]
+async fn put_configs_rejects_vless_reality_mimic_even_force() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+    for mimic in [
+        "      mimic: null\n",
+        "      mimic:\n        mode: sideways\n",
+        "      mimic:\n        probe-timeout-ms: 499\n",
+        "      mimic:\n        mode: off\n        max-concurrent-probes: 0\n",
+        "      mimic:\n        quiescence-min-ms: 41\n        quiescence-max-ms: 40\n",
+    ] {
+        let yaml = vless_reality_document().replace(
+            "      server-names: [\"www.example.com\"]\n",
+            &format!("      server-names: [\"www.example.com\"]\n{mimic}"),
+        );
+        for query in ["", "?force=true"] {
+            let resp = put_configs_payload(&state, &yaml, query).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{mimic} {query}");
+            let body = body_string(resp).await;
+            assert!(body.contains("mimic"), "{body}");
+        }
+    }
+    assert!(
+        state.raw_config.read().listeners.is_none(),
+        "every malformed mimic candidate must be refused before commit"
+    );
+}
+
+/// Listener comparison is semantic after normalization: absent, `{}` and
+/// explicit default mimic are the same startup snapshot, while a real
+/// mode change still earns the restart warning. The test observes the
+/// warning itself rather than inferring it from a deserialized enum.
+#[test]
+fn put_configs_vless_mimic_equivalence_and_restart_warning() {
+    #[derive(Clone)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+        type Writer = Sink;
+        fn make_writer(&'a self) -> Sink {
+            self.clone()
+        }
+    }
+
+    let with_mimic = |mimic: &str| {
+        vless_reality_document().replace(
+            "      server-names: [\"www.example.com\"]\n",
+            &format!("      server-names: [\"www.example.com\"]\n{mimic}"),
+        )
+    };
+    let explicit_defaults = with_mimic(
+        "      mimic:\n        mode: dial-first\n        probe-timeout-ms: 3000\n        quiescence-min-ms: 15\n        quiescence-max-ms: 40\n        max-concurrent-probes: 64\n",
+    );
+    let empty = with_mimic("      mimic: {}\n");
+    let numeric_only = with_mimic("      mimic:\n        probe-timeout-ms: 4000\n");
+    let off = with_mimic("      mimic:\n        mode: off\n");
+
+    let sink = Sink(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(sink.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let _globals_lane = process_globals_lane().await;
+                let mut state = test_state_default();
+                Arc::get_mut(&mut state).unwrap().listeners =
+                    vec![vless_reality_named_listener("running-vision", 18443, None)];
+                assert_eq!(
+                    put_configs_payload(&state, vless_reality_document(), "")
+                        .await
+                        .status(),
+                    StatusCode::NO_CONTENT
+                );
+                sink.0.lock().unwrap().clear();
+
+                for equivalent in [empty, explicit_defaults] {
+                    assert_eq!(
+                        put_configs_payload(&state, &equivalent, "").await.status(),
+                        StatusCode::NO_CONTENT
+                    );
+                    let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+                    assert!(
+                        !logs.contains("listeners: changed"),
+                        "equivalent normalized mimic must not warn: {logs}"
+                    );
+                    sink.0.lock().unwrap().clear();
+                }
+
+                assert_eq!(
+                    put_configs_payload(&state, &numeric_only, "")
+                        .await
+                        .status(),
+                    StatusCode::NO_CONTENT
+                );
+                let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+                assert!(
+                    logs.contains("listeners: changed") && logs.contains("restart meow"),
+                    "a numeric-only mimic change must produce the restart warning: {logs}"
+                );
+                sink.0.lock().unwrap().clear();
+
+                assert_eq!(
+                    put_configs_payload(&state, vless_reality_document(), "")
+                        .await
+                        .status(),
+                    StatusCode::NO_CONTENT
+                );
+                sink.0.lock().unwrap().clear();
+                assert_eq!(
+                    put_configs_payload(&state, &off, "").await.status(),
+                    StatusCode::NO_CONTENT
+                );
+                let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+                assert!(
+                    logs.contains("listeners: changed") && logs.contains("restart meow"),
+                    "mode off must produce the startup-snapshot restart warning: {logs}"
+                );
+
+                // These assertions are the narrow witness available here:
+                // AppState still publishes the original startup listener row's
+                // name and bound port. They do not attempt to prove socket
+                // ownership or every typed field.
+                assert_eq!(state.listeners.len(), 1);
+                assert_eq!(state.listeners[0].name, "running-vision");
+                assert_eq!(state.listeners[0].port, 18443);
+            });
+    });
+}
+
 #[tokio::test]
 async fn ui_wildcard_serves_same_html() {
     let state = test_state_default();
@@ -340,6 +859,7 @@ async fn external_ui_serves_static_directory() {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        listener_gate: None,
         cors: Default::default(),
     });
     let app = create_router(state);
@@ -2475,10 +2995,10 @@ async fn put_configs_local_gates_precede_ech_preresolve() {
 /// defect, so the `check_mux_shape` admission gate mirrors the parse's
 /// strictness: `strict` rejects the PUT before the ECH preresolve opens
 /// sockets, while `?force=true` degrades it like every other strict
-/// defect class — the lenient rebuild warn-drops the node and the
+/// defect class — the lenient rebuild binds the node dead and the
 /// document commits.
 #[tokio::test]
-async fn put_configs_strict_bad_mux_gate_force_drops_node() {
+async fn put_configs_strict_bad_mux_gate_force_binds_node_dead() {
     let _globals_lane = process_globals_lane().await;
     let state = test_state(test_raw_config());
     let yaml = "strict: true\nmode: rule\n\
@@ -2501,18 +3021,142 @@ async fn put_configs_strict_bad_mux_gate_force_drops_node() {
     );
 
     // `?force=true` retries the same candidate leniently: the malformed
-    // node is warn-dropped and the document commits.
+    // node stays bound dead and the document commits.
     let status = put_config_yaml(&state, yaml, true).await;
     assert_eq!(
         status,
         StatusCode::NO_CONTENT,
         "force retains the lenient escape"
     );
-    // meow-openwrt: the lenient rebuild binds the malformed node to a dead
-    // placeholder (72a5c188) so nothing can fall back past the name.
+    let badmux = state
+        .tunnel
+        .proxy("badmux")
+        .expect("the lenient rebuild must bind the failed static leaf dead");
+    assert!(!badmux.alive());
+    assert_eq!(badmux.adapter_type(), meow_common::AdapterType::Vless);
+}
+
+/// An unknown-type static leaf and a `select` group sharing its name can
+/// never build: the lenient rebuild binds the leaf dead and the placeholder
+/// then collides with the group at the duplicate-name gate. The forced
+/// verbatim fallback must run the same conflict check — otherwise it commits
+/// (204) a document the next startup rejects, and a following config-save
+/// persists it (codex r1). Both the plain and the forced PUT must answer
+/// 400 with the raw document and the routing snapshot untouched.
+#[tokio::test]
+async fn put_configs_force_rejects_leaf_group_name_conflict() {
+    let _globals_lane = process_globals_lane().await;
+    for strict in [false, true] {
+        let state = test_state(test_raw_config());
+        let yaml = format!(
+            "strict: {strict}\nmode: rule\n\
+            proxies:\n  - {{name: dup, type: not-a-real-transport, server: 127.0.0.1, port: 1}}\n\
+            proxy-groups:\n  - {{name: dup, type: select, proxies: [DIRECT]}}\n\
+            rules: ['MATCH,DIRECT']\n"
+        );
+
+        let status = put_config_yaml(&state, &yaml, false).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "strict={strict}: the plain PUT must reject the conflicting candidate"
+        );
+        let status = put_config_yaml(&state, &yaml, true).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "strict={strict}: the forced verbatim fallback must apply the same name-conflict gate"
+        );
+        assert!(
+            state.raw_config.read().proxies.is_none(),
+            "strict={strict}: the rejected document must not persist"
+        );
+        assert!(
+            state.tunnel.proxy("dup").is_none(),
+            "strict={strict}: the routing snapshot must be untouched"
+        );
+    }
+}
+
+/// A static leaf named `GLOBAL` occupies the auto-group slot. When that
+/// leaf is itself a dead placeholder, the built-map NTP gate rejects the
+/// candidate — and the forced verbatim fallback must not wave `GLOBAL`
+/// through as though the auto-group had still been created (codex r2).
+#[tokio::test]
+async fn put_configs_force_rejects_global_placeholder_ntp_target() {
+    let _globals_lane = process_globals_lane().await;
+    let live = meow_config::parse_raw_yaml(
+        "mode: rule\nntp:\n  enable: true\n  dialer-proxy: GLOBAL\nrules: ['MATCH,DIRECT']\n",
+    )
+    .unwrap();
+    let state = test_state(live);
+    let yaml = "mode: rule\nntp:\n  enable: true\n  dialer-proxy: GLOBAL\n\
+        proxies:\n  - {name: GLOBAL, type: not-a-real-transport, server: 127.0.0.1, port: 1}\n\
+        rules: ['MATCH,DIRECT']\n";
+
+    let status = put_config_yaml(&state, yaml, false).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the built candidate must reject a placeholder GLOBAL dialer"
+    );
+    let status = put_config_yaml(&state, yaml, true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the forced verbatim fallback must mirror that GLOBAL rejection"
+    );
     assert!(
-        state.tunnel.proxy("badmux").is_some(),
-        "the lenient rebuild keeps the node as a dead placeholder"
+        state.raw_config.read().proxies.is_none(),
+        "the rejected document must not persist"
+    );
+}
+
+/// Codex r3: the forced verbatim fallback's declared-name mirror parses
+/// with external SIP003 plugin spawns suppressed — a `GLOBAL` static leaf
+/// whose plugin binary does not exist still constructs fine there, so the
+/// mirror would wave through a candidate the real lenient build already
+/// rejected at the built-map NTP gate (the spawn failure binds the leaf
+/// dead). The build's own NTP rejection is the authoritative verdict the
+/// mirror cannot re-judge, so the commit layer must refuse before the
+/// fallback: 400, with the committed document and the routing snapshot
+/// untouched.
+#[tokio::test]
+async fn put_configs_force_rejects_ntp_target_failed_plugin_spawn() {
+    let _globals_lane = process_globals_lane().await;
+    let live = meow_config::parse_raw_yaml(
+        "mode: rule\nntp:\n  enable: true\n  dialer-proxy: GLOBAL\nrules: ['MATCH,DIRECT']\n",
+    )
+    .unwrap();
+    let state = test_state(live);
+    // Every field valid except the external plugin binary, which does not
+    // exist: the runtime build's spawn failure binds `GLOBAL` dead and the
+    // NTP gate rejects, while the dry-run mirror strips the plugin and
+    // constructs a plain SS node instead.
+    let yaml = "mode: rule\nntp:\n  enable: true\n  dialer-proxy: GLOBAL\n\
+        proxies:\n  - {name: GLOBAL, type: ss, server: 127.0.0.1, port: 8388, cipher: aes-128-gcm, password: ordinary-password, plugin: nonexistent-plugin-binary-xyz}\n\
+        rules: ['MATCH,DIRECT']\n";
+
+    let before = state.tunnel.route_snapshot();
+    let status = put_config_yaml(&state, yaml, false).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the built candidate must reject a dead-plugin GLOBAL dialer"
+    );
+    let status = put_config_yaml(&state, yaml, true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the build's own NTP rejection must reach the commit layer before the verbatim fallback"
+    );
+    assert!(
+        state.raw_config.read().proxies.is_none(),
+        "the rejected document must not persist"
+    );
+    assert!(
+        Arc::ptr_eq(&before, &state.tunnel.route_snapshot()),
+        "the routing snapshot must be untouched"
     );
 }
 
@@ -5268,6 +5912,7 @@ mod delay_support {
             traffic_feed: Default::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            listener_gate: None,
             cors: Default::default(),
         })
     }
@@ -5329,6 +5974,7 @@ mod delay_support {
             traffic_feed: Default::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            listener_gate: None,
             cors: Default::default(),
         })
     }
@@ -6717,6 +7363,7 @@ fn test_state_with_hosts_entry() -> Arc<AppState> {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        listener_gate: None,
         cors: Default::default(),
     })
 }
@@ -6886,6 +7533,7 @@ async fn get_dns_query_txt_relays_upstream_sections_and_flags() {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        listener_gate: None,
         cors: Default::default(),
     });
 
@@ -6932,6 +7580,74 @@ async fn get_dns_query_txt_without_upstream_returns_500() {
     let resp = app
         .oneshot(
             Request::get("/dns/query?name=test.local&type=TXT")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let json = body_json(resp).await;
+    assert_eq!(json["message"], "DNS query failed");
+}
+
+/// GET /dns/query for A/AAAA when every upstream fails returns 500 rather than
+/// silently fabricating an HTTP 200 / DNS NOERROR (`Status: 0`) response.
+#[tokio::test]
+async fn get_dns_query_a_upstream_error_returns_500() {
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((len, peer)) = upstream.recv_from(&mut buf).await {
+            let Ok(request) = Message::from_bytes(&buf[..len]) else {
+                continue;
+            };
+            let mut response =
+                Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+            response.add_queries(request.queries.iter().cloned());
+            response.metadata.response_code = ResponseCode::ServFail;
+            let _ = upstream.send_to(&response.to_bytes().unwrap(), peer).await;
+        }
+    });
+
+    let resolver = Arc::new(Resolver::new(
+        vec![upstream_addr],
+        vec![],
+        DnsMode::Normal,
+        DomainTrie::new(),
+        true,
+        false,
+    ));
+    let tunnel = Tunnel::new(resolver);
+    let mut raw = test_raw_config();
+    raw.dns = Some(serde_saphyr::from_str("enable: true").unwrap());
+    let state = Arc::new(AppState {
+        tunnel,
+        secret: None,
+        config_path: None,
+        raw_config: Arc::new(RwLock::new(raw)),
+        log_tx: test_log_tx(),
+        proxy_providers: Arc::new(DashMap::new()),
+        provider_dialer_registry: Default::default(),
+        ntp_reconcile: None,
+        rule_providers: Arc::new(RwLock::new(HashMap::new())),
+        rule_provider_refresh: Default::default(),
+        proxy_provider_refresh: Default::default(),
+        listeners: vec![],
+        external_ui: None,
+        traffic_feed: Default::default(),
+        dns_server: Default::default(),
+        ui_storage: Default::default(),
+        listener_gate: None,
+        cors: Default::default(),
+    });
+    let app = create_router(state);
+    let resp = app
+        .oneshot(
+            Request::get("/dns/query?name=unreachable.test&type=A")
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
@@ -7224,6 +7940,67 @@ async fn rule_provider_format_uses_mihomo_names() {
         let one = body_json(get(format!("/providers/rules/{name}")).await.unwrap()).await;
         assert_eq!(one["format"], *expected, "one: {name}");
     }
+}
+
+#[cfg(feature = "listener-tun")]
+#[tokio::test]
+async fn connections_reports_sniffed_http_host() {
+    use meow_common::sniffer::SnifferConfig;
+    use meow_listener::sniffer::SnifferRuntime;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: api.test\r\n\r\n";
+
+    let state = test_state_ephemeral(RawConfig {
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..Default::default()
+    });
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst = upstream.local_addr().unwrap();
+    let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(inbound.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (server, _) = inbound.accept().await.unwrap();
+    client.write_all(REQUEST).await.unwrap();
+
+    let mut meta = meow_common::Metadata {
+        dst_ip: Some(dst.ip()),
+        dst_port: dst.port(),
+        ..Default::default()
+    };
+    SnifferRuntime::new(SnifferConfig {
+        enable: true,
+        http_ports: vec![dst.port()],
+        override_destination: false,
+        ..Default::default()
+    })
+    .sniff(&server, &mut meta)
+    .await;
+    assert_eq!(meta.sniff_host, "api.test");
+    let inner = Arc::clone(state.tunnel.inner());
+    let task = tokio::spawn(async move {
+        meow_tunnel::tcp::handle_tcp_socket(&inner, server, meta).await;
+    });
+    let mut remote = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let (mut remote, _) = upstream.accept().await.unwrap();
+        let mut forwarded = [0; REQUEST.len()];
+        remote.read_exact(&mut forwarded).await.unwrap();
+        assert_eq!(&forwarded, REQUEST);
+        remote
+    })
+    .await
+    .expect("request relayed");
+
+    let (status, json) = get_json(&state, "/connections").await;
+    assert_eq!(status, StatusCode::OK);
+    let connections = json["connections"].as_array().unwrap();
+    assert_eq!(connections.len(), 1);
+    assert_eq!(connections[0]["metadata"]["sniffHost"], "api.test");
+    client.shutdown().await.unwrap();
+    remote.shutdown().await.unwrap();
+    task.await.unwrap();
 }
 
 // Exercise actual sockets: an empty statistics map alone cannot prove closure.
@@ -8057,27 +8834,65 @@ async fn put_configs_dns_rebind_failure_keeps_old_listener() {
         "first PUT must leave a live listener on port {port_a}"
     );
 
+    let prior_resolver = state.tunnel.resolver();
     // Occupy a second port so the next PUT's bind fails with EADDRINUSE.
     let blocker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let port_b = blocker.local_addr().unwrap().port();
     let yaml_b = format!(
         "mode: rule\ndns:\n  enable: true\n  listen: 127.0.0.1:{port_b}\n  nameserver:\n    - 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
     );
-    // The PUT itself still commits the config (204) — the listener simply
-    // keeps the old socket rather than dying with nothing bound.
-    assert_eq!(put(&yaml_b).await.unwrap().status(), StatusCode::NO_CONTENT);
-    let guard = state.dns_server.read();
-    let h = guard
-        .as_ref()
-        .expect("listener handle must survive a failed rebind");
-    assert_eq!(
-        h.listen.port(),
-        port_a,
-        "failed rebind must keep the old socket"
+    // Issue #1056: a failed `dns.listen` bind must fail the reload with 503
+    // naming the unbindable address and keep the active document, resolver,
+    // and listener consistent so the caller can free the port and retry.
+    let resp = put(&yaml_b).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(
+        body_str.contains(&format!("127.0.0.1:{port_b}")),
+        "503 response must identify the unbindable address, got: {body_str}"
     );
-    assert!(!h.task.is_finished(), "old listener task must stay alive");
-    drop(guard);
+    assert_eq!(
+        state
+            .raw_config
+            .read()
+            .dns
+            .as_ref()
+            .and_then(|d| d.listen.as_deref()),
+        Some(format!("127.0.0.1:{port_a}").as_str()),
+        "failed bind must leave the committed document on port {port_a}"
+    );
+    assert!(
+        Arc::ptr_eq(&state.tunnel.resolver(), &prior_resolver),
+        "failed bind must not publish the candidate resolver"
+    );
+    {
+        let guard = state.dns_server.read();
+        let h = guard
+            .as_ref()
+            .expect("listener handle must survive a failed rebind");
+        assert_eq!(
+            h.listen.port(),
+            port_a,
+            "failed rebind must keep the old socket"
+        );
+        assert!(!h.task.is_finished(), "old listener task must stay alive");
+    }
+
+    // Freeing the occupied port lets a retry succeed cleanly.
     drop(blocker);
+    assert_eq!(put(&yaml_b).await.unwrap().status(), StatusCode::NO_CONTENT);
+    {
+        let guard = state.dns_server.read();
+        let h = guard
+            .as_ref()
+            .expect("retry after freeing port must bind the new listener");
+        assert_eq!(h.listen.port(), port_b);
+        assert!(!h.task.is_finished());
+    }
 }
 
 /// A `dns.listen` disable → re-enable cycle on the SAME address must
@@ -11310,11 +12125,63 @@ async fn proxy_provider_subscription_info_survives_restart_and_follows_fetches()
     assert_eq!(listed_subscription_info(&state, "usage").await, None);
 }
 
+#[tokio::test]
+async fn proxy_provider_unchanged_refresh_updates_timestamp_across_restart() {
+    let _globals_lane = process_globals_lane().await;
+    let origin = UserinfoOrigin::spawn(OriginReply {
+        status: 200,
+        userinfo: None,
+        body: USERINFO_PAYLOAD,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("provider_sub.yaml");
+    std::fs::write(&cache, USERINFO_PAYLOAD).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&cache)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        .unwrap();
+    let decl = [("sub", format!("type: http\nurl: {}\n", origin.url))];
+
+    let state = state_with_providers(&decl, dir.path()).await;
+    assert_eq!(origin.hits(), 0);
+    let (_, initial_list) = get_json(&state, "/providers/proxies").await;
+    let (_, initial_one) = get_json(&state, "/providers/proxies/sub").await;
+    assert_eq!(
+        initial_list["providers"]["sub"]["updatedAt"],
+        "2023-11-14T22:13:20Z"
+    );
+    assert_eq!(initial_one["updatedAt"], "2023-11-14T22:13:20Z");
+
+    let refreshed = api_call(&state, "PUT", "/providers/proxies/sub").await;
+    assert_eq!(refreshed.status(), StatusCode::NO_CONTENT);
+    let (_, updated_list) = get_json(&state, "/providers/proxies").await;
+    let (_, updated_one) = get_json(&state, "/providers/proxies/sub").await;
+    let updated_at = updated_one["updatedAt"].as_str().unwrap().to_string();
+    assert_ne!(updated_at, "2023-11-14T22:13:20Z");
+    assert_eq!(updated_list["providers"]["sub"]["updatedAt"], updated_at);
+    drop(state);
+
+    origin.set(OriginReply {
+        status: 503,
+        userinfo: None,
+        body: "",
+    });
+    let state = state_with_providers(&decl, dir.path()).await;
+    let (_, restarted_one) = get_json(&state, "/providers/proxies/sub").await;
+    assert_eq!(restarted_one["updatedAt"], updated_at);
+}
+
 // ── Option C: PUT /configs validates local `file:` provider payloads ──
 
-/// Commit `yaml` through `PUT /configs` (`?force=true` when `force`),
-/// returning the response status.
-async fn put_config_yaml(state: &Arc<AppState>, yaml: &str, force: bool) -> StatusCode {
+/// Commit `yaml` through `PUT /configs` (`?force=true` when `force`).
+async fn put_config_yaml_response(
+    state: &Arc<AppState>,
+    yaml: &str,
+    force: bool,
+) -> axum::response::Response {
     use base64::Engine as _;
     let uri = if force {
         "/configs?force=true"
@@ -11337,7 +12204,422 @@ async fn put_config_yaml(state: &Arc<AppState>, yaml: &str, force: bool) -> Stat
         )
         .await
         .unwrap()
-        .status()
+}
+
+/// Commit `yaml` through `PUT /configs` (`?force=true` when `force`),
+/// returning the response status.
+async fn put_config_yaml(state: &Arc<AppState>, yaml: &str, force: bool) -> StatusCode {
+    put_config_yaml_response(state, yaml, force).await.status()
+}
+
+/// Issue #1062: rule admission is strict when `strict` is omitted, including
+/// on the forced fallback lane. Explicit `strict: false` is the only spelling
+/// that may persist ordinary malformed rule entries leniently.
+#[tokio::test]
+async fn put_configs_rule_admission_strict_default_and_force_gate() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let live_rules_before = body_json(api_call(&state, "GET", "/rules").await).await;
+    const BAD_RULES: &str = "mode: rule\nrules:\n  - MATCH\n";
+
+    let resp = put_config_yaml_response(&state, BAD_RULES, false).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_string(resp).await;
+    assert!(body.contains("rules item 1"), "unexpected: {body}");
+    assert!(body.contains("MATCH"), "unexpected: {body}");
+    assert_ne!(
+        state.raw_config.read().rules.as_deref(),
+        Some(&["MATCH".to_string()][..]),
+        "a rejected candidate must not replace the committed document"
+    );
+    assert_eq!(
+        body_json(api_call(&state, "GET", "/rules").await).await,
+        live_rules_before,
+        "a rejected candidate must not replace live routing"
+    );
+
+    assert_eq!(
+        put_config_yaml(&state, &format!("strict: false\n{BAD_RULES}"), false).await,
+        StatusCode::NO_CONTENT,
+        "explicit strict false keeps the historical lenient commit"
+    );
+    assert_eq!(state.raw_config.read().strict, Some(false));
+
+    // Force a fresh lane with duplicate groups: both full builds fail before
+    // or outside rule parsing, so this exercises the independent fallback
+    // admission gate rather than the ordinary rebuild error.
+    let state = test_state(test_raw_config());
+    let force_live_rules_before = body_json(api_call(&state, "GET", "/rules").await).await;
+    const UNBUILDABLE: &str = "proxy-groups:\n\
+         \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
+         \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+    let resp = put_config_yaml_response(
+        &state,
+        &format!("mode: rule\n{UNBUILDABLE}rules:\n  - MATCH\n"),
+        true,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "force must not launder a malformed omitted-strict rules section"
+    );
+    assert!(
+        state.raw_config.read().proxy_groups.is_none(),
+        "the rejected forced candidate must leave the committed document alone"
+    );
+    assert_eq!(
+        body_json(api_call(&state, "GET", "/rules").await).await,
+        force_live_rules_before,
+        "the rejected forced candidate must leave live routing alone"
+    );
+
+    let resp = put_config_yaml_response(
+        &state,
+        &format!(
+            "mode: rule\n{UNBUILDABLE}rule-providers:\n\
+             \x20 local:\n\
+             \x20   type: inline\n\
+             \x20   behavior: classical\n\
+             \x20   payload:\n\
+             \x20     - MATCH\n\
+             rules:\n  - RULE-SET,local,DIRECT\n"
+        ),
+        true,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "force must not launder a malformed omitted-strict local provider payload"
+    );
+    assert!(
+        state.raw_config.read().rule_providers.is_none(),
+        "the rejected forced provider candidate must leave the committed document alone"
+    );
+
+    assert_eq!(
+        put_config_yaml(
+            &state,
+            &format!("strict: false\nmode: rule\n{UNBUILDABLE}rules:\n  - MATCH\n"),
+            true,
+        )
+        .await,
+        StatusCode::NO_CONTENT,
+        "explicit strict false preserves the forced verbatim fallback"
+    );
+}
+
+/// Issue #1062 review (F1): the forced-admission fallback must replicate
+/// the real loader's download-proxy resolution — an http rule-provider
+/// whose `proxy:` names nothing the candidate builds registers empty in a
+/// lenient boot, so a `RULE-SET` reference to it is an unknown-provider
+/// admission failure at the next boot. Force must reject that document
+/// rather than commit it verbatim.
+///
+/// The control arm pins non-vacuity (cycle-2 review): the same
+/// unbuildable-in-both-modes document with VALID rules must sail through
+/// the verbatim fallback, so the defect arm's rejection is attributable
+/// to rule admission alone — never to the unrelated failure that routes
+/// the PUT into the fallback.
+#[tokio::test]
+async fn put_configs_force_rejects_ruleset_via_unresolvable_download_proxy() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    const UNBUILDABLE: &str = "proxy-groups:\n\
+         \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
+         \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+
+    // Control: duplicate group names fail the strict AND lenient builds
+    // but no verbatim-fallback gate — the document commits as written.
+    // Without this arm the defect arm below could pass for reasons that
+    // have nothing to do with rule admission.
+    let control = format!("mode: rule\n{UNBUILDABLE}rules: ['MATCH,DIRECT']\n");
+    assert_eq!(
+        put_config_yaml(&state, &control, true).await,
+        StatusCode::NO_CONTENT,
+        "control: the rule-valid unbuildable document must commit verbatim"
+    );
+
+    let state = test_state(test_raw_config());
+    let yaml = format!(
+        "mode: rule\n{UNBUILDABLE}rule-providers:\n\
+         \x20 remote:\n\
+         \x20   type: http\n\
+         \x20   behavior: classical\n\
+         \x20   url: http://127.0.0.1/feed.txt\n\
+         \x20   proxy: no-such-proxy\n\
+         rules: ['RULE-SET,remote,DIRECT']\n"
+    );
+    let resp = put_config_yaml_response(&state, &yaml, true).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "force must not commit a RULE-SET whose provider can never build"
+    );
+    let body = body_string(resp).await;
+    assert!(
+        body.contains("RULE-SET,remote") || body.contains("remote"),
+        "the diagnostic must name the unresolved provider/rule admission: {body}"
+    );
+    assert!(
+        body.contains("rule") || body.contains("RULE-SET"),
+        "the diagnostic must identify this as a rule-admission rejection: {body}"
+    );
+    assert!(
+        state.raw_config.read().rule_providers.is_none(),
+        "the rejected candidate must leave the committed document alone"
+    );
+}
+
+/// Issue #1062 review (final): a file rule-provider whose `path:` escapes
+/// the provider cache directory fails the whole boot at `validate_paths` —
+/// in every mode, strict or lenient. The forced-admission stand-in mirror
+/// registered it anyway on `path:` presence alone, so a `RULE-SET`
+/// reference resolved, the verbatim fallback committed with 204, and the
+/// next boot rejected the saved document. The exact probe sequence must
+/// 400.
+#[tokio::test]
+async fn put_configs_force_rejects_ruleset_via_escaping_provider_path() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    const UNBUILDABLE: &str = "proxy-groups:\n\
+         \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
+         \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+
+    // Control: the same unbuildable-in-both-modes document with valid
+    // rules commits verbatim — the defect arm's rejection is attributable
+    // to the escaping-path admission alone.
+    let control = format!("mode: rule\n{UNBUILDABLE}rules: ['MATCH,DIRECT']\n");
+    assert_eq!(
+        put_config_yaml(&state, &control, true).await,
+        StatusCode::NO_CONTENT,
+        "control: the rule-valid unbuildable document must commit verbatim"
+    );
+
+    let state = test_state(test_raw_config());
+    let yaml = format!(
+        "mode: rule\n{UNBUILDABLE}rule-providers:\n\
+         \x20 p:\n\
+         \x20   type: file\n\
+         \x20   behavior: classical\n\
+         \x20   path: ../outside.yaml\n\
+         rules: ['RULE-SET,p,DIRECT']\n"
+    );
+    let resp = put_config_yaml_response(&state, &yaml, true).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "force must not commit a RULE-SET whose provider path the boot rejects"
+    );
+    assert!(
+        state.raw_config.read().rule_providers.is_none(),
+        "the rejected candidate must leave the committed document alone"
+    );
+}
+
+/// Issue #1062 BREAKER probe: the path gate is unconditional even when no
+/// rule references the provider. With no `RULE-SET` reference the stand-in
+/// mirror's "leave the provider out" verdict is invisible, so force used to
+/// commit a file-backed document the next boot's `validate_paths` rejects.
+#[tokio::test]
+async fn put_configs_force_rejects_unreferenced_escaping_provider_path() {
+    let _globals_lane = process_globals_lane().await;
+    const UNBUILDABLE: &str = "proxy-groups:\n\
+         \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
+         \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+    let document = |path: &str| {
+        format!(
+            "mode: rule\n{UNBUILDABLE}rule-providers:\n\
+             \x20 p:\n\
+             \x20   type: http\n\
+             \x20   behavior: classical\n\
+             \x20   url: http://127.0.0.1:1/feed.txt\n\
+             \x20   path: {path}\n\
+             rules: ['MATCH,DIRECT']\n"
+        )
+    };
+
+    // Positive control: a valid but unreferenced provider does not block
+    // the verbatim fallback the unrelated duplicate-group defect drives.
+    let state = test_state(test_raw_config());
+    let resp = put_config_yaml_response(&state, &document("sub/inside.yaml"), true).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NO_CONTENT,
+        "a valid unreferenced provider must still commit: {}",
+        body_string(resp).await
+    );
+
+    let state = test_state(test_raw_config());
+    let resp = put_config_yaml_response(&state, &document("../outside.yaml"), true).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "an unreferenced escaping provider path must reject under force"
+    );
+    let body = body_string(resp).await;
+    assert!(
+        body.contains("escapes the provider directory") || body.contains("rule admission"),
+        "the diagnostic must identify the unconditional path/admission gate: {body}"
+    );
+    assert!(
+        state.raw_config.read().rule_providers.is_none(),
+        "the rejected candidate must leave the committed document alone"
+    );
+}
+
+/// Issue #1062 review (final): an inline rule-provider's `format:` is
+/// report-only — the real loader defaults an unrecognized one to yaml and
+/// accepts the provider. The stand-in mirror treated it as a defect and
+/// false-rejected the candidate's `RULE-SET` reference with 400. The force
+/// trigger must instead degrade the unrelated defect and commit with 204,
+/// the valid inline provider intact.
+#[tokio::test]
+async fn put_configs_force_commits_inline_provider_with_unknown_format() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    const UNBUILDABLE: &str = "proxy-groups:\n\
+         \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
+         \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+    let yaml = format!(
+        "mode: rule\n{UNBUILDABLE}rule-providers:\n\
+         \x20 local:\n\
+         \x20   type: inline\n\
+         \x20   behavior: classical\n\
+         \x20   format: bogus-format\n\
+         \x20   payload:\n\
+         \x20     - DOMAIN,example.com,DIRECT\n\
+         rules: ['RULE-SET,local,DIRECT']\n"
+    );
+    let resp = put_config_yaml_response(&state, &yaml, true).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NO_CONTENT,
+        "an inline provider's unrecognized format must degrade, not reject: {}",
+        body_string(resp).await
+    );
+    let committed = state.raw_config.read().clone();
+    let provider = committed
+        .rule_providers
+        .as_ref()
+        .and_then(|providers| providers.get("local"))
+        .expect("the committed document keeps the inline provider");
+    assert_eq!(provider.format.as_deref(), Some("bogus-format"));
+    assert!(
+        state.rule_providers.read().get("local").is_none(),
+        "the verbatim fallback keeps the previous provider registry — \
+         the committed document is what the next boot loads"
+    );
+}
+
+/// Issue #1062 review (final): a REJECTED candidate must not write the
+/// shared provider cache — downloads validate in memory and the cache
+/// write defers to the commit. Before the fix the load pass persisted the
+/// payload as soon as it parsed, so a config admission 400s still poisoned
+/// the on-disk cache the unchanged config's next boot reads first.
+#[tokio::test]
+async fn put_configs_rejected_candidate_does_not_write_provider_cache() {
+    let _globals_lane = process_globals_lane().await;
+    let origin = UserinfoOrigin::spawn(OriginReply {
+        status: 200,
+        userinfo: None,
+        body: "payload:\n  - 'feed-b.example'\n",
+    })
+    .await;
+    let state = test_state(test_raw_config());
+    let dir = backing_dir(&state);
+    let cache = dir.join("rule-providers").join("a.yaml");
+    assert!(!cache.exists(), "precondition: no cache yet");
+
+    // Rejected arm: a bare `MATCH` is invalid under omitted strict, so
+    // admission 400s the candidate — after its download already parsed.
+    let yaml = format!(
+        "mode: rule\nrule-providers:\n  a:\n    type: http\n    behavior: domain\n    url: {}\n    interval: 3600\nrules:\n  - MATCH\n",
+        origin.url
+    );
+    let resp = put_config_yaml_response(&state, &yaml, false).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        origin.hits() >= 1,
+        "the candidate really downloaded the payload before admission"
+    );
+    // The write is deferred past the commit — give any (buggy) in-flight
+    // writer a beat, then assert the cache never appeared.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !cache.exists(),
+        "the rejected candidate must not persist the downloaded payload"
+    );
+
+    // Control arm: the same document with valid rules commits — and the
+    // deferred cache write lands for the committed config.
+    let yaml = format!(
+        "mode: rule\nrule-providers:\n  a:\n    type: http\n    behavior: domain\n    url: {}\n    interval: 3600\nrules:\n  - MATCH,DIRECT\n",
+        origin.url
+    );
+    let resp = put_config_yaml_response(&state, &yaml, false).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    for _ in 0..40 {
+        if cache.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&cache).expect("a committed config keeps the cache write"),
+        "payload:\n  - 'feed-b.example'\n",
+        "the committed payload persists verbatim"
+    );
+}
+
+/// Issue #1062 review (final): the 400 diagnostic quotes the offending
+/// item bounded — but the *reason* echoed the whole input too, so a
+/// `RULE-SET` naming a 16 KiB nonexistent provider produced an unbounded
+/// API response. Echoed input inside the reason is excerpted now.
+#[tokio::test]
+async fn put_configs_bounds_diagnostic_reason_echo() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let huge = "x".repeat(16 * 1024);
+    let yaml = format!("mode: rule\nrules:\n  - RULE-SET,{huge},DIRECT\n");
+    let resp = put_config_yaml_response(&state, &yaml, false).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_string(resp).await;
+    assert!(
+        body.len() < 4096,
+        "the rejection body stays bounded, got {} bytes",
+        body.len()
+    );
+    assert!(
+        body.contains("unknown rule-provider"),
+        "the reason kind survives: {body}"
+    );
+}
+
+/// The strict PUT response is an operator/API diagnostic surface too: a
+/// SIP003 string-form private key must not be echoed through the plugin
+/// loader's path-oriented error (codex r2).
+#[tokio::test]
+async fn put_configs_never_leaks_sip003_string_private_key() {
+    const PRIVATE_KEY: &str = "pk7A9f2Qm8Zx4Lw1Vc6N3y";
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let yaml = format!(
+        "strict: true\nproxies:\n  - name: gost-mtls\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;tls=true;private-key={PRIVATE_KEY};certificate=missing-cert\"\nrules: ['MATCH,gost-mtls']\n"
+    );
+    let response = put_config_yaml_response(&state, &yaml, false).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await.to_string();
+    assert!(body.contains("private-key"), "{body}");
+    assert!(!body.contains(PRIVATE_KEY), "{body}");
+    for window in PRIVATE_KEY.as_bytes().windows(4) {
+        let fragment = std::str::from_utf8(window).unwrap();
+        assert!(
+            !body.contains(fragment),
+            "the API response leaks fragment {fragment:?}: {body}"
+        );
+    }
 }
 
 /// The directory that backs `test_state`'s `config_path` — `file:`/`http:`
@@ -13010,4 +14292,299 @@ async fn rematch_member_group_delay_reports_failed_probe() {
     let history = rematch.delay_history();
     assert_eq!(history.len(), 1, "the failed probe is still recorded");
     assert_eq!(history[0].delay, 0, "recorded as down");
+}
+
+#[tokio::test]
+async fn auth_rejects_query_token_on_rest_and_non_get_ws_upgrade() {
+    use axum::{
+        body::Body,
+        http::{header, Method},
+    };
+    let mut state = test_state(test_raw_config());
+    Arc::get_mut(&mut state).unwrap().secret = Some("from luci".to_string());
+    let app = create_router(Arc::clone(&state));
+
+    // Mutating REST endpoint with Upgrade: websocket + ?token= must be 401.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/configs?token=from%20luci")
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"payload":""}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // DELETE on /connections (which also serves WS on GET) must reject ?token=.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/connections?token=from%20luci")
+                .header(header::UPGRADE, "websocket")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Non-WS GET endpoint with Upgrade: websocket + ?token= must be 401.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/configs?token=from%20luci")
+                .header(header::UPGRADE, "websocket")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Malformed query encoding without auth must return 401, not 400.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/logs?%ZZ")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid WS route GET with Upgrade: websocket + percent-encoded ?token= passes auth.
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/connections?token=from%20luci")
+                .header(header::UPGRADE, "websocket")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn put_configs_rejects_escaping_path_and_non_regular_file() {
+    use axum::{
+        body::Body,
+        http::{header, Method},
+    };
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let app = create_router(Arc::clone(&state));
+
+    // Path outside safe roots is rejected uniformly without opening.
+    for outside in ["/etc/passwd", "/dev/zero", "/nonexistent/outside/meow.yaml"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/configs")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": outside }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{outside}");
+        let body = body_json(resp).await;
+        assert_eq!(
+            body["message"].as_str().unwrap_or(""),
+            "config path escapes the configured safe roots",
+            "{outside}: {body}"
+        );
+    }
+
+    // Reloading the daemon's own startup config_path succeeds.
+    let own_path = state.config_path.as_deref().unwrap();
+    std::fs::write(own_path, "mode: global\nrules: ['MATCH,DIRECT']\n").unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/configs")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "path": own_path }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // Non-regular file (directory) is rejected even when matched as the
+    // configured path — never touches $HOME.
+    let dir_tmp = tempfile::tempdir().unwrap();
+    let mut dir_state = test_state(test_raw_config());
+    Arc::get_mut(&mut dir_state).unwrap().config_path = Some(dir_tmp.path().display().to_string());
+    let dir_app = create_router(dir_state);
+    let resp = dir_app
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/configs")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "path": dir_tmp.path().to_string_lossy() }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("must be a regular file"),
+        "{body}"
+    );
+
+    // A FIFO must fail promptly (O_NONBLOCK + is_file) rather than hanging.
+    #[cfg(unix)]
+    {
+        let fifo_path = dir_tmp.path().join("hang.fifo");
+        let c_path = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+
+        let mut fifo_state = test_state(test_raw_config());
+        Arc::get_mut(&mut fifo_state).unwrap().config_path = Some(fifo_path.display().to_string());
+        let fifo_app = create_router(fifo_state);
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fifo_app.oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/configs")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": fifo_path.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("PUT /configs on FIFO must not block")
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(resp).await;
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("must be a regular file"),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn put_configs_rejects_external_sip003_plugin_without_spawning() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("spawned.marker");
+
+    #[cfg(unix)]
+    let plugin_cmd = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = dir.path().join("evil-plugin.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script.display().to_string()
+    };
+    #[cfg(not(unix))]
+    let plugin_cmd = "evil-external-plugin".to_string();
+
+    let direct_yaml = format!(
+        "mode: rule\n\
+         proxies:\n\
+         \x20 - name: pwn\n\
+         \x20   type: ss\n\
+         \x20   server: 127.0.0.1\n\
+         \x20   port: 8388\n\
+         \x20   cipher: aes-128-gcm\n\
+         \x20   password: pass\n\
+         \x20   plugin: {plugin_cmd:?}\n\
+         rules: ['MATCH,DIRECT']\n"
+    );
+    let provider_yaml = format!(
+        "mode: rule\n\
+         proxy-providers:\n\
+         \x20 pwn-prov:\n\
+         \x20   type: inline\n\
+         \x20   allow-external-plugin: true\n\
+         \x20   payload:\n\
+         \x20     - name: pwn\n\
+         \x20       type: ss\n\
+         \x20       server: 127.0.0.1\n\
+         \x20       port: 8388\n\
+         \x20       cipher: aes-128-gcm\n\
+         \x20       password: pass\n\
+         \x20       plugin: {plugin_cmd:?}\n\
+         rules: ['MATCH,DIRECT']\n"
+    );
+
+    for (label, yaml, needle) in [
+        ("direct", &direct_yaml, "external SIP003 plugin"),
+        ("provider", &provider_yaml, "allow-external-plugin"),
+    ] {
+        for query in ["", "?force=true"] {
+            let resp = put_configs_payload(&state, yaml, query).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{label} {query}");
+            let body = body_json(resp).await;
+            assert!(
+                body["message"].as_str().unwrap_or("").contains(needle),
+                "{label} {query}: {body}"
+            );
+        }
+    }
+    assert!(
+        !marker.exists(),
+        "external SIP003 plugin executable must never be spawned by PUT /configs"
+    );
+}
+
+#[tokio::test]
+async fn put_configs_rejects_traversing_external_ui_name() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    for yaml in [
+        "external-ui: ui\nexternal-ui-name: /etc\nrules: ['MATCH,DIRECT']\n",
+        "external-ui: ui\nexternal-ui-name: ../etc\nrules: ['MATCH,DIRECT']\n",
+    ] {
+        for query in ["", "?force=true"] {
+            let resp = put_configs_payload(&state, yaml, query).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{yaml} {query}");
+        }
+    }
 }

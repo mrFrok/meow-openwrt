@@ -16,12 +16,15 @@ D1 — Stream::close() is the vendoring reason itself
   do not rebase onto upstream `anytls-rs` proper.
   Files: src/session/stream.rs (and the trait surface it hangs off)
 
-D2 — TLS outsourced to the caller (issue #641)
-  `util/cert_reloader.rs` is inert: meow-rs wires TLS through
-  `meow-transport`'s `TlsLayer`, so the vendored cert-reload machinery
-  is compiled but never driven. Keep the module verbatim; callers pass
-  their own `TlsConnect`.
-  Files: src/util/cert_reloader.rs
+D2 — TLS outsourced to the caller & dead client/cert modules pruned (issue #641)
+  meow-rs wires TLS through `meow-transport`'s `TlsLayer`, so callers pass
+  their own `TlsConnect`. The unused standalone client frontends and server
+  cert tooling (`src/client/socks5.rs`, `src/client/udp_client.rs`,
+  `src/util/cert_analyzer.rs`, `src/util/cert_reloader.rs`) and `bind_udp`
+  helper were removed along with their `notify`/`x509-parser`/`time`
+  dependencies. Do not restore them on refresh.
+  Files: src/client/mod.rs, src/util/mod.rs, src/util/socket_protect.rs,
+         Cargo.toml
 
 D3 — Server-side UDP proxy is documented dead code (issue #625)
   `src/server/udp_proxy.rs` and the UDP-over-TCP server path have no
@@ -29,16 +32,30 @@ D3 — Server-side UDP proxy is documented dead code (issue #625)
   in-source notes explain why it stays (cheap verbatim surface for
   future parity work); do not delete it on refresh.
 
-D4 — Session pool lifecycle hardening (issues #201, #535, #695)
-  - `session_pool.rs`: pooled sessions carry a generation stamp;
-    `reset_sessions()` bumps it so in-flight dials from an older
-    generation are never pooled (the #201 FD-leak root cause; #695's
-    network-change reset).
+D4 — Session pool lifecycle hardening (issues #201, #535, #695, #1015)
+  - `session_pool.rs`: exclusive checkout-and-return with a `live`
+    index (Idle | CheckedOut(checkout_id)) and an `idle` index of
+    Idle entries only. `checkout()` removes the newest idle session;
+    newly dialled sessions register as CheckedOut, not idle.
+    Return requires a matching (generation, session_id, checkout_id)
+    and a healthy session. Dropping an armed `Checkout` discards
+    (closes) that session. `reset()` bumps generation, drains idle,
+    takes every live session (including in-use) and closes them
+    outside the lock; old-generation dials close and are not
+    delivered (#201 FD-leak; #695 network-change reset; #1015
+    exclusive checkout). Idle cleanup spawns each close independently
+    so aborting the sweep cannot strand already-evicted sessions.
+    `spawn_close` uses the Handle captured on the session at
+    construction, so off-runtime Drop still closes. Checkout
+    waiters (`finish_return` / `finish_discard`) publish completion
+    only after the pool transition.
   - `client.rs` stream open: a new stream no longer waits for the
     server SYNACK before returning (issue #535) — it is handed out
     right after the destination address like anytls-go/sing-anytls;
     an error SYNACK still kills the stream and the 3 s session
-    watchdog still applies.
+    watchdog still applies. Pooled opens return `PooledStream` so
+    a checkout guard outlives the session's strong `Arc<Stream>`
+    map entry.
   Files: src/client/session_pool.rs, src/client/client.rs
 
 D5 — Pluggable dialers (meow-rs `dialer-proxy`)
@@ -65,25 +82,30 @@ D5 — Pluggable dialers (meow-rs `dialer-proxy`)
   failure fails the session loudly — the dialer never silently
   falls back to a direct connection.
 
-D6 — Certificate-time formatting uses workspace `time` (RUSTSEC-2026-0543)
-  Upstream formats certificate validity timestamps through chrono, which is
-  unmaintained. meow-rs removes that dependency edge rather than carrying an
-  advisory exception:
-  - `Cargo.toml`: the optional cert-analysis dependency is the workspace
-    `time` crate and the `server` feature enables `dep:time`; do not restore
-    `chrono` when replaying upstream manifest changes.
-  - `src/util/cert_analyzer.rs`: `format_system_time` is rewritten around
-    `::time::OffsetDateTime::from_unix_timestamp` and manual UTC formatting.
-    The leading `::` is required because the x509-parser prelude glob-imports
-    that crate's own `time` module, which shadows the external crate in
-    type-namespace path resolution; never shorten the path when replaying.
-    Returning "Invalid time" outside X.509's four-digit year range is
-    intentional and enforced independently of `time/large-dates` — do not
-    reintroduce upstream's epoch fallback, which would display a false date.
-  - The same test module carries the migration boundary coverage (epoch,
-    midnight/year boundaries, leap years, subsecond truncation, and the
-    year-9999/10000 cutoff).
-  Files: Cargo.toml, src/util/cert_analyzer.rs
+D6 — Superseded by D2 (dead `cert_analyzer.rs` pruned along with `notify`/`x509-parser`/`time`)
+  Previously replaced `chrono` with workspace `time` (RUSTSEC-2026-0543)
+  in `src/util/cert_analyzer.rs`. With `cert_analyzer.rs` and
+  `cert_reloader.rs` removed under D2, none of `chrono`, `time`,
+  `x509-parser`, or `notify` are linked by `meow-anytls`. Do not restore
+  `chrono` on refresh.
+
+D7 — DNS cache hits apply the requesting port (PR #1058)
+  The cache key is the bare hostname while the stored `SocketAddr`s
+  carry the populating lookup's port, so upstream returns a hit
+  verbatim and a same-host request at a different destination port
+  dials the first requester's port (cross-port contamination). On a
+  hit `resolve_host_with_cache` now calls `set_port` on the copied
+  round-robin pick before returning it — mutating rather than
+  rebuilding through `SocketAddr::new`, because `IpAddr` cannot carry
+  an IPv6 scope id and a rebuild would silently drop it. The stored
+  entry keeps the populating port, so every hit re-applies its own
+  requesting port; the copy-out, round-robin index and `advance` are
+  upstream behavior, unchanged. The hit `trace!` moves out of
+  `DnsCache::get` into the caller so the logged address shows the
+  applied port. Regression coverage is in-file with
+  `cached_address_uses_each_requests_port_and_preserves_scope`, which
+  walks three requesting ports against one scope-carrying IPv6 entry.
+  Files: src/util/dns_cache.rs
 ```
 
 Invariants every refresh must keep:

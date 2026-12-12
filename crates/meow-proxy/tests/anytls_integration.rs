@@ -744,7 +744,10 @@ async fn anytls_udp_is_refused_when_not_enabled() {
     let Err(err) = adapter.dial_udp(&udp_metadata(echo_addr)).await else {
         panic!("dial_udp must be refused when `udp` is off");
     };
-    assert!(err.to_string().contains("udp: true"), "msg: {err}");
+    assert!(
+        matches!(err, meow_common::MeowError::UdpNotSupported),
+        "expected UdpNotSupported, got: {err}"
+    );
 }
 
 // ─── Regression: auth record must fit in one TLS record (#469 / #470) ───────
@@ -1439,6 +1442,22 @@ async fn anytls_connect_over_runs_tls_auth_and_stream() {
     assert_eq!(&buf[..], payload, "echo payload must match what we wrote");
 }
 
+async fn wait_pool(adapter: &AnytlsAdapter, live: usize, idle: usize) {
+    timeout(T, async {
+        loop {
+            if adapter.pool_counts() == (live, idle) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let (got_live, got_idle) = adapter.pool_counts();
+        panic!("pool did not reach live={live} idle={idle} (live={got_live} idle={got_idle})")
+    });
+}
+
 // ── `dialer-proxy` injection (PR #972, Batch-2 parity) ──────────────────
 
 /// A `dialer-proxy` front stand-in: reports `is_proxy()` and counts every
@@ -1523,6 +1542,7 @@ async fn anytls_injected_dialer_chains_tcp_and_pools_sessions() {
         .expect("chained echo must succeed");
     assert_eq!(&buf[..], payload);
     drop(conn);
+    wait_pool(&adapter, 1, 1).await;
 
     // Second dial reuses the pooled session — the front is not re-dialed.
     let conn2 = timeout(T, adapter.dial_tcp(&metadata))
@@ -1535,6 +1555,7 @@ async fn anytls_injected_dialer_chains_tcp_and_pools_sessions() {
         "a pooled session must not re-dial the front"
     );
     drop(conn2);
+    wait_pool(&adapter, 1, 1).await;
 
     // `connect_over` is the unpooled relay path: it bypasses the injected
     // dialer entirely, so the count stays put and its session can never
@@ -1671,7 +1692,7 @@ async fn anytls_injected_dialer_fails_closed_when_front_dial_fails() {
 }
 
 /// End-to-end WriteBytes headroom contract: feed the dialed conn slots
-/// built the way `copy_bidirectional_buf_tracked_wg` builds them (7-byte
+/// built the way `RelayOptions` builds them (7-byte
 /// zero headroom + payload in one BytesMut), read the echo back — every
 /// byte must be the payload byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1705,7 +1726,7 @@ async fn anytls_write_bytes_headroom_round_trip_exact() {
     const TOTAL: usize = 4 * 1024 * 1024;
 
     // One task drives both legs on the same `&mut conn` — exactly what
-    // `copy_bidirectional_buf_tracked_wg` does (a single poller that
+    // `RelayOptions` does (a single poller that
     // alternates reader/writer borrows): `write_bytes()` hands out a
     // `&mut dyn WriteBytes` view borrowed from the conn, so splitting
     // the conn up-front would make the view unreachable. Write one

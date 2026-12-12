@@ -54,7 +54,8 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `external-controller-routing-mark` | — | Parsed, warn-ignored (controller listener `SO_MARK` not implemented). |
 | `secret` (Bearer auth) | ✓ | Enforced (security fix vs upstream). Applies to every controller transport — plain, TLS, Unix socket and pipe alike (upstream's unix socket is unauthenticated). |
 | `authentication` + `skip-auth-prefixes` | ✓ | Inbound proxy auth (M1.F-3). |
-| `listeners:` named listeners | ✓ | Named listener array (M1.F-1). `type: socks` is accepted as an alias of `type: socks5` (canonical name stays `socks5`); the named-listener `udp` SOCKS option is not ported. Per-listener `proxy:`/`rule:` route overrides and `routing-mark` are supported (see below). `type: tun` declares a flat-form TUN device (`listeners:`-tuned defaults: `mtu` 9000, `udp-timeout` 300, `auto-route` off; presence is the enabled state — `enable`/nested `tun:`/`port`/`listen` are hard errors; one effective TUN — a named entry plus `tun.enable: true`, or two named entries, fails to parse). Starts at boot only and a failed spawn is fatal; `PUT`/`PATCH` `tun.enable` is refused while a named device runs. Same `listener-tun` feature; see [tun.md](tun.md#named-listeners-type-tun-entries). |
+| `listeners:` named listeners | ✓ | Named listener array (M1.F-1). `type: socks` is accepted as an alias of `type: socks5` (canonical name stays `socks5`); the named-listener `udp` SOCKS option is not ported. Per-listener `proxy:`/`rule:` route overrides and `routing-mark` are supported (see below). Server inbounds include Shadowsocks, AnyTLS, WireGuard and VLESS Vision (`type: vless`, standard TLS 1.3 or REALITY, `listener-vless` in `full` not `minimal`; see §VLESS). `type: tun` declares a flat-form TUN device (`listeners:`-tuned defaults: `mtu` 9000, `udp-timeout` 300, `auto-route` off; presence is the enabled state — `enable`/nested `tun:`/`port`/`listen` are hard errors; one effective TUN — a named entry plus `tun.enable: true`, or two named entries, fails to parse). Starts at boot only and a failed spawn is fatal; `PUT`/`PATCH` `tun.enable` is refused while a named device runs. Same `listener-tun` feature; see [tun.md](tun.md#named-listeners-type-tun-entries). |
+| `listeners:` construction validation in `-t` | stricter validation | `meow -t` runs the listener crates' shared offline constructors for Shadowsocks cipher/key material and AnyTLS/VLESS PEM/TLS material and exits nonzero on a failure it can prove without binding sockets or using the network. Runtime startup keeps each type's own contract: a Shadowsocks endpoint whose construction fails is logged and skipped while the remaining listeners serve; an AnyTLS or VLESS endpoint whose construction fails aborts startup with an error. |
 | `lan-allowed-ips`, `lan-disallowed-ips` | ✓ | CIDR admission on the mixed/HTTP/SOCKS TCP accept loops only — rejected peers drop silently at `accept` before auth or sniffing. Omitted allow list admits all; explicit `[]` admits none. Top-level keys only; nested under `listeners:` they are a hard parse error. Startup-only like the listeners themselves: `PUT /configs` validates and stores for the next boot. |
 | `proxies:` — Shadowsocks | ✓ | Including AEAD 2022 ciphers. |
 | `proxies:` — Trojan | ✓ | TLS + WebSocket transport. |
@@ -68,6 +69,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `proxies:` — AnyTLS | ✓ | TCP + UDP (udp-over-tcp v2, opt in with `udp: true`). In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. |
 | `proxies:` — WireGuard | ✓ | Userspace WG client (vendored boringtun + smoltcp): standard WG + Cloudflare WARP `reserved`. In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. Phase-1: `dns` is ignored and `amnezia-wg-option` is a hard error; `dialer-proxy` is supported (UDP-capable fronts only — a TCP-only front fails the bind at dial time) — see [wireguard.md](wireguard.md). |
 | `proxies:` — TUIC / SSH | ✗ | Not implemented. |
+| `proxies:` invalid static entries | differs deliberately | [ADR-0002](adr/0002-upstream-divergence-policy.md) Class A: a declared target vanishing changes routing and privacy properties, so lenient startup binds a failed named static leaf as a dead unavailable placeholder — the name keeps resolving and every dial through it fails closed instead of sliding to another target. Strict mode and `meow -t` reject the document. The boundary is deliberate: a name that was never declared (or was removed) keeps mihomo's scan-continuation semantics ([#513](https://github.com/MetaCubeX/mihomo/issues/513)), groups keep their member/liveness rules — a `load-balance` with no usable UDP member and a relay whose chain cannot expand still decline UDP and let ordinary scanning continue — and provider-supplied nodes keep provider-specific filtering/drop semantics. |
 | `proxies:` — rematch | ✓ | Control outbound (upstream `C.Rematch`): carries no address and never dials — a rule that selects it stamps `Metadata.rematchName` (`target-rematch-name`) and/or switches the active rule list (`target-sub-rule`) and re-enters the scan iteratively. At least one `target-*` field required; `""` is the explicit clear form (clears the marker / returns to the top-level rules), `null`/omitted leaves the field unchanged. No `server`/`port`; `udp:` is ignored (the transition precedes the capability check) and `dialer-proxy` is a hard error. Re-visiting an adapter or exceeding 32 transitions rejects the flow — no slide to a later rule. |
 | `proxies:` — dns | ✓ | Resolver leaf (upstream `C.Dns`): consumes the flow's raw DNS payload through meow's own resolver — the nominal destination is never contacted, `DST-PORT,53,dns-out` is routing syntax only. No endpoint keys; `server`/`port`/`udp`/transport keys are ignored with warnings (any shape, even ill-typed) and `dialer-proxy` is ignored. Works on `proxies:` entries and inside `proxy-providers:`. See [specs/dns-outbound.md](specs/dns-outbound.md). |
 | `proxy-groups:` — selector, url-test, fallback | ✓ | Fully supported. |
@@ -105,7 +107,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `tproxy-port` | ✓ | Linux nftables / macOS pf. Managed-REDIRECT semantic (TCP, host `output` chain) — mihomo's real-TPROXY shorthand maps to `listeners:` `type: tproxy transparent: true` instead. **meow-openwrt:** the shorthand is mihomo's real TPROXY (TCP + IPv4 UDP, deployer-owned rules, bound per `bind-address`); the managed mode is the `listeners:` form. |
 | `redir-port` | ✓ | Deployer-REDIRECT listener, meow owns no rules. Same as `listeners:` `type: redir`. |
 | `routing-mark` | ✓ | Linux only. `SO_MARK` on every outbound socket; the deployer's rules exempt meow's own traffic. |
-| `global-client-fingerprint` | ✓ | Default uTLS ClientHello profile (`chrome`/`firefox`/`safari`/`ios`/`android`/`edge`/`random`, etc.) for `proxies:`/`proxy-providers:` nodes omitting `client-fingerprint`. Node value wins, an omitted or `""` value inherits the global, and an explicit `none` opts out (under VLESS+REALITY the literal `none` passes through to the warn-and-Chrome fallback, as upstream), an unsupported name warns and degrades to backend defaults. Baked at parse — changes ride a full config load, not a `PATCH`. |
+| `global-client-fingerprint` | ✓ | Default uTLS ClientHello profile (`chrome`/`firefox`/`safari`/`ios`/`android`/`edge`/`random`, etc.) for `proxies:`/`proxy-providers:` nodes omitting `client-fingerprint`. Node value wins, an omitted or `""` value inherits the global, and an explicit `none` opts out (under VLESS+REALITY the literal `none` passes through to the warn-and-Chrome fallback, as upstream), an unsupported name warns and degrades to backend defaults. Baked at parse — changes ride a full config load, not a `PATCH`. Unversioned `chrome`, `firefox`, `safari`, `ios` and `edge` offer `X25519MLKEM768` ahead of the classical groups; `chrome120`, `firefox120`, `safari16`, `ios14` and `edge85` keep the historical group lists. `android` stays classical. shadow-tls v2 removes the hybrid group after shaping. |
 | `global-ua` | ✓ | `User-Agent` override on internal HTTP fetches (providers, subscriptions, geodata, external-ui) and latency probes; `""`/unset = `clash.meta/<version>`. A request-supplied `User-Agent` still wins; values with CR/LF/NUL/control bytes are rejected at admission. `PATCH /configs` applies it live. |
 | `proxy-providers:` | ✓ | http/file sources, provider filters, health checks, and group `use:`. |
 | `geodata:` | ✓ | Path overrides, auto-update, interval, and download URL overrides. |
@@ -244,9 +246,19 @@ external-subprocess semantics; without it the node fails naming
 
 ### Trojan
 
-Fully supported. TLS via BoringSSL. WebSocket transport via the
-built-in transport layer. gRPC transport is available through the shared
-transport layer.
+Trojan outbound supports BoringSSL TLS. The default `network: tcp` is raw
+TLS Trojan; `network: ws` is a standard WebSocket upgrade inside TLS and
+carries TCP plus native UDP relay when `udp: true` is enabled. `ws-opts`
+supports `path`, `headers`, `max-early-data`, and
+`early-data-header-name`; the HTTP Host defaults to the explicit non-empty
+`sni`, falling back to `server`.
+
+Trojan gRPC and the V2Ray HTTPUpgrade modes are not implemented. WS early
+data is disabled by default (`max-early-data: 0`): when enabled, the
+upgrade header can expose part or all of the Trojan password digest to
+HTTP-terminating intermediaries. The default early-data subprotocol also
+requires the server to echo it; stock mihomo inbound currently omits that
+echo, so use `max-early-data: 0` for that server combination.
 
 ### VLESS
 
@@ -293,8 +305,141 @@ proxies:
 | `smux: {enabled: true}` | Multiplexes | Implemented as sing-mux (smux/yamux/h2mux; default h2mux) for sing-box/mihomo servers, plus Xray Mux.Cool (`protocol: muxcool`, VLESS/VMess) for Xray servers. Legacy `mux:` remains accepted. |
 | `tls: false` with no outer encryption | Accepted silently | Warn-once at load — traffic is plaintext. |
 | `flow: xtls-rprx-vision` over `network: ws`/`grpc`/`h2`/`httpupgrade`/`xhttp` (no `encryption`) | Loads; every dial fails ("failed to use vision") | Hard parse error — Vision needs `network: tcp` with `tls: true` or REALITY. |
+| `reality-opts.support-x25519mlkem768` omitted | Off | On. Current Xray REALITY requires the hybrid share; an older server that understands the group still selects X25519. Set `false` to restore the previous hello. A non-boolean value stays off. |
 
-**Deferred:** VLESS inbound.
+#### VLESS Vision server inbound (`listeners: type: vless`)
+
+Implemented behind `listener-vless` (in `full`/`default`, not `minimal`).
+The server side is deliberately narrower than the outbound: XTLS
+`xtls-rprx-vision` only, native TCP only, and the outer security is either a
+standard TLS 1.3 certificate pair or REALITY. TCP and XUDP traffic enter the
+same rule engine as the other inbounds; the authenticated `users:` username
+is available to `IN-USER`. The flow metadata is stamped `ConnType::Vless`,
+so `IN-TYPE,VLESS` matches these flows alongside `IN-NAME`, `IN-PORT`,
+`IN-USER`, and the listener `proxy:`/`rule:` override.
+
+```yaml
+listeners:
+  - name: vision-in
+    type: vless
+    listen: "0.0.0.0,::"
+    port: 443
+    reality-config:
+      dest: "www.example.com:443"      # mihomo/xray `target` is not accepted
+      private-key: "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo"  # example only — generate your own
+      short-id: ["0123456789abcdef"]   # even hex, at most 16 chars
+      server-names: ["www.example.com"]
+      max-time-difference: 120000000   # microseconds; 0 disables freshness
+      # require-x25519mlkem768: true  # optional; default false keeps X25519 clients
+    users:
+      - username: alice                # list form, not username: uuid mapping
+        uuid: "71884bd4-d6a0-4e19-9895-3e1d8b469317"
+        flow: xtls-rprx-vision
+```
+
+For standard TLS instead of REALITY, replace `reality-config` with a flat
+`certificate` + `private-key` pair (both file paths or both inline PEM) and
+optional `alpn`. The two security modes are mutually exclusive and one is
+mandatory — there is no plaintext credential-bearing VLESS server mode.
+
+Migration traps:
+
+- `users:` is the mihomo VLESS **list** shape. An anytls-style
+  `users: {alice: uuid}` mapping is rejected with a reshaping hint.
+- Every user must spell `flow: xtls-rprx-vision`. The
+  `xtls-rprx-vision-udp443` suffix is client-local UDP/443 policy syntax and
+  is rejected on a server; no `-udp443` bytes ever appear in the wire flow.
+- Inbound uses `reality-config`; `reality-opts` is outbound spelling and
+  hard-errors. Xray's nested `target` is spelled `dest`, and `xver` /
+  PROXY-protocol handoff is unsupported.
+- Empty and all-zero short IDs are credentials meow refuses to mint, not
+  wildcards; entries are right-zero-padded to eight bytes, so padded
+  duplicates (`"ab"` and `"ab00"`) are rejected too.
+- A wrong UUID closes the connection silently after outer authentication —
+  it does not fall back, pass through, resolve DNS, or dial the target.
+- There is no VLESS fallback chain, no plaintext mode, no VLESS Encryption
+  server mode, no generic TCP-over-Mux.Cool, and no WebSocket/gRPC/XHTTP
+  front layer. `udp: false` rejects the Mux command before XUDP state.
+- UDP is XUDP inside the Vision connection. Control-plane sessions (sid) and
+  data-plane `(sid, target)` flows have separate lifetimes: a failed or
+  idle-evicted UDP flow respawns on the next datagram instead of blackholing
+  the whole sid. Xray GlobalID bytes are parsed for compatibility but do not
+  migrate sessions between connections.
+- REALITY cover is one fixed transparent TCP relay to `dest`; an ordinary or
+  unauthenticated TLS client talks to that target itself. Default REALITY v2
+  `mimic.mode: dial-first` deliberately starts one bounded target dial when a
+  connection is accepted, before the ClientHello has necessarily been read, and
+  an authenticated compatible connection uploads the original prefix once so
+  the target's handshake-record envelope can be mirrored. With explicit
+  `mimic.mode: off`, authenticated REALITY clients never dial `dest`.
+- REALITY self-loops are rejected statically where possible and filtered at
+  runtime after address resolution; a target with no non-looping candidate
+  fails closed.
+- `meow -t` shares startup's TLS/REALITY security construction: unreadable
+  certificates, certificate/key mismatches and invalid REALITY parameters
+  are `-t` errors, not deferred startup failures. The one boundary `-t`
+  keeps is that it binds nothing and never resolves or dials `dest`.
+- See [specs/listener-vless.md](specs/listener-vless.md) for the complete
+  field table, wire limits, rejection matrix and interoperability evidence.
+
+
+#### Upgrading REALITY vless listeners to v2 dial-first
+
+Existing configurations need no new key: absent `reality-config.mimic` and
+`mimic: {}` both select the default `dial-first` posture. That is an
+availability change, not just a parser default. An authenticated connection
+that is eligible for mirroring now depends on the fixed cover `dest` being
+reachable through its first non-looping resolved address, on the target
+presenting a TLS 1.3 flight inside the supported template, and on the
+listener's handshake/probe admission quotas. If the target cannot be dialed
+the connection closes or follows the pre-commit cover rules; there is no
+silent fallback to the old local v1 server handshake after mirroring starts.
+
+Dial-first also has an operational cost before authentication: merely opening
+a TCP connection can start DNS resolution, a TCP SYN, or a short-lived empty
+connection to `dest` before any ClientHello byte is read. The per-listener
+handshake cap, fixed target and absolute deadlines bound occupancy, but this
+is not a per-second scan-rate governor. Point `dest` only at infrastructure
+you control or are authorized to probe, and rate-limit hostile ingress at the
+deployment edge when needed.
+
+The mirror commits only after a quiet window measured from the last observed
+target byte: `clamp(floor(connect_elapsed_ms / 2), quiescence-min-ms,
+quiescence-max-ms)` per connection. This is a bounded idle-gap budget, not a
+correctness proof or a target-RTT calibration, and its effect on proxy
+success is not monotone — see
+[specs/listener-vless.md](specs/listener-vless.md#reality-v2-mirror-mode) for
+the full semantics. The wait is the designed cost: in a controlled loopback
+measurement the per-connection setup median was about 19 ms at the defaults,
+9 ms with `quiescence-min-ms: 5`/`quiescence-max-ms: 10`, and 1.3 ms with
+`mode: off` — which skips target interaction entirely rather than running a
+zero window. The validated 5 ms floor is a target-specific canary setting,
+not a general recommendation — and because the formula halves the observed
+connect time, a low floor is not necessarily the actual window either. When
+reading metrics, keep the three outcomes separate: pre-commit
+`late_dest_bytes` cover is wire-correct TLS with the target but not an
+authenticated REALITY success, post-commit `dest_tail`/`dest_eof`/`dest_io`
+closes are user-visible failures with no cover or retry, and only a verified
+client Finished is a mirror hit.
+
+To restore the v1 behavior deliberately, set:
+
+```yaml
+reality-config:
+  # ...
+  mimic:
+    mode: off
+```
+
+and restart meow. `off` is chosen before the handshake and preserves the v1
+local REALITY handshake plus ordinary unauthenticated cover dialing. It is
+not shape-equivalent to mihomo's REALITY server, which still mirrors target
+record lengths into its locally generated flight; `off` skips target
+interaction entirely for authenticated connections. Editing the committed
+config through `PUT /configs` does not hot-swap an active listener: absent,
+`{}` and explicit default-valued mimic blocks compare as the same startup
+snapshot, while a real mode change only produces the restart notice and
+leaves running sockets, quotas and handshakes untouched.
 
 ### HTTP CONNECT outbound
 
@@ -592,8 +737,13 @@ nameserver:
   - udp://223.5.5.5:53                               # Plain UDP (unchanged)
 ```
 
-**DoQ (`quic://`) is a hard error** with a message pointing at roadmap M1.E-6.
-Replace with `tls://` or `https://` equivalents.
+**DoH (`https://`) and DoT (`tls://`)** are behind `dns-encrypted`, and
+**DoQ (`quic://`)** is behind `dns-quic` (both bundled in `full` / release
+binaries, both excluded from `minimal`). On a `minimal` build without those
+features, `tls://`/`https://` error naming `encrypted` and `quic://` errors
+naming `quic-dns` (`prefer-h3`/`?h3=` names `dns-quic`) — use plain
+`udp://`/`tcp://` there or rebuild with `--features dns-encrypted` /
+`--features dns-quic`.
 
 **`default-nameserver` required when encrypted upstream uses a hostname** (not
 an IP literal). If you specify `https://cloudflare-dns.com/dns-query` without
@@ -708,7 +858,10 @@ match-all); `Regex::new("")` is a zero-width match, so
 `DOMAIN-REGEX,,X` does the same; and since `rule_host()` is `""` on
 host-less flows, `DOMAIN,,X` / `DOMAIN-SUFFIX,,X` still match every
 IP-literal destination — a host-less match-all, warned as such rather
-than mislabeled "dead".
+than mislabeled "dead". Empty domain payloads fail validation when
+`strict` is omitted or `true` (only `strict: false` downgrades them to
+warnings), whereas non-empty dead domain payloads warn and keep the
+parsed rule unless `strict: true` is set explicitly.
 
 ---
 
@@ -739,7 +892,6 @@ using them will produce a clear error at startup.
 | Feature | Reason | Alternative |
 |---------|--------|-------------|
 | TUIC, SSH protocols | Protocol scope and dependency budget | Revisit in M2+ if users need them |
-| TUN inbound | L3-device transparent proxy (issue #326) | `tun:` section or a named `listeners:` `type: tun` entry (flat form, one effective TUN), with the `listener-tun` Cargo feature |
 
 ---
 
@@ -828,9 +980,19 @@ meow-rs uses Cargo feature flags where Go mihomo uses build tags:
 | Minimal app bundle | `meow-app/minimal` | off |
 | AnyTLS outbound | `meow-app/anytls` (in `full`, not in `minimal`) | on |
 | WireGuard outbound | `meow-proxy/wireguard` (in `full`, not in `minimal`) | on |
+| Cloudflare WARP MASQUE outbound | `meow-app/masque` (in `full`, not in `minimal`) | on |
 | Logbook (bundles SQLite) | `meow-app/logbook` (in `full`, not in `minimal`) | on |
 | Traffic ledger (SQLite + public-suffix list) | `meow-app/traffic-ledger` (in `full`, not in `minimal`) | on |
 | Shadowsocks inbound (`listeners:` `type: shadowsocks`) | `meow-app/listener-shadowsocks` (in `full`, not in `minimal`) | on |
+| VLESS Vision inbound (`listeners:` `type: vless`) | `meow-app/listener-vless` (in `full`, not in `minimal`) | on |
+
+MASQUE nodes use the mihomo-style `type: masque` surface with WARP's
+P-256 registration `private-key` and server SPKI `public-key`; they work
+in `full` release binaries. `network: h2`/`h3-l4proxy`,
+`remote-dns-resolve: true`, per-node `dns`, a custom `uri` and a
+non-empty `bbr-profile` are explicit unsupported-value errors rather
+than silent degradation. See [`docs/masque.md`](masque.md) for the full
+field matrix.
 
 To build without encrypted DNS (smaller binary):
 
@@ -861,8 +1023,10 @@ Most common format from public providers. Typical issues:
    ```bash
    metacubex convert-geo geosite.dat -o geosite.mrs
    ```
-5. **`quic://` nameservers** — replace with `tls://` or `https://` equivalents.
-   `quic://` is a hard parse error with a message pointing at the roadmap.
+5. **Encrypted nameservers (`tls://`, `https://`, `quic://`)** — supported in
+   `full` / release binaries via `dns-encrypted` / `dns-quic`; a `minimal`
+   build excludes both, so use plain `udp://`/`tcp://` there or rebuild with
+   `--features dns-encrypted` / `--features dns-quic`.
 6. Run `-t` to validate: `meow -f config.yaml -t`
 
 ### Type 2: Enterprise split-tunnel (nameserver-policy, IN-NAME rules)
@@ -912,15 +1076,17 @@ Most common format from public providers. Typical issues:
    it is not the upstream top-level `iptables:` equivalent; the upstream
    `iptables:` block itself (`enable`/`inbound-interface`/`bypass`/
    `dns-redirect`) is likewise ignored.
-5. **UDP TPROXY is opt-in and narrower than upstream.** Upstream's
+5. **UDP TPROXY is opt-in and externally managed.** Upstream's
    `tproxy-port` intercepts TCP **and** UDP; meow-rs's shorthand is TCP-only —
    a migrated deployer steering UDP at it silently blackholes the datagrams
    (they never reach a socket meow owns). To serve UDP, declare a
    `listeners:` tproxy entry with `udp: true`, which requires
    `firewall: false` (the managed firewall only covers host output-chain TCP
    REDIRECT) — upstream's `udp: true` + managed `iptables` combination has no
-   direct equivalent. UDP is also IPv4-only (upstream does v6), Linux-only,
-   and `prerouting`-scoped; see `docs/tproxy-gateway.md`.
+   direct equivalent. UDP is Linux-only and `prerouting`-scoped; IPv4 and
+   unscoped, non-link-local IPv6 listens are supported, and `listen: '::'`
+   binds both families on the same port. The deployer owns each family's
+   TPROXY rules and fwmark/policy routing; see `docs/tproxy-gateway.md`.
 
 ### Type 4: Proxy provider subscription (`proxy-providers:`)
 
@@ -935,6 +1101,13 @@ Most common format from public providers. Typical issues:
    provider does not auto-reload.
 3. **`use:` in proxy groups** — wired for proxy providers. Provider filters and
    `include-all` shorthands are applied when groups are resolved.
+4. **HTTPS trust store** — Go mihomo's HTTP client uses
+   `x509.SystemCertPool()` (disable with `DISABLE_SYSTEM_CA`). meow-rs
+   now matches that default for provider, subscription, geodata and
+   external-UI HTTPS: Mozilla roots plus the OS store. Set
+   `MEOW_HTTP_SYSTEM_CA=false` (exact) to restore Mozilla-only. There is
+   no `DISABLE_SYSTEM_CA` alias and no YAML/REST toggle; hostname
+   verification stays on. Outbound proxy TLS is always Mozilla-only.
 
 ---
 
@@ -961,17 +1134,18 @@ These have been tested against a real subscription and confirmed working:
 
 The following are unsupported or intentionally rejected:
 
-- **`quic://` nameservers** — hard error; replace with `tls://` or `https://`.
+- **Encrypted DNS (`tls://`, `https://`, `quic://`) in a `minimal` build** —
+  hard error (`tls://`/`https://` name `encrypted`; `quic://` names `quic-dns`;
+  `prefer-h3`/`?h3=` names `dns-quic`); supported in `full` / release binaries.
 - **TUIC / SSH / ShadowsocksR proxies** — hard error; no adapter.
 - **AnyTLS or WireGuard proxies in a `minimal` build** — hard error; the
   `full` bundle and the release binaries support them.
 - **Snell v1/v2** — hard error; use Snell v3/v4/v5/v6.
 - **`vless` with `flow: xtls-rprx-direct`** — hard error; use `xtls-rprx-vision`.
-- **External dashboard auto-download** (`external-ui-url`) — not performed.
-  `external-ui` / `external-ui-name` *are* supported: point them at a directory
-  of static files and it is served at `/ui` in place of the built-in dashboard.
-  You must download/extract the dashboard yourself; the zip is not fetched
-  automatically (avoids an unzip dependency against the binary-size caps).
+- **External dashboard auto-download** (`external-ui-url`) — opt-in behind the
+  `external-ui-download` Cargo feature (off by default in both `minimal` and
+  `full`). Without the feature, `external-ui` / `external-ui-name` still serve
+  a pre-extracted directory at `/ui` in place of the built-in dashboard.
 - **`dialer-proxy`** — supported for TCP via an injected `TcpDialer`, so the
   outbound's own TLS/Reality/protocol handshake runs on the tunneled stream
   (mihomo's `proxyDialer` model). Chains through any proxy or group and nests,
@@ -993,8 +1167,12 @@ The following are unsupported or intentionally rejected:
     handed to the front unresolved so its resolver view decides the
     backend (issue #657); fronts that cannot carry a name refuse
     `NotSupported` and the inner node falls back to a locally-resolved
-    literal. UDP carried inside a mux session (`smux`/`yamux`/`h2mux`)
-    traverses the chain as before.
+    literal. Hysteria2 does not attest which concrete endpoint its server
+    resolved, so split-horizon relay names through Hysteria2 are unsupported
+    when local DNS cannot resolve the same name: setup fails rather than
+    trusting a forwarded source label or silently blackholing replies. UDP
+    carried inside a mux session
+    (`smux`/`yamux`/`h2mux`) traverses the chain as before.
 
   `dialer-proxy` on **provider-sourced nodes** is honoured too (issue #489):
   the name resolves against the live route map at dial time — static proxies

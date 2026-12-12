@@ -456,6 +456,7 @@ async fn relay_udp(
     proxies: &[Arc<dyn Proxy>],
     metadata: &Metadata,
 ) -> Result<Box<dyn ProxyPacketConn>> {
+    let lease_base = super::udp_front_lease_order_len();
     let hops = flatten_hops(proxies, metadata, true)?;
     let Some(exit) = udp_exit(&hops) else {
         debug!(
@@ -467,6 +468,7 @@ async fn relay_udp(
     if !exit.support_udp() {
         return Err(MeowError::UdpNotSupported);
     }
+    super::replace_udp_front_lease_order_from(lease_base, exit);
     debug!(
         relay.proxy = exit.name(),
         relay.target = %metadata.remote_address(),
@@ -488,6 +490,15 @@ pub struct RelayGroup {
 }
 
 impl RelayGroup {
+    /// Prime the same flattened UDP exit path the real dial uses. Group
+    /// member resolution lives in `flatten_hops`, not in the deliberately
+    /// non-committing `unwrap_proxy` rematch probe.
+    pub(crate) fn prime_udp_selection_shape(&self, metadata: &Metadata) -> Option<Arc<dyn Proxy>> {
+        flatten_hops(&self.proxies, metadata, true)
+            .ok()
+            .and_then(|hops| udp_exit(&hops).cloned())
+    }
+
     /// Create a new relay group.
     ///
     /// Panics in debug builds if `proxies.len() < 2` — parse-time hard-error
@@ -562,6 +573,101 @@ impl ProxyAdapter for RelayGroup {
             .is_ok_and(|hops| udp_exit(&hops).is_some_and(|exit| exit.support_udp()))
     }
 
+    /// Probe of the chain's real terminal — the question `unwrap_proxy`
+    /// cannot answer, because that API reports rematch leaves only.
+    ///
+    /// UDP: when the hops collapse onto a direct-class leaf (an
+    /// all-transparent chain dials the first hop outright), that leaf
+    /// locally re-resolves a retained hostname through the
+    /// `dns.direct-nameserver` view. A genuinely proxied exit — or a
+    /// multi-proxy-hop chain, whose UDP dial fails closed anyway — answers
+    /// `false`: the host is forwarded upstream or the dial never happens.
+    ///
+    /// TCP: hop 0 dials the *next non-transparent hop's* server, or the
+    /// final target verbatim when no non-transparent hop remains
+    /// (`metadata_for_next_hop`). So a retained hostname is locally
+    /// re-resolved exactly when the whole chain is transparent — the first
+    /// DIRECT hop receives the final target with host and `dst_ip` both set
+    /// and prefers re-resolution. Any non-transparent hop answers `false`:
+    /// the host rides the chain to the proxy that resolves it remotely.
+    /// An entry-position `DialerProxyAdapter` is never a transparent no-op,
+    /// even when its inner reads `Direct`: flattening keeps the wrapper at
+    /// hop 0 precisely because its `dial_tcp` traverses the configured
+    /// front. Non-entry wrappers stay transparent — `connect_over`
+    /// delegates to the inner adapter. (WireGuard counts as non-transparent
+    /// here exactly as the leaf classification counts it as local: its
+    /// tunnel needs only `dst_ip`, which the dialer always fills, so either
+    /// answer is inert for it.)
+    ///
+    /// Peeked (`touch = false`) so the probe costs no usage counters, same
+    /// as `support_udp`.
+    fn terminal_is_local_resolution(&self, metadata: &Metadata) -> bool {
+        let Ok(hops) = flatten_hops(&self.proxies, metadata, false) else {
+            return false;
+        };
+        match metadata.network {
+            meow_common::Network::Udp => {
+                let Some(exit) = udp_exit(&hops) else {
+                    return false;
+                };
+                // An entry-position transparent `dialer-proxy` exit: the
+                // whole UDP path is the configured front's association, so
+                // the front — not the borrowed `Direct` tag — answers the
+                // resolution question. A direct-class front re-resolves a
+                // retained host through the divergent direct-nameserver
+                // view (local); a proxy front resolves server-side
+                // (remote). The group-aware walk classifies group fronts
+                // with this same metadata shape. An unresolvable front
+                // fails the dial before the answer matters; the delegated
+                // tag's match stands as the inert fallback.
+                if let Some(front) = exit.transparent_dialer_front() {
+                    return meow_common::terminal_is_local(
+                        &(front as Arc<dyn ProxyAdapter>),
+                        metadata,
+                    );
+                }
+                // MASQUE belongs to the local-resolution class exactly as
+                // the leaf trait default classifies it: its tunnel prefers
+                // `dst_ip`, parses IP-literal hosts directly and resolves
+                // real domains in-process — nothing is ever delegated to an
+                // upstream resolver view.
+                matches!(
+                    exit.adapter_type(),
+                    AdapterType::Direct
+                        | AdapterType::Compatible
+                        | AdapterType::WireGuard
+                        | AdapterType::Masque
+                )
+            }
+            _ => {
+                if hops.is_empty() || !hops.iter().all(is_transparent_hop) {
+                    return false;
+                }
+                // Every hop is a transparent no-op — except an
+                // entry-position `dialer-proxy`, whose `dial_tcp` traverses
+                // the configured front with the final target verbatim. The
+                // front is the chain's real terminal: classify it through
+                // the same group-aware walk the tunnel applies, so a
+                // direct-class front answers local (it re-resolves a
+                // retained host divergently, defeating the pin/fence the
+                // clearing exists for) while a proxy front keeps the host
+                // for its remote server view. An unresolvable or
+                // non-transparent front look-through keeps the conservative
+                // non-local answer — the dial fails before it matters.
+                if is_dialer_proxy(&hops[0]) {
+                    return match hops[0].transparent_dialer_front() {
+                        Some(front) => meow_common::terminal_is_local(
+                            &(front as Arc<dyn ProxyAdapter>),
+                            metadata,
+                        ),
+                        None => false,
+                    };
+                }
+                true
+            }
+        }
+    }
+
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         relay_tcp(&self.proxies, metadata, None).await
     }
@@ -606,6 +712,10 @@ impl ProxyAdapter for RelayGroup {
     /// relays splice their members inline through the downcast, and the
     /// shared pop budget bounds hand-built cyclic graphs config already
     /// rejects (`resolve_proxy` carries the same assumption).
+    fn prime_udp_selection_shape(&self, metadata: &Metadata) -> Option<Option<Arc<dyn Proxy>>> {
+        Some(self.prime_udp_selection_shape(metadata))
+    }
+
     fn unwrap_proxy(&self, metadata: &Metadata, _touch: bool) -> Option<Arc<dyn Proxy>> {
         const MAX_PROBE_POPS: usize = 256;
         let mut stack: Vec<Arc<dyn Proxy>> = self.proxies.iter().rev().cloned().collect();
@@ -1513,6 +1623,40 @@ mod tests {
         assert!(direct_udp.lock().is_empty(), "DIRECT must not send the UDP");
     }
 
+    // C1b: the lease proves the exit that actually sent the association.
+    // Resolving a transparent selector tail is speculative convergence
+    // evidence only; it must not displace Trojan as the dispatch fact.
+    #[cfg(feature = "masque")]
+    #[tokio::test]
+    async fn relay_udp_lease_path_uses_exit_not_speculative_transparent_tail_pick() {
+        use crate::dialer::TcpDialer;
+
+        let trojan: Arc<dyn Proxy> = MockProxy::new_udp("Trojan", "10.0.0.2", 1080, 2);
+        let selector = SelectorGroup::new("tail", vec![MockProxy::direct()]);
+        assert!(selector.select("DIRECT"));
+        let selector: Arc<dyn Proxy> = Arc::new(selector);
+        let relay: Arc<dyn Proxy> = Arc::new(RelayGroup::new(
+            "udp-path-relay",
+            vec![Arc::clone(&trojan), selector],
+        ));
+        let dialer = crate::dialer::ProxyDialer::new(relay);
+        let remote: std::net::SocketAddr = "203.0.113.8:53".parse().unwrap();
+
+        let ((result,), path) = crate::group::with_udp_front_lease(async {
+            (dialer
+                .dial_udp_conn(crate::dialer::UdpTarget::Addr(remote), false)
+                .await,)
+        })
+        .await;
+        result.expect("the relay exits at Trojan");
+        let names = path
+            .path()
+            .iter()
+            .map(|proxy| proxy.name().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["udp-path-relay", "Trojan"]);
+    }
+
     // C2: two proxy hops would need chained UDP, so the dial fails closed
     // before any hop runs. Hop 0 used to send the UDP here, so it left
     // from A instead of B.
@@ -2041,6 +2185,163 @@ mod tests {
         assert!(
             group.is_dialer_proxy_non_transparent(),
             "the entry DPA's forced count manufactured the no-exit — Unusable"
+        );
+    }
+
+    /// The TCP terminal probe applies the same entry-position DPA carve-out
+    /// as `udp_exit`: the wrapper reads `Direct` through its inner, but hop 0
+    /// dials through its configured front rather than passing the chain
+    /// through unchanged. A non-entry wrapper stays a transparent no-op.
+    #[test]
+    fn relay_tcp_entry_transparent_dpa_is_not_a_local_terminal() {
+        let entry_dpa: Arc<dyn Proxy> = Arc::new(DialerProxyAdapter::new(
+            MockProxy::direct(),
+            crate::dialer::DialerTarget::new(
+                "front-never-resolved",
+                &crate::dialer::ProxyRegistry::default(),
+            ),
+        ));
+        let chained = RelayGroup::new("tcp-dpa-direct", vec![entry_dpa, MockProxy::direct()]);
+        let meta = Metadata {
+            network: meow_common::Network::Tcp,
+            host: "target.example".into(),
+            dst_ip: Some("192.0.2.53".parse().unwrap()),
+            ..Default::default()
+        };
+        assert!(
+            !chained.terminal_is_local_resolution(&meta),
+            "the entry DPA's front dial must not read as a direct collapse"
+        );
+
+        let plain = RelayGroup::new(
+            "tcp-direct-direct",
+            vec![MockProxy::direct(), MockProxy::direct()],
+        );
+        assert!(
+            plain.terminal_is_local_resolution(&meta),
+            "a bare all-direct chain remains the local-terminal control"
+        );
+    }
+
+    /// Publish `front` in a registry of its own and build the entry-DPA
+    /// chain `[DPA(direct→front), DIRECT]` against it — the shape whose
+    /// terminal probe must classify through the wrapper's front.
+    fn entry_dpa_chain(front: Arc<MockProxy>) -> (RelayGroup, crate::dialer::ProxyRegistry) {
+        let registry = crate::dialer::ProxyRegistry::default();
+        let mut proxies: std::collections::HashMap<SmolStr, Arc<dyn Proxy>> =
+            std::collections::HashMap::new();
+        proxies.insert(front.name().into(), front);
+        registry.publish(Arc::new(proxies));
+        let dpa: Arc<dyn Proxy> = Arc::new(DialerProxyAdapter::new(
+            MockProxy::direct(),
+            crate::dialer::DialerTarget::new("front", &registry),
+        ));
+        (
+            RelayGroup::new("tcp-dpa-front", vec![dpa, MockProxy::direct()]),
+            registry,
+        )
+    }
+
+    fn probe_meta(network: meow_common::Network) -> Metadata {
+        Metadata {
+            network,
+            host: "target.example".into(),
+            dst_ip: Some("192.0.2.53".parse().unwrap()),
+            dst_port: 53,
+            ..Default::default()
+        }
+    }
+
+    /// The entry DPA's TCP terminal is its *front*: hop 0 dials the final
+    /// target verbatim through it, so a direct-class front re-resolves a
+    /// retained hostname through the divergent `dns.direct-nameserver`
+    /// view exactly like a bare DIRECT collapse — the probe must answer
+    /// local. A proxy front is the remote-resolution terminal the host
+    /// rides to, so the probe must answer non-local. Before the fix the
+    /// entry carve-out answered non-local for EVERY front, so the direct
+    /// front kept a host it would re-resolve divergently (defeating the
+    /// pin/fence the clearing exists for).
+    #[test]
+    fn relay_tcp_entry_dpa_probe_classifies_through_its_front() {
+        let direct_front = {
+            let proxy = MockProxy::new_udp("front", "10.0.9.9", 1090, 9);
+            let inner = Arc::try_unwrap(proxy).ok().unwrap();
+            Arc::new(MockProxy {
+                adapter_type: AdapterType::Direct,
+                ..inner
+            })
+        };
+        let (chain, _registry) = entry_dpa_chain(direct_front);
+        assert!(
+            chain.terminal_is_local_resolution(&probe_meta(meow_common::Network::Tcp)),
+            "a direct-class front locally re-resolves the host — the chain \
+             must classify local so the bootstrap answer is dialed"
+        );
+
+        let socks5_front = MockProxy::new_udp("front", "10.0.9.9", 1090, 9);
+        let (chain, _registry) = entry_dpa_chain(socks5_front);
+        assert!(
+            !chain.terminal_is_local_resolution(&probe_meta(meow_common::Network::Tcp)),
+            "a socks5 front is the remote-resolution terminal — the host must ride to it"
+        );
+    }
+
+    /// The UDP arm of the same probe: `[DPA(direct→front), DIRECT]` exits
+    /// at the entry wrapper, whose whole path is the front's association —
+    /// the borrowed `Direct` type tag must not answer the question. A
+    /// direct front re-resolves locally (clear the host); a socks5 front
+    /// resolves with its own server view (retain it). Before the fix the
+    /// exit's delegated type read `Direct` either way, so the socks5
+    /// front's host was cleared and the domain never reached the wire.
+    #[test]
+    fn relay_udp_entry_dpa_probe_classifies_through_its_front() {
+        let direct_front = {
+            let proxy = MockProxy::new_udp("front", "10.0.9.9", 1090, 9);
+            let inner = Arc::try_unwrap(proxy).ok().unwrap();
+            Arc::new(MockProxy {
+                adapter_type: AdapterType::Direct,
+                ..inner
+            })
+        };
+        let (chain, _registry) = entry_dpa_chain(direct_front);
+        assert!(
+            chain.terminal_is_local_resolution(&probe_meta(meow_common::Network::Udp)),
+            "a direct-class front re-resolves locally — classify local"
+        );
+
+        let socks5_front = MockProxy::new_udp("front", "10.0.9.9", 1090, 9);
+        let (chain, _registry) = entry_dpa_chain(socks5_front);
+        assert!(
+            !chain.terminal_is_local_resolution(&probe_meta(meow_common::Network::Udp)),
+            "a socks5 front resolves remotely — the host must survive"
+        );
+    }
+
+    /// MASQUE resolves its UDP targets locally — `dst_ip` wins, domains are
+    /// resolved in-process, nothing is ever delegated to an upstream
+    /// resolver view — the same local-resolution class as WireGuard in the
+    /// leaf default. A chain collapsing onto a MASQUE exit must classify
+    /// the same way, or a leaf and the relay around it would disagree.
+    #[test]
+    fn relay_udp_exit_masque_is_a_local_terminal() {
+        let masque_leaf = {
+            let proxy = MockProxy::new("masque", "10.0.0.9", 8443, 9);
+            let inner = Arc::try_unwrap(proxy).ok().unwrap();
+            Arc::new(MockProxy {
+                adapter_type: AdapterType::Masque,
+                ..inner
+            }) as Arc<dyn Proxy>
+        };
+        let group = RelayGroup::new("masque-chain", vec![masque_leaf, MockProxy::direct()]);
+        let meta = Metadata {
+            network: meow_common::Network::Udp,
+            host: "target.example".into(),
+            dst_ip: Some("192.0.2.53".parse().unwrap()),
+            ..Default::default()
+        };
+        assert!(
+            group.terminal_is_local_resolution(&meta),
+            "a relay whose UDP exit is MASQUE must classify local-resolution"
         );
     }
 

@@ -37,7 +37,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -90,11 +90,85 @@ enum Cmd {
     Query {
         wire: Vec<u8>,
         reply: ReplySender,
+        // Task-locals do not cross the driver task's spawn. Carry the
+        // earliest query/dial deadline with the command so only the
+        // connection generation this query starts restores it for bootstrap
+        // resolution.
+        establishment_deadline: Option<tokio::time::Instant>,
+        // The resolver re-entry fences are task-locals too. Carry them with
+        // the command so a spawned driver does not re-enter the lookup whose
+        // proxy dial it is establishing.
+        resolver_fence: meow_common::socket_protect::ResolutionFence,
+        // Family constraints are resolution metadata rather than socket
+        // options. They are task-local too, so carry the explicit hook scope
+        // across the same spawn; adapters can still apply their own node
+        // dialer options inside the dial itself.
+        resolution_family: Option<meow_common::IpVersion>,
     },
     /// Close the live connection; the next query re-dials.
-    Reset {
-        ack: oneshot::Sender<()>,
-    },
+    Reset { ack: oneshot::Sender<()> },
+}
+
+impl Cmd {
+    fn query(wire: Vec<u8>, reply: ReplySender) -> Self {
+        Self::Query {
+            wire,
+            reply,
+            establishment_deadline: current_establishment_deadline(),
+            resolver_fence: meow_common::socket_protect::resolution_fence(),
+            resolution_family: meow_common::socket_protect::resolution_family(),
+        }
+    }
+
+    fn establishment_deadline(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Cmd::Query {
+                establishment_deadline,
+                ..
+            } => *establishment_deadline,
+            Cmd::Reset { .. } => None,
+        }
+    }
+
+    fn resolver_fence(&self) -> Option<meow_common::socket_protect::ResolutionFence> {
+        match self {
+            Cmd::Query { resolver_fence, .. } => Some(*resolver_fence),
+            Cmd::Reset { .. } => None,
+        }
+    }
+
+    fn resolution_family(&self) -> Option<meow_common::IpVersion> {
+        match self {
+            Cmd::Query {
+                resolution_family, ..
+            } => *resolution_family,
+            Cmd::Reset { .. } => None,
+        }
+    }
+
+    fn is_closed_query(&self) -> bool {
+        match self {
+            Cmd::Query { reply, .. } => reply.is_closed(),
+            Cmd::Reset { .. } => false,
+        }
+    }
+}
+
+fn current_establishment_deadline() -> Option<tokio::time::Instant> {
+    [
+        crate::client::active_query_deadline(),
+        meow_common::dial::dial_deadline(),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+}
+
+/// Drop queued queries whose caller has already gone away. Reset paths keep
+/// the backlog for a redial, so a cancelled query must not survive there and
+/// head a later generation with its stale deadline.
+fn prune_closed_commands(backlog: &mut VecDeque<Cmd>) {
+    backlog.retain(|cmd| !cmd.is_closed_query());
 }
 
 /// The channel a dispatched query answers on.
@@ -186,10 +260,12 @@ impl Io {
                 // Per-packet conns report the real wire source (the address we
                 // asked the proxy for); bound conns report an unspecified
                 // address. Anything else belongs to another peer and must not
-                // reach this connection.
+                // reach this connection. Always hand quiche `self.peer` (the
+                // canonical address passed to `quiche::connect`) so unspecified
+                // or IPv4-mapped wire sources aren't dropped for path mismatch.
                 let mapped_unspecified = from.ip().to_canonical().is_unspecified();
                 if mapped_unspecified || meow_common::canonical_socket_addr(from) == self.peer {
-                    return Ok((n, from));
+                    return Ok((n, self.peer));
                 }
             },
         }
@@ -329,13 +405,7 @@ impl QuicUpstream {
         for attempt in 0..2 {
             let tx = self.driver().await?;
             let (reply, rx) = oneshot::channel();
-            if tx
-                .send(Cmd::Query {
-                    wire: wire.to_vec(),
-                    reply,
-                })
-                .is_err()
-            {
+            if tx.send(Cmd::query(wire.to_vec(), reply)).is_err() {
                 self.drop_driver().await;
                 if attempt == 1 {
                     return Err(last.unwrap_or_else(driver_gone));
@@ -453,13 +523,19 @@ impl DriverTask {
         // generation was dying wait here, so a redial serves them instead of
         // dropping them on the floor.
         let mut backlog: VecDeque<Cmd> = VecDeque::new();
-        loop {
-            let first = match backlog.pop_front() {
-                Some(cmd) => cmd,
-                None => match rx.recv().await {
+        'generation: loop {
+            let first = loop {
+                prune_closed_commands(&mut backlog);
+                let cmd = match backlog.pop_front() {
                     Some(cmd) => cmd,
-                    None => break,
-                },
+                    None => match rx.recv().await {
+                        Some(cmd) => cmd,
+                        None => break 'generation,
+                    },
+                };
+                if !cmd.is_closed_query() {
+                    break cmd;
+                }
             };
             if let Cmd::Reset { ack } = first {
                 let _ = ack.send(());
@@ -510,14 +586,55 @@ impl DriverTask {
         backlog: &mut VecDeque<Cmd>,
         pending: &mut HashMap<u64, Pending>,
     ) -> Result<(), ClientError> {
-        let io = self.open_socket().await?;
+        // Keep `first` at the head of `backlog` in FIFO order, then pull any
+        // already-queued commands from `rx` behind it so concurrent callers
+        // contribute their deadline and re-entry fence to
+        // `open_socket_for_generation` (issue #1077), a trailing `Cmd::Reset`
+        // cannot jump ahead of `first`, and `fail_commands` delivers dial/TLS
+        // errors to `first` as well as queued peers. Commands arriving *after*
+        // socket open begins still wait in `rx` until handshake completion; any
+        // cyclic dial window there remains bounded by `establishment_deadline`.
+        backlog.push_front(first);
+        while let Ok(cmd) = rx.try_recv() {
+            backlog.push_back(cmd);
+        }
+        prune_closed_commands(backlog);
+        let establishment_deadline = backlog.iter().filter_map(Cmd::establishment_deadline).min();
+        let resolver_fence = backlog.iter().filter_map(Cmd::resolver_fence).fold(
+            meow_common::socket_protect::ResolutionFence::default(),
+            meow_common::socket_protect::ResolutionFence::union,
+        );
+        // Unlike deadlines, family constraints cannot be unioned: an ipv4
+        // and an ipv6 requirement admit disjoint bootstrap answers. Use the
+        // first live query's captured context — the query that owns this
+        // connection generation — rather than inventing a combined one.
+        let resolution_family = backlog
+            .iter()
+            .find(|cmd| matches!(cmd, Cmd::Query { .. }) && !cmd.is_closed_query())
+            .and_then(Cmd::resolution_family);
+        let io = self
+            .open_socket_for_generation(establishment_deadline, resolver_fence, resolution_family)
+            .await?;
         let local = io.local_addr();
-        let mut config = build_config(&self.mode, &self.extra_roots)?;
+        let verify_ip = parse_ip_literal(&self.sni);
+        let mut config = build_config(&self.mode, verify_ip, &self.extra_roots)?;
         let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
         rand::rng().fill_bytes(&mut scid);
         let scid = quiche::ConnectionId::from_ref(&scid);
-        let mut conn = quiche::connect(Some(&self.sni), &scid, local, self.server, &mut config)
-            .map_err(quic_error)?;
+        // The path quiche dials is the peer the dial actually reached —
+        // for a proxied hostname upstream the address the rule-routed
+        // dialer resolved, not the bootstrapped placeholder `self.server`.
+        // RFC 6066 §3 forbids IP literals in TLS SNI, and quiche's
+        // `set_host_name` configures `X509_VERIFY_PARAM_set1_host` which never
+        // matches `iPAddress` SANs; for IP literals `build_config` pins
+        // `set_ip` on the verify store instead.
+        let quiche_sni = if verify_ip.is_some() {
+            None
+        } else {
+            Some(self.sni.as_ref())
+        };
+        let mut conn =
+            quiche::connect(quiche_sni, &scid, local, io.peer, &mut config).map_err(quic_error)?;
 
         let mut h3_conn: Option<h3::Connection> = None;
         let mut next_stream_id: u64 = 0;
@@ -526,7 +643,6 @@ impl DriverTask {
         // Shared read scratch for stream bodies: the driver's hot loop must
         // not allocate per datagram batch.
         let mut tmp = vec![0u8; 4096];
-        backlog.push_back(first);
 
         loop {
             // Dispatch queued commands once the handshake is complete.
@@ -549,9 +665,10 @@ impl DriverTask {
                         conn.close(false, 0, b"reset").ok();
                         let _ = flush(&mut conn, &io, &mut out).await;
                         fail_all(std::mem::take(pending), &closed_error());
+                        prune_closed_commands(backlog);
                         return Ok(());
                     }
-                    Cmd::Query { wire, reply } => {
+                    Cmd::Query { wire, reply, .. } => {
                         if reply.is_closed() {
                             continue;
                         }
@@ -592,9 +709,10 @@ impl DriverTask {
             }
 
             flush(&mut conn, &io, &mut out).await?;
-            // Retry any DoH3 body bytes that were flow-control limited in
-            // send_h3_request or a previous iteration.  After flush, quiche
-            // has drained the send buffer and may accept more data.
+            // Retry any DoH3 or DoQ bytes that were flow-control limited on
+            // initial send. After flush, quiche has drained the send buffer
+            // and may accept more data.
+            let mut resent = false;
             if let Some(h3) = h3_conn.as_mut() {
                 for (id, entry) in pending.iter_mut() {
                     if entry.unsent.is_empty() {
@@ -603,6 +721,7 @@ impl DriverTask {
                     loop {
                         match h3.send_body(&mut conn, *id, &entry.unsent, true) {
                             Ok(written) => {
+                                resent = true;
                                 entry.unsent.drain(..written);
                                 if entry.unsent.is_empty() {
                                     break;
@@ -619,6 +738,34 @@ impl DriverTask {
                         }
                     }
                 }
+            } else {
+                let mut failed_doq = Vec::new();
+                for (id, entry) in pending.iter_mut() {
+                    if entry.unsent.is_empty() {
+                        continue;
+                    }
+                    match conn.stream_send(*id, &entry.unsent, true) {
+                        Ok(written) => {
+                            if written > 0 {
+                                resent = true;
+                                entry.unsent.drain(..written);
+                            }
+                        }
+                        Err(quiche::Error::Done) => {}
+                        Err(e) => {
+                            entry.unsent.clear();
+                            failed_doq.push((*id, quic_error(e)));
+                        }
+                    }
+                }
+                for (id, err) in failed_doq {
+                    if let Some(entry) = pending.remove(&id) {
+                        let _ = entry.reply.send(Err(err));
+                    }
+                }
+            }
+            if resent {
+                flush(&mut conn, &io, &mut out).await?;
             }
             drain(&self.mode, &mut conn, h3_conn.as_mut(), pending, &mut tmp);
             prune_abandoned(&self.mode, &mut conn, pending);
@@ -640,6 +787,7 @@ impl DriverTask {
                         conn.close(false, 0, b"reset").ok();
                         let _ = flush(&mut conn, &io, &mut out).await;
                         fail_all(std::mem::take(pending), &closed_error());
+                        prune_closed_commands(backlog);
                         return Ok(());
                     }
                     Some(cmd) => backlog.push_back(cmd),
@@ -671,6 +819,36 @@ impl DriverTask {
         }
     }
 
+    /// Open the socket for a new connection generation. Only this bounded
+    /// establishment step runs under the earliest deadline carried by the
+    /// live queries waiting on the generation; the long-lived driver task
+    /// itself never inherits a query task-local.
+    async fn open_socket_for_generation(
+        &self,
+        establishment_deadline: Option<tokio::time::Instant>,
+        resolver_fence: meow_common::socket_protect::ResolutionFence,
+        resolution_family: Option<meow_common::IpVersion>,
+    ) -> Result<Io, ClientError> {
+        let open_socket = self.open_socket();
+        let open_socket = async move {
+            match establishment_deadline {
+                Some(deadline) => {
+                    crate::client::query_deadline_at_scope(deadline, open_socket).await
+                }
+                None => open_socket.await,
+            }
+        };
+        let open_socket = async move {
+            match resolution_family {
+                Some(family) => {
+                    meow_common::socket_protect::resolution_family_scope(family, open_socket).await
+                }
+                None => open_socket.await,
+            }
+        };
+        meow_common::socket_protect::resolution_fence_scope(resolver_fence, open_socket).await
+    }
+
     /// Open the datagram socket: direct (socket family and outbound-interface
     /// binding follow the peer, Android `protect()` applied) or the proxy's
     /// UDP association for `?proxy=`.
@@ -678,27 +856,31 @@ impl DriverTask {
         match &self.proxy {
             Some(proxy) => {
                 use meow_common::{ConnType, Metadata, Network};
-                // A proxied *hostname* upstream is resolved by the proxy, so
-                // the peer address is unknown until after the handshake — but
-                // quiche needs it *before* (it drops packets from an unknown
-                // path), so this combination cannot work. Refuse it instead of
-                // hanging until the query timeout; the config layer rejects it
-                // at load, this is the belt-and-braces guard.
-                if self.proxy_target.is_some() {
-                    return Err(ClientError::Protocol(
-                        "DNS over QUIC through a proxy needs an IP-literal server address: \
-                         the QUIC peer must be known before the handshake, and a proxied \
-                         hostname is resolved remotely",
-                    ));
-                }
-                let dst_ip = self.server.ip();
-                let host = smol_str::SmolStr::from(dst_ip.to_string());
-                let dst_port = self.server.port();
+                let (host, dst_ip, dst_port) = match &self.proxy_target {
+                    // A hostname upstream carries its name — mihomo keeps
+                    // the original host for TLS and bootstraps the peer
+                    // address before the handshake (dns/doq.go). The config
+                    // layer only lets this shape through for the
+                    // respect-rules dialer, whose per-dial resolution pins
+                    // writes to the answer; the conn then reports that
+                    // address as local fact, which is exactly the peer
+                    // quiche must dial — it drops packets from a path it
+                    // did not dial.
+                    Some((host, port)) => (smol_str::SmolStr::from(host.as_ref()), None, *port),
+                    None => {
+                        let dst_ip = self.server.ip();
+                        (
+                            smol_str::SmolStr::from(dst_ip.to_string()),
+                            Some(dst_ip),
+                            self.server.port(),
+                        )
+                    }
+                };
                 let metadata = Metadata {
                     network: Network::Udp,
                     conn_type: ConnType::Inner,
                     host,
-                    dst_ip: Some(dst_ip),
+                    dst_ip,
                     dst_port,
                     // Resolver housekeeping: a `lazy` group serving this dial
                     // must not count it as use (ADR-0012).
@@ -710,9 +892,20 @@ impl DriverTask {
                 )
                 .await
                 .map_err(|e| ClientError::Io(e.into_io_error("dns-via-proxy udp dial")))?;
+                let peer = match dst_ip {
+                    Some(ip) => meow_common::canonical_socket_addr(SocketAddr::new(ip, dst_port)),
+                    None => conn
+                        .local_udp_destination(self.server)
+                        .map(meow_common::canonical_socket_addr)
+                        .ok_or(ClientError::Protocol(
+                            "DNS over QUIC through a proxy needs an IP-literal server address: \
+                             the QUIC peer must be known before the handshake, and a proxied \
+                             hostname is resolved remotely",
+                        ))?,
+                };
                 Ok(Io {
                     kind: IoKind::Proxied(conn),
-                    peer: self.server,
+                    peer,
                 })
             }
             None => {
@@ -743,9 +936,6 @@ async fn flush(conn: &mut quiche::Connection, io: &Io, out: &mut [u8]) -> Result
                 if write > 0 {
                     io.send(&out[..write]).await?;
                 }
-                if write < MAX_DATAGRAM_SIZE {
-                    return Ok(());
-                }
             }
             Err(quiche::Error::Done) => return Ok(()),
             Err(e) => return Err(quic_error(e)),
@@ -770,12 +960,18 @@ fn send_doq_query(
         ));
     }
     let id = *next_stream_id;
-    *next_stream_id += 4; // next client-initiated bidirectional stream
     let mut framed = Vec::with_capacity(wire.len() + 2);
     framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
     framed.extend_from_slice(wire);
     match conn.stream_send(id, &framed, true) {
-        Ok(_) => Ok((id, Pending::new(reply))),
+        Ok(written) => {
+            *next_stream_id += 4; // next client-initiated bidirectional stream
+            let mut entry = Pending::new(reply);
+            if written < framed.len() {
+                entry.unsent = framed.split_off(written);
+            }
+            Ok((id, entry))
+        }
         Err(e) => Err((quic_error(e), reply)),
     }
 }
@@ -792,10 +988,11 @@ fn send_h3_request(
     let QuicMode::Doh3 { path } = mode else {
         unreachable!("send_h3_request on a non-HTTP/3 mode");
     };
+    let authority = crate::client::authority_host(sni);
     let headers = [
         h3::Header::new(b":method", b"POST"),
         h3::Header::new(b":scheme", b"https"),
-        h3::Header::new(b":authority", sni.as_bytes()),
+        h3::Header::new(b":authority", authority.as_bytes()),
         h3::Header::new(b":path", path.as_bytes()),
         h3::Header::new(b"accept", b"application/dns-message"),
         h3::Header::new(b"content-type", b"application/dns-message"),
@@ -1031,10 +1228,16 @@ fn fail_all(pending: HashMap<u64, Pending>, err: &ClientError) {
 /// Rebuild a `ClientError` so one verdict can be handed to several callers.
 fn same_error(err: &ClientError) -> ClientError {
     match err {
-        ClientError::Io(e) => ClientError::Io(io::Error::new(e.kind(), e.to_string())),
+        ClientError::Io(e) => ClientError::Io(e.raw_os_error().map_or_else(
+            || io::Error::new(e.kind(), e.to_string()),
+            io::Error::from_raw_os_error,
+        )),
         ClientError::Timeout(d) => ClientError::Timeout(*d),
         ClientError::Protocol(m) => ClientError::Protocol(m),
         ClientError::Tls(m) => ClientError::Tls(m.clone()),
+        ClientError::UpstreamErrorResponse(message) => {
+            ClientError::UpstreamErrorResponse(Arc::clone(message))
+        }
         other => ClientError::Protocol(match other {
             ClientError::Rcode(_) => "upstream rcode",
             ClientError::Proto(_) => "dns proto error",
@@ -1058,12 +1261,28 @@ fn closed_error() -> ClientError {
     ))
 }
 
-fn build_config(mode: &QuicMode, extra_roots: &[Vec<u8>]) -> Result<quiche::Config, ClientError> {
+/// Parse an IP literal from a nameserver SNI slot (accepting optional IPv6
+/// brackets such as `[2400:3200::1]`).
+fn parse_ip_literal(sni: &str) -> Option<IpAddr> {
+    let bare = sni
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(sni);
+    bare.parse().ok()
+}
+
+fn build_config(
+    mode: &QuicMode,
+    verify_ip: Option<IpAddr>,
+    extra_roots: &[Vec<u8>],
+) -> Result<quiche::Config, ClientError> {
     let mut ssl = SslContextBuilder::new(SslMethod::tls()).map_err(tls_error)?;
-    seed_roots(&mut ssl, extra_roots)?;
-    // quiche installs the SNI as the verify-param hostname per connection and
-    // never calls `verify_peer`, so the mode set here is what BoringSSL
-    // enforces (same contract as the hysteria2 QUIC client).
+    seed_roots(&mut ssl, verify_ip, extra_roots)?;
+    // For a DNS name, quiche installs the SNI as the verify-param hostname per
+    // connection and never calls `verify_peer`, so the mode set here is what
+    // BoringSSL enforces (same contract as the hysteria2/TrustTunnel clients).
+    // For an IP literal, `quiche::connect` receives `None` and `seed_roots`
+    // pins `set_ip` on the store so BoringSSL checks the `iPAddress` SAN.
     ssl.set_verify_callback(
         SslVerifyMode::PEER,
         meow_transport::tls::distrust::verify_callback,
@@ -1084,16 +1303,18 @@ fn build_config(mode: &QuicMode, extra_roots: &[Vec<u8>]) -> Result<quiche::Conf
     Ok(config)
 }
 
-/// Seed the BoringSSL verify store with the Mozilla bundle (plus any
-/// test-only extra roots).
-fn seed_roots(ssl: &mut SslContextBuilder, extra_roots: &[Vec<u8>]) -> Result<(), ClientError> {
+/// Seed the BoringSSL verify store with the shared cached Mozilla bundle (plus
+/// any test-only extra roots) and optional IP-literal verification target.
+fn seed_roots(
+    ssl: &mut SslContextBuilder,
+    verify_ip: Option<IpAddr>,
+    extra_roots: &[Vec<u8>],
+) -> Result<(), ClientError> {
     let mut store = boring::x509::store::X509StoreBuilder::new()
         .map_err(|e| ClientError::Tls(format!("X509StoreBuilder: {e}")))?;
-    for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-        let x509 = boring::x509::X509::from_der(cert.as_ref())
-            .map_err(|e| ClientError::Tls(format!("root cert parse: {e}")))?;
+    for x509 in meow_transport::tls::mozilla_roots() {
         store
-            .add_cert(x509)
+            .add_cert(x509.clone())
             .map_err(|e| ClientError::Tls(format!("root store add_cert: {e}")))?;
     }
     for der in extra_roots {
@@ -1102,6 +1323,12 @@ fn seed_roots(ssl: &mut SslContextBuilder, extra_roots: &[Vec<u8>]) -> Result<()
         store
             .add_cert(x509)
             .map_err(|e| ClientError::Tls(format!("extra root add_cert: {e}")))?;
+    }
+    if let Some(ip) = verify_ip {
+        store
+            .verify_param_mut()
+            .set_ip(ip)
+            .map_err(|e| ClientError::Tls(format!("verify IP {ip}: {e}")))?;
     }
     ssl.set_cert_store_builder(store);
     Ok(())
@@ -1120,4 +1347,426 @@ fn quic_error(e: quiche::Error) -> ClientError {
 
 fn h3_error(e: h3::Error) -> ClientError {
     ClientError::Io(io::Error::other(format!("DoH3: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::rr::RecordType;
+
+    #[test]
+    fn parse_ip_literal_handles_v4_v6_and_hostnames() {
+        assert_eq!(
+            parse_ip_literal("223.5.5.5"),
+            Some("223.5.5.5".parse().unwrap())
+        );
+        assert_eq!(
+            parse_ip_literal("2400:3200::1"),
+            Some("2400:3200::1".parse().unwrap())
+        );
+        assert_eq!(
+            parse_ip_literal("[2400:3200::1]"),
+            Some("2400:3200::1".parse().unwrap())
+        );
+        assert_eq!(parse_ip_literal("[223.5.5.5"), None);
+        assert_eq!(parse_ip_literal("dns.alidns.com"), None);
+    }
+
+    #[test]
+    fn generation_command_carries_its_establishment_deadline() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let (reply, _rx) = oneshot::channel();
+        let cmd = Cmd::Query {
+            wire: Vec::new(),
+            reply,
+            establishment_deadline: Some(deadline),
+            resolver_fence: Default::default(),
+            resolution_family: None,
+        };
+        assert_eq!(cmd.establishment_deadline(), Some(deadline));
+    }
+
+    struct DeadlineCaptureProxy {
+        health: meow_common::ProxyHealth,
+        seen: SyncMutex<Vec<Option<tokio::time::Instant>>>,
+        fences: SyncMutex<Vec<meow_common::socket_protect::ResolutionFence>>,
+        families: SyncMutex<Vec<Option<meow_common::IpVersion>>>,
+        pending_conn: bool,
+        dialed: Option<mpsc::UnboundedSender<()>>,
+    }
+
+    struct PendingPacketConn {
+        local: SocketAddr,
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyPacketConn for PendingPacketConn {
+        async fn read_packet(&self, _: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
+            std::future::pending().await
+        }
+
+        async fn write_packet(&self, buf: &[u8], _: &SocketAddr) -> meow_common::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn local_addr(&self) -> meow_common::Result<SocketAddr> {
+            Ok(self.local)
+        }
+
+        fn close(&self) -> meow_common::Result<()> {
+            Ok(())
+        }
+
+        fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
+            Some(requested)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for DeadlineCaptureProxy {
+        fn name(&self) -> &str {
+            "deadline-capture"
+        }
+        fn addr(&self) -> &str {
+            "upstream.example"
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Socks5
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(
+            &self,
+            _: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            unreachable!("QUIC uses UDP")
+        }
+        async fn dial_udp(
+            &self,
+            _: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            self.seen
+                .lock()
+                .push(crate::client::active_query_deadline());
+            self.fences
+                .lock()
+                .push(meow_common::socket_protect::resolution_fence());
+            self.families
+                .lock()
+                .push(meow_common::socket_protect::resolution_family());
+            if let Some(dialed) = &self.dialed {
+                let _ = dialed.send(());
+            }
+            if self.pending_conn {
+                return Ok(Box::new(PendingPacketConn {
+                    local: "127.0.0.1:53000".parse().unwrap(),
+                }));
+            }
+            Err(meow_common::MeowError::Proxy("stop after capture".into()))
+        }
+    }
+
+    impl meow_common::Proxy for DeadlineCaptureProxy {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    fn capture_task(proxy: DnsProxy) -> DriverTask {
+        DriverTask {
+            mode: QuicMode::Doq,
+            server: "127.0.0.1:853".parse().unwrap(),
+            sni: Arc::from("upstream.example"),
+            extra_roots: Vec::new(),
+            proxy: Some(proxy),
+            proxy_target: Some((Arc::from("upstream.example"), 853)),
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[tokio::test]
+    async fn generation_open_socket_restores_the_command_deadline_in_the_proxy_dial() {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+        let proxy = Arc::new(DeadlineCaptureProxy {
+            health: meow_common::ProxyHealth::new(),
+            seen: SyncMutex::new(Vec::new()),
+            fences: SyncMutex::new(Vec::new()),
+            families: SyncMutex::new(Vec::new()),
+            pending_conn: false,
+            dialed: None,
+        });
+        let task = capture_task(Arc::clone(&proxy) as DnsProxy);
+
+        let Err(err) = task
+            .open_socket_for_generation(Some(deadline), Default::default(), None)
+            .await
+        else {
+            panic!("the capture proxy intentionally fails its UDP dial");
+        };
+        assert!(err.to_string().contains("stop after capture"), "{err}");
+        assert_eq!(*proxy.seen.lock(), vec![Some(deadline)]);
+        assert_eq!(crate::client::active_query_deadline(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxied_generation_uses_the_earlier_dial_deadline() {
+        meow_common::dial::with_dial_timeout("quic-test", async {
+            tokio::time::advance(Duration::from_secs(4)).await;
+            crate::client::query_deadline_scope(Duration::from_secs(5), async {
+                let dial_deadline = meow_common::dial::dial_deadline().unwrap();
+                let proxy = Arc::new(DeadlineCaptureProxy {
+                    health: meow_common::ProxyHealth::new(),
+                    seen: SyncMutex::new(Vec::new()),
+                    fences: SyncMutex::new(Vec::new()),
+                    families: SyncMutex::new(Vec::new()),
+                    pending_conn: false,
+                    dialed: None,
+                });
+                let task = capture_task(Arc::clone(&proxy) as DnsProxy);
+                let (reply, _rx) = oneshot::channel();
+                let cmd = Cmd::query(Vec::new(), reply);
+
+                assert_eq!(cmd.establishment_deadline(), Some(dial_deadline));
+                let Err(err) = task
+                    .open_socket_for_generation(
+                        cmd.establishment_deadline(),
+                        cmd.resolver_fence().unwrap(),
+                        cmd.resolution_family(),
+                    )
+                    .await
+                else {
+                    panic!("the capture proxy intentionally fails its UDP dial");
+                };
+                assert!(err.to_string().contains("stop after capture"), "{err}");
+                assert_eq!(*proxy.seen.lock(), vec![Some(dial_deadline)]);
+            })
+            .await;
+            Ok::<(), meow_common::MeowError>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_redial_drops_a_cancelled_head_and_uses_the_live_deadline() {
+        let start = tokio::time::Instant::now();
+        let (dial_tx, mut dial_rx) = mpsc::unbounded_channel();
+        let proxy = Arc::new(DeadlineCaptureProxy {
+            health: meow_common::ProxyHealth::new(),
+            seen: SyncMutex::new(Vec::new()),
+            fences: SyncMutex::new(Vec::new()),
+            families: SyncMutex::new(Vec::new()),
+            pending_conn: true,
+            dialed: Some(dial_tx),
+        });
+        let task = capture_task(Arc::clone(&proxy) as DnsProxy);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(task.run(rx));
+
+        let a_deadline = start + Duration::from_millis(100);
+        let (reply_a, rx_a) = oneshot::channel();
+        tx.send(Cmd::Query {
+            wire: Vec::new(),
+            reply: reply_a,
+            establishment_deadline: Some(a_deadline),
+            resolver_fence: Default::default(),
+            resolution_family: None,
+        })
+        .unwrap();
+        dial_rx.recv().await.unwrap();
+
+        let b_deadline = start + Duration::from_millis(900);
+        let (reply_b, rx_b) = oneshot::channel();
+        tx.send(Cmd::Query {
+            wire: Vec::new(),
+            reply: reply_b,
+            establishment_deadline: Some(b_deadline),
+            resolver_fence: Default::default(),
+            resolution_family: None,
+        })
+        .unwrap();
+        drop(rx_a);
+        tokio::time::advance(Duration::from_millis(200)).await;
+
+        let (ack, ack_rx) = oneshot::channel();
+        tx.send(Cmd::Reset { ack }).unwrap();
+        ack_rx.await.unwrap();
+        dial_rx.recv().await.unwrap();
+
+        assert_eq!(*proxy.seen.lock(), vec![Some(a_deadline), Some(b_deadline)]);
+
+        // Let the driver retire cleanly: dropping the live receiver makes the
+        // next reset prune B instead of starting another generation for it.
+        drop(rx_b);
+        let (ack, ack_rx) = oneshot::channel();
+        tx.send(Cmd::Reset { ack }).unwrap();
+        ack_rx.await.unwrap();
+        drop(tx);
+        driver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_deadline_scope_does_not_outlive_generation_setup() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        crate::client::query_deadline_at_scope(deadline, async {
+            assert_eq!(crate::client::active_query_deadline(), Some(deadline));
+        })
+        .await;
+        assert_eq!(crate::client::active_query_deadline(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forced_h3_scopes_the_half_attempt_budget_into_the_driver() {
+        let proxy = Arc::new(DeadlineCaptureProxy {
+            health: meow_common::ProxyHealth::new(),
+            seen: SyncMutex::new(Vec::new()),
+            fences: SyncMutex::new(Vec::new()),
+            families: SyncMutex::new(Vec::new()),
+            pending_conn: false,
+            dialed: None,
+        });
+        let start = tokio::time::Instant::now();
+        let client = crate::client::DnsClient::doh3_force(
+            "127.0.0.1:443".parse().unwrap(),
+            "upstream.example",
+            "/dns-query",
+        )
+        .with_timeout(Duration::from_secs(5))
+        .with_proxy(Arc::clone(&proxy) as DnsProxy);
+
+        let _ = client.query("example.test", RecordType::A).await;
+        assert_eq!(
+            proxy.seen.lock().first().copied().flatten(),
+            Some(start + Duration::from_millis(2500)),
+            "the driver dial must see the half-budget h3 deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn generation_command_restores_the_resolver_fence_in_the_proxy_dial() {
+        let proxy = Arc::new(DeadlineCaptureProxy {
+            health: meow_common::ProxyHealth::new(),
+            seen: SyncMutex::new(Vec::new()),
+            fences: SyncMutex::new(Vec::new()),
+            families: SyncMutex::new(Vec::new()),
+            pending_conn: false,
+            dialed: None,
+        });
+        let task = capture_task(Arc::clone(&proxy) as DnsProxy);
+        let fence = meow_common::socket_protect::ResolutionFence {
+            in_host_resolver: true,
+            in_proxy_server_resolution: true,
+        };
+        meow_common::socket_protect::resolution_fence_scope(
+            fence,
+            meow_common::socket_protect::resolution_family_scope(
+                meow_common::IpVersion::Ipv6,
+                async {
+                    let (reply, _rx) = oneshot::channel();
+                    let cmd = Cmd::query(Vec::new(), reply);
+                    assert_eq!(cmd.resolver_fence(), Some(fence));
+                    assert_eq!(cmd.resolution_family(), Some(meow_common::IpVersion::Ipv6));
+                    let Err(err) = task
+                        .open_socket_for_generation(
+                            None,
+                            cmd.resolver_fence().unwrap(),
+                            cmd.resolution_family(),
+                        )
+                        .await
+                    else {
+                        panic!("the capture proxy intentionally fails its UDP dial");
+                    };
+                    assert!(err.to_string().contains("stop after capture"), "{err}");
+                },
+            ),
+        )
+        .await;
+        assert_eq!(*proxy.fences.lock(), vec![fence]);
+        assert_eq!(
+            *proxy.families.lock(),
+            vec![Some(meow_common::IpVersion::Ipv6)]
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_commands_contribute_fence_and_keep_first_on_dial_error() {
+        let proxy = Arc::new(DeadlineCaptureProxy {
+            health: meow_common::ProxyHealth::new(),
+            seen: SyncMutex::new(Vec::new()),
+            fences: SyncMutex::new(Vec::new()),
+            families: SyncMutex::new(Vec::new()),
+            pending_conn: false,
+            dialed: None,
+        });
+        let task = capture_task(Arc::clone(&proxy) as DnsProxy);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (reply1, rx1) = oneshot::channel();
+        let (reply2, rx2) = oneshot::channel();
+        let fence2 = meow_common::socket_protect::ResolutionFence {
+            in_host_resolver: true,
+            in_proxy_server_resolution: true,
+        };
+        tx.send(Cmd::Query {
+            wire: Vec::new(),
+            reply: reply1,
+            establishment_deadline: None,
+            resolver_fence: Default::default(),
+            resolution_family: None,
+        })
+        .unwrap();
+        tx.send(Cmd::Query {
+            wire: Vec::new(),
+            reply: reply2,
+            establishment_deadline: None,
+            resolver_fence: fence2,
+            resolution_family: None,
+        })
+        .unwrap();
+        drop(tx);
+
+        task.run(rx).await;
+
+        assert_eq!(
+            *proxy.fences.lock(),
+            vec![fence2],
+            "queued peer command must contribute its re-entry fence to socket open"
+        );
+        let err1 = rx1
+            .await
+            .expect("first command must receive the real dial error, not a dropped channel")
+            .unwrap_err();
+        let err2 = rx2
+            .await
+            .expect("queued peer command must receive the real dial error")
+            .unwrap_err();
+        assert!(err1.to_string().contains("stop after capture"), "{err1}");
+        assert!(err2.to_string().contains("stop after capture"), "{err2}");
+    }
+
+    #[test]
+    fn same_error_preserves_raw_os_error() {
+        const RAW_OS_ERR: i32 = 24;
+        let orig = ClientError::Io(io::Error::from_raw_os_error(RAW_OS_ERR));
+        let cloned = same_error(&orig);
+        match cloned {
+            ClientError::Io(e) => assert_eq!(e.raw_os_error(), Some(RAW_OS_ERR)),
+            other => panic!("expected ClientError::Io, got {other:?}"),
+        }
+    }
 }

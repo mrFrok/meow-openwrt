@@ -97,7 +97,7 @@ fn go_parse_bool_truthy(value: &str) -> bool {
 /// Returns the normalized absolute path that callers must use for the actual
 /// I/O, so the checked path and the opened path cannot diverge lexically.
 pub(crate) fn resolve_contained(base: &Path, requested: &Path) -> Result<PathBuf, String> {
-    resolve_contained_impl(base, requested, skip_safe_path_check(), safe_paths())
+    resolve_contained_impl(base, requested, skip_safe_path_check(), safe_paths(), false)
 }
 
 fn resolve_contained_impl(
@@ -105,6 +105,7 @@ fn resolve_contained_impl(
     requested: &Path,
     skip_check: bool,
     safe: &SafePaths,
+    redact_input: bool,
 ) -> Result<PathBuf, String> {
     let abs_base = normalize_absolute(base)?;
     let joined = if requested.is_absolute() {
@@ -116,7 +117,7 @@ fn resolve_contained_impl(
     let in_safe = safe.lexical.iter().any(|root| abs_joined.starts_with(root));
     if !abs_joined.starts_with(&abs_base) && !in_safe {
         if skip_check {
-            warn_skip_active(requested, base, "");
+            warn_skip_active(requested, base, "", redact_input);
             return Ok(abs_joined);
         }
         return Err(format!(
@@ -135,17 +136,35 @@ fn resolve_contained_impl(
 /// absolute paths. Returns the normalized path to open so the checked
 /// path and the read path cannot diverge lexically.
 pub fn resolve_home_contained(requested: &Path) -> Result<PathBuf, String> {
-    resolve_contained(&meow_common::resolved_home_dir(), requested)
+    // Every caller is a TLS-identity load (`certificate`/`private-key`), so
+    // the input is credential-bearing material as often as it is a real
+    // path: the exemption warning must not echo it (codex r3).
+    resolve_contained_impl(
+        &meow_common::resolved_home_dir(),
+        requested,
+        skip_safe_path_check(),
+        safe_paths(),
+        true,
+    )
 }
 
-fn warn_skip_active(requested: &Path, base: &Path, how: &str) {
-    warn!(
-        "{SKIP_ENV} is set: allowing provider path '{}' that escapes the provider \
-         directory '{}'{how} — the path-containment protection (issue #429) is DISABLED; \
-         unset {SKIP_ENV} to restore it",
-        requested.display(),
-        base.display(),
-    );
+fn warn_skip_active(requested: &Path, base: &Path, how: &str, redact_input: bool) {
+    if redact_input {
+        warn!(
+            "{SKIP_ENV} is set: allowing a redacted input that escapes the provider \
+             directory '{}'{how} — the path-containment protection (issue #429) is DISABLED; \
+             unset {SKIP_ENV} to restore it",
+            base.display(),
+        );
+    } else {
+        warn!(
+            "{SKIP_ENV} is set: allowing provider path '{}' that escapes the provider \
+             directory '{}'{how} — the path-containment protection (issue #429) is DISABLED; \
+             unset {SKIP_ENV} to restore it",
+            requested.display(),
+            base.display(),
+        );
+    }
 }
 
 /// Make `path` absolute (against the current directory) and lexically fold
@@ -173,6 +192,79 @@ fn normalize_absolute(path: &Path) -> Result<PathBuf, String> {
         }
     }
     Ok(out)
+}
+
+/// Canonicalize the deepest existing ancestor of `path` (resolving symlinks)
+/// and re-append the — already lexically normalized — non-existing remainder.
+pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(canon) => {
+                let mut out = canon;
+                for c in suffix.iter().rev() {
+                    out.push(c);
+                }
+                return out;
+            }
+            Err(_) => match existing.parent() {
+                Some(parent) => {
+                    if let Some(name) = existing.file_name() {
+                        suffix.push(name.to_os_string());
+                    }
+                    existing = parent;
+                }
+                None => return path.to_path_buf(),
+            },
+        }
+    }
+}
+
+/// Canonicalize the deepest existing ancestor of `path`'s *parent*
+/// (resolving symlinks) and re-append the remainder lexically — the final
+/// component included, never resolved. Containment checks must keep using
+/// [`canonicalize_existing_prefix`], which resolves the final component; a
+/// write-ordering key cannot, because the writer renames onto the lexical
+/// path and rename REPLACES a symlinked final component rather than
+/// following it. A key that resolves it changes identity the moment the
+/// first write lands — the symlinked spelling keys on the target before
+/// the write and on the replaced regular file after it, splitting one
+/// cache file into independent write-ordering states (issue #1062 review).
+/// Keying only on the parent is stable across that transition, and also
+/// across the writer's own `create_dir_all`: intermediate directories the
+/// write creates are real directories whose canonical form equals their
+/// lexically re-appended spelling, so the key composes identically whether
+/// they exist yet or not. (A layout whose intermediate symlinks are
+/// themselves swapped out mid-run still rekeys — a containment-relevant
+/// mutation far outside the write's own doing.)
+///
+/// On Windows the key is case-folded wholesale: NTFS is case-insensitive
+/// but case-preserving, and the on-disk casing of not-yet-created
+/// components is unknowable, so two spellings of one file that differ only
+/// in case would otherwise key independently. The fold is lossy for
+/// non-UTF-8 paths, which can only ever merge distinct keys — over-shared
+/// ordering, the conservative direction — never split one file's
+/// spellings. Case-insensitive filesystems exist elsewhere (APFS by
+/// default), but only Windows is uniformly so, so elsewhere a case-only
+/// spelling change across config generations can still rekey. Written
+/// with `cfg!` so every leg type-checks on every host.
+pub(crate) fn canonicalize_write_key(path: &Path) -> PathBuf {
+    let key = match (path.file_name(), path.parent()) {
+        (Some(name), Some(parent)) if !parent.as_os_str().is_empty() => {
+            canonicalize_existing_prefix(parent).join(name)
+        }
+        // A bare relative filename has no directory to anchor on, and a
+        // path terminating in a root or prefix has no final component to
+        // preserve. Cache paths never reach here — `resolve_contained`
+        // always returns normalized absolutes — so the fallback only keeps
+        // degenerate inputs deterministic.
+        _ => canonicalize_existing_prefix(path),
+    };
+    if cfg!(windows) {
+        return PathBuf::from(key.to_string_lossy().to_lowercase());
+    }
+    key
 }
 
 #[cfg(test)]
@@ -251,9 +343,14 @@ mod tests {
     fn escape_hatch_off_rejects_out_of_root_paths() {
         let dir = tempfile::tempdir().unwrap();
         for p in ["../../etc/pwned", "/etc/cron.d/pwned"] {
-            let err =
-                resolve_contained_impl(dir.path(), Path::new(p), false, &SafePaths::default())
-                    .expect_err("skip=false must keep the containment guarantee");
+            let err = resolve_contained_impl(
+                dir.path(),
+                Path::new(p),
+                false,
+                &SafePaths::default(),
+                false,
+            )
+            .expect_err("skip=false must keep the containment guarantee");
             assert!(err.contains("escapes"), "path {p}: unexpected: {err}");
         }
     }
@@ -266,6 +363,7 @@ mod tests {
             Path::new("/etc/cron.d/pwned"),
             true,
             &SafePaths::default(),
+            false,
         )
         .expect("skip=true must allow the out-of-root path");
         // `/etc/...` is root-relative rather than absolute on Windows (no
@@ -290,6 +388,7 @@ mod tests {
             Path::new("sub/../../outside"),
             true,
             &SafePaths::default(),
+            false,
         )
         .unwrap();
         assert!(!got.to_string_lossy().contains(".."));
@@ -327,10 +426,22 @@ mod tests {
         let elsewhere = tempfile::tempdir().unwrap();
         let base = tempfile::tempdir().unwrap();
         let safe = SafePaths::from_lexical(vec![tmpfs.path().to_path_buf()]);
-        resolve_contained_impl(base.path(), &tmpfs.path().join("x.yaml"), false, &safe)
-            .expect("absolute path under a SAFE_PATHS root");
-        resolve_contained_impl(base.path(), &elsewhere.path().join("x"), false, &safe)
-            .expect_err("path outside every root");
+        resolve_contained_impl(
+            base.path(),
+            &tmpfs.path().join("x.yaml"),
+            false,
+            &safe,
+            false,
+        )
+        .expect("absolute path under a SAFE_PATHS root");
+        resolve_contained_impl(
+            base.path(),
+            &elsewhere.path().join("x"),
+            false,
+            &safe,
+            false,
+        )
+        .expect_err("path outside every root");
     }
 
     #[test]
@@ -353,5 +464,34 @@ mod tests {
         let alias = holder.path().join("alias");
         std::os::unix::fs::symlink(real.path(), &alias).unwrap();
         resolve_contained(&alias, Path::new("rules.yaml")).expect("contained path must resolve");
+    }
+
+    /// The write-ordering key resolves the parent but re-appends the final
+    /// component lexically — even when it exists as a symlink — so the key
+    /// cannot change when a rename replaces that symlink (issue #1062
+    /// review).
+    #[cfg(unix)]
+    #[test]
+    fn write_key_never_resolves_the_final_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.yaml");
+        std::fs::write(&target, "x").unwrap();
+        let link = dir.path().join("live.yaml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            canonicalize_write_key(&link),
+            canonicalize_existing_prefix(dir.path()).join("live.yaml"),
+            "the symlinked final component must survive lexically"
+        );
+        // The parent chain still resolves: a symlinked intermediate
+        // directory keys on its target, matching where rename's
+        // intermediate-component resolution actually writes.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), dir.path().join("ram")).unwrap();
+        assert_eq!(
+            canonicalize_write_key(&dir.path().join("ram").join("p.yaml")),
+            canonicalize_existing_prefix(elsewhere.path()).join("p.yaml"),
+            "intermediate symlinks must keep resolving"
+        );
     }
 }

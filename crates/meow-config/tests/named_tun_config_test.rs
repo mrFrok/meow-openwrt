@@ -82,7 +82,11 @@ async fn nt1_minimal_entry_uses_named_defaults() {
         "198.18.0.1/30",
         "default device address derives from the fake-IP range"
     );
-    assert_eq!(cfg.max_connections, 256, "inherits global max-connections");
+    assert_eq!(
+        cfg.max_connections,
+        meow_config::default_max_connections(),
+        "inherits the global (MemTotal-scaled) max-connections"
+    );
 }
 
 #[tokio::test]

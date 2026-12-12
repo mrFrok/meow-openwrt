@@ -31,12 +31,13 @@ struct FingerprintParams {
     /// not controlled by this string.
     cipher_list: &'static str,
     /// OpenSSL curve-list string (e.g. `"X25519:P-256:P-384"`).
-    /// Invariant: every shipped profile must stay hybrid-PQ-free — the
-    /// shadow-tls v2 pin lifts for *known* fingerprints on the assumption
-    /// that a resolved profile never offers `X25519MLKEM768` /
-    /// `P256Kyber768Draft00` (upstream strips them surgically; we have no
-    /// per-group strip).  A future ML-KEM-carrying parrot would need the
-    /// pin decision in `tls_config_for` revisited.
+    ///
+    /// Unversioned `chrome` and `firefox` lead with `X25519MLKEM768`.
+    /// The version-pinned aliases (`chrome120`, `firefox120`) and the
+    /// older Safari / iOS / Android / Edge parrots stay on classical
+    /// groups. shadow-tls v2 sets `TlsConfig::strip_hybrid_pq` so the
+    /// hybrid group is removed after this list is applied, without
+    /// replacing the rest of it.
     curves_list: &'static str,
     /// Inject GREASE values in ciphers, extensions, and named groups.
     /// Also enables ECH GREASE automatically.
@@ -54,9 +55,9 @@ struct FingerprintParams {
 // TLS_CHACHA20_POLY1305_SHA256) regardless of what set_cipher_list receives.
 // GREASE placeholders are omitted here; set_grease_enabled(true) handles them.
 
-/// Chrome 120 / chrome120 alias.
+/// Chrome 120 historical parrot (`chrome120`).
 /// Reference: u_parrots.go lines 665–736, HelloChrome_120.
-const CHROME: FingerprintParams = FingerprintParams {
+const CHROME_120: FingerprintParams = FingerprintParams {
     cipher_list: "ECDHE-ECDSA-AES128-GCM-SHA256:\
                   ECDHE-RSA-AES128-GCM-SHA256:\
                   ECDHE-ECDSA-AES256-GCM-SHA384:\
@@ -82,9 +83,16 @@ const CHROME: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha512",
 };
 
-/// Firefox 120 / firefox120 alias.
+/// Unversioned `chrome`: the Chrome 120 parrot with the hybrid key share
+/// current Chrome sends ahead of X25519.
+const CHROME: FingerprintParams = FingerprintParams {
+    curves_list: "X25519MLKEM768:X25519:P-256:P-384",
+    ..CHROME_120
+};
+
+/// Firefox 120 historical parrot (`firefox120`).
 /// Reference: u_parrots.go lines ~1197, HelloFirefox_120.
-const FIREFOX: FingerprintParams = FingerprintParams {
+const FIREFOX_120: FingerprintParams = FingerprintParams {
     cipher_list: "ECDHE-ECDSA-AES128-GCM-SHA256:\
                   ECDHE-RSA-AES128-GCM-SHA256:\
                   ECDHE-ECDSA-CHACHA20-POLY1305:\
@@ -114,9 +122,16 @@ const FIREFOX: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha512",
 };
 
-/// Safari 16 / safari16 alias.
+/// Unversioned `firefox`: the Firefox 120 parrot with the hybrid key
+/// share current Firefox sends ahead of X25519. P-521 stays.
+const FIREFOX: FingerprintParams = FingerprintParams {
+    curves_list: "X25519MLKEM768:X25519:P-256:P-384:P-521",
+    ..FIREFOX_120
+};
+
+/// Safari 16 / `safari16`.
 /// Reference: u_parrots.go lines ~1851, HelloSafari_16_0.
-const SAFARI: FingerprintParams = FingerprintParams {
+const SAFARI_16: FingerprintParams = FingerprintParams {
     cipher_list: "ECDHE-ECDSA-AES256-GCM-SHA384:\
                   ECDHE-ECDSA-AES128-GCM-SHA256:\
                   ECDHE-ECDSA-CHACHA20-POLY1305:\
@@ -149,10 +164,17 @@ const SAFARI: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha1",
 };
 
-/// iOS 14.
+/// Unversioned `safari`: the Safari 16 parrot with the hybrid key share
+/// current Safari sends ahead of X25519.
+const SAFARI: FingerprintParams = FingerprintParams {
+    curves_list: "X25519MLKEM768:X25519:P-256:P-384",
+    ..SAFARI_16
+};
+
+/// iOS 14 / `ios14`.
 /// Reference: u_parrots.go lines ~1510, HelloIOS_14.
 /// Cipher and curve list is identical to Safari 16; sigalg order differs.
-const IOS: FingerprintParams = FingerprintParams {
+const IOS_14: FingerprintParams = FingerprintParams {
     cipher_list: "ECDHE-ECDSA-AES256-GCM-SHA384:\
                   ECDHE-ECDSA-AES128-GCM-SHA256:\
                   ECDHE-ECDSA-CHACHA20-POLY1305:\
@@ -183,6 +205,13 @@ const IOS: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha384:\
                    rsa_pkcs1_sha512:\
                    rsa_pkcs1_sha1",
+};
+
+/// Unversioned `ios`: the iOS 14 parrot with the hybrid key share current
+/// iOS sends ahead of X25519. Cipher and sigalg lists stay the iOS 14 parrot.
+const IOS: FingerprintParams = FingerprintParams {
+    curves_list: "X25519MLKEM768:X25519:P-256:P-384",
+    ..IOS_14
 };
 
 /// Android 11 OkHttp.
@@ -215,10 +244,10 @@ const ANDROID: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha512",
 };
 
-/// Edge 85 (Chrome 83 base).
+/// Edge 85 / `edge85` (Chrome 83 base).
 /// Reference: u_parrots.go lines ~1641, HelloEdge_85 / HelloChrome_83.
 /// GREASE enabled; extension permutation absent (pre-Chrome-106).
-const EDGE: FingerprintParams = FingerprintParams {
+const EDGE_85: FingerprintParams = FingerprintParams {
     cipher_list: "ECDHE-ECDSA-AES128-GCM-SHA256:\
                   ECDHE-RSA-AES128-GCM-SHA256:\
                   ECDHE-ECDSA-AES256-GCM-SHA384:\
@@ -245,6 +274,37 @@ const EDGE: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha1",
 };
 
+/// Unversioned `edge`: the Edge 85 parrot with the hybrid key share current
+/// Edge sends ahead of X25519. GREASE and the cipher list stay the Edge 85 parrot.
+const EDGE: FingerprintParams = FingerprintParams {
+    curves_list: "X25519MLKEM768:X25519:P-256:P-384",
+    ..EDGE_85
+};
+
+/// Groups a hello falls back to when hybrid post-quantum groups must
+/// be removed and no profile supplied a list. BoringSSL's own default
+/// includes `X25519MLKEM768`, so leaving the default is not classical.
+const CLASSIC_CURVES_PIN: &str = "X25519:P-256:P-384";
+
+/// Drop `MLKEM` / `KYBER` tokens from a BoringSSL curve list.
+///
+/// An empty result (the list was only hybrid groups) falls back to
+/// [`CLASSIC_CURVES_PIN`] so `set_curves_list` is never handed `""`.
+fn strip_hybrid_pq_groups(list: &str) -> String {
+    let kept: Vec<&str> = list
+        .split(':')
+        .filter(|group| {
+            let upper = group.to_ascii_uppercase();
+            !upper.contains("MLKEM") && !upper.contains("KYBER")
+        })
+        .collect();
+    if kept.is_empty() {
+        CLASSIC_CURVES_PIN.to_string()
+    } else {
+        kept.join(":")
+    }
+}
+
 /// Resolve a fingerprint string to its `FingerprintParams`.
 ///
 /// Returns `None` for deferred/unknown profiles — `build_connector` warns
@@ -266,12 +326,17 @@ fn resolve_fingerprint(fp: &str) -> Option<&'static FingerprintParams> {
 
 fn resolve_named_fingerprint(fp: &str) -> Option<&'static FingerprintParams> {
     match fp {
-        "chrome" | "chrome120" => Some(&CHROME),
-        "firefox" | "firefox120" => Some(&FIREFOX),
-        "safari" | "safari16" => Some(&SAFARI),
+        "chrome" => Some(&CHROME),
+        "chrome120" => Some(&CHROME_120),
+        "firefox" => Some(&FIREFOX),
+        "firefox120" => Some(&FIREFOX_120),
+        "safari" => Some(&SAFARI),
+        "safari16" => Some(&SAFARI_16),
         "ios" => Some(&IOS),
+        "ios14" => Some(&IOS_14),
         "android" => Some(&ANDROID),
         "edge" => Some(&EDGE),
+        "edge85" => Some(&EDGE_85),
         _ => None,
     }
 }
@@ -305,8 +370,19 @@ pub(crate) fn boring_roots() -> &'static [boring::x509::X509] {
 
 /// Build a fresh Mozilla-roots `X509StoreBuilder`, optionally seeded with extra
 /// DER roots. Called once per distinct connector cache key, not per proxy.
+/// Native OS anchors are **not** added here — restls and outbound TLS stay
+/// Mozilla-only; [`TlsLayer::with_system_roots`] goes through
+/// [`build_root_store_with`].
+#[cfg_attr(not(feature = "restls"), allow(dead_code))]
 pub(crate) fn build_root_store(
     additional_roots: &[Vec<u8>],
+) -> Result<boring::x509::store::X509StoreBuilder> {
+    build_root_store_with(additional_roots, false)
+}
+
+fn build_root_store_with(
+    additional_roots: &[Vec<u8>],
+    include_system_roots: bool,
 ) -> Result<boring::x509::store::X509StoreBuilder> {
     let mut builder = boring::x509::store::X509StoreBuilder::new()
         .map_err(|e| TransportError::Config(format!("X509StoreBuilder::new: {e}")))?;
@@ -314,6 +390,9 @@ pub(crate) fn build_root_store(
         builder
             .add_cert(cert.clone())
             .map_err(|e| TransportError::Config(format!("root store add_cert: {e}")))?;
+    }
+    if include_system_roots {
+        add_native_roots(&mut builder);
     }
     for der in additional_roots {
         let x509 = boring::x509::X509::from_der(der).map_err(|e| {
@@ -326,15 +405,110 @@ pub(crate) fn build_root_store(
     Ok(builder)
 }
 
+/// Process-global parsed native trust anchors. Loaded once, only when a
+/// connector is built with `include_system_roots`. Mozilla-only paths never
+/// call the loader. Each `X509` is refcount-shared, same as [`boring_roots`].
+static NATIVE_ROOTS: OnceLock<Vec<boring::x509::X509>> = OnceLock::new();
+
+/// Extra native anchors installed by unit tests. Merged at store-build time
+/// so a cache-key test that already loaded the OS snapshot cannot starve a
+/// later handshake test of its private CA (the handshake uses a distinct
+/// [`ConnectorKey`]).
+#[cfg(test)]
+static TEST_EXTRA_NATIVE_ROOTS: Mutex<Vec<boring::x509::X509>> = Mutex::new(Vec::new());
+
+fn native_roots() -> &'static [boring::x509::X509] {
+    NATIVE_ROOTS.get_or_init(load_native_roots)
+}
+
+/// Parse DER blobs as BoringSSL `X509`, keeping usable anchors and counting
+/// parse failures. Does not log certificate contents.
+fn parse_native_der_anchors<'a, I>(ders: I) -> (Vec<boring::x509::X509>, usize)
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut usable = Vec::new();
+    let mut failed = 0usize;
+    for der in ders {
+        match boring::x509::X509::from_der(der) {
+            Ok(cert) => usable.push(cert),
+            Err(_) => failed += 1,
+        }
+    }
+    (usable, failed)
+}
+
+fn load_native_roots() -> Vec<boring::x509::X509> {
+    let loaded = rustls_native_certs::load_native_certs();
+    let load_errors = loaded.errors.len();
+    let (usable, parse_failures) = parse_native_der_anchors(loaded.certs.iter().map(AsRef::as_ref));
+    if load_errors > 0 || parse_failures > 0 || usable.is_empty() {
+        warn_native_roots_once(usable.len(), load_errors, parse_failures);
+    }
+    usable
+}
+
+fn warn_native_roots_once(usable: usize, load_errors: usize, parse_failures: usize) {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        if usable == 0 {
+            warn!(
+                load_errors,
+                parse_failures,
+                "native CA store produced no usable anchors; \
+                 internal HTTPS will use Mozilla roots only"
+            );
+        } else {
+            warn!(
+                usable,
+                load_errors,
+                parse_failures,
+                "native CA store: kept usable anchors and skipped unparsable entries; \
+                 internal HTTPS will use Mozilla roots plus the usable native anchors"
+            );
+        }
+    });
+}
+
+/// Append native anchors to an already Mozilla-seeded store. Duplicates
+/// (overlap with Mozilla, or repeated native entries) are harmless.
+fn add_native_roots(builder: &mut boring::x509::store::X509StoreBuilder) {
+    for cert in native_roots() {
+        if builder.add_cert(cert.clone()).is_err() {
+            let _ = boring::error::ErrorStack::get();
+        }
+    }
+    #[cfg(test)]
+    {
+        for cert in TEST_EXTRA_NATIVE_ROOTS
+            .lock()
+            .expect("test native roots poisoned")
+            .iter()
+        {
+            if builder.add_cert(cert.clone()).is_err() {
+                let _ = boring::error::ErrorStack::get();
+            }
+        }
+    }
+}
+
 /// Cache key for [`CONNECTOR_CACHE`] — the [`TlsConfig`] fields that shape
-/// the `SSL_CTX`.  SNI and ECH are per-connection (`ConnectConfiguration`),
-/// so they stay out of the key.
+/// the `SSL_CTX`, plus whether the store includes the native-root snapshot.
+/// SNI and ECH are per-connection (`ConnectConfiguration`), so they stay
+/// out of the key. The native-root bit is enough because that snapshot is
+/// immutable for the process lifetime; it is **not** enough for arbitrary
+/// `additional_roots` (those bypass the cache).
 #[derive(PartialEq, Eq, Hash)]
 struct ConnectorKey {
     fingerprint: Option<String>,
     curves: Option<String>,
+    /// shadow-tls v2 removes hybrid groups after the profile list is
+    /// applied. Same fingerprint with and without the strip must not
+    /// share an `SSL_CTX`.
+    strip_hybrid_pq: bool,
     alpn: Vec<String>,
     skip_cert_verify: bool,
+    include_system_roots: bool,
 }
 
 /// FIFO store of `(server_name, session)` pairs shared between an
@@ -396,19 +570,27 @@ static CONNECTOR_CACHE: OnceLock<Mutex<HashMap<ConnectorKey, Arc<SharedConnector
 /// into the key.  `fingerprint = "random"` is also uncached because the
 /// profile is drawn at construction time and each layer should get its own
 /// draw.  Such configs get a private, uncached build.
-fn shared_connector(config: &TlsConfig) -> Result<Arc<SharedConnector>> {
+///
+/// `include_system_roots` is part of the cache key so Mozilla-only outbound
+/// TLS and opted-in internal HTTPS never share an `SSL_CTX`.
+fn shared_connector(
+    config: &TlsConfig,
+    include_system_roots: bool,
+) -> Result<Arc<SharedConnector>> {
     let cacheable = config.additional_roots.is_empty()
         && config.client_cert.is_none()
         && config.fingerprint.as_deref() != Some("random");
     if !cacheable {
-        return BoringInner::build_connector(config).map(Arc::new);
+        return BoringInner::build_connector(config, include_system_roots).map(Arc::new);
     }
 
     let key = ConnectorKey {
         fingerprint: config.fingerprint.clone(),
         curves: config.curves.clone(),
+        strip_hybrid_pq: config.strip_hybrid_pq,
         alpn: config.alpn.clone(),
         skip_cert_verify: config.skip_cert_verify,
+        include_system_roots,
     };
     let cache = CONNECTOR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
@@ -420,7 +602,7 @@ fn shared_connector(config: &TlsConfig) -> Result<Arc<SharedConnector>> {
     // Build outside the lock (SSL_CTX setup parses cipher/curve lists and
     // seeds the verify store); a racing builder for the same key just wins
     // or loses harmlessly.
-    let built = Arc::new(BoringInner::build_connector(config)?);
+    let built = Arc::new(BoringInner::build_connector(config, include_system_roots)?);
     let mut map = cache.lock().expect("boring connector cache poisoned");
     Ok(Arc::clone(map.entry(key).or_insert(built)))
 }
@@ -464,6 +646,9 @@ pub(super) struct BoringInner {
     /// subsequent connect uses the refreshed key, recovering the proxy
     /// without operator intervention.
     ech: std::sync::Mutex<Option<EchOpts>>,
+    /// Copied from [`TlsConfig::ech_required`]. Checked on every dial so a
+    /// DNS miss cannot fall through to a cleartext ClientHello.
+    ech_required: bool,
 }
 
 impl BoringInner {
@@ -496,13 +681,16 @@ impl BoringInner {
         if let Some(EchOpts::Config(bytes)) = &config.ech {
             // ECHConfigList is u16-length-prefixed on the wire; a larger
             // blob is malformed — reject once at construction instead of
-            // re-parsing it on every handshake.
+            // re-parsing it on every handshake. A list BoringSSL would
+            // accept and then ignore (no supported HPKE suite) is also
+            // rejected: that path sends the real SNI in cleartext.
             if bytes.len() > u16::MAX as usize {
                 return Err(TransportError::Config(format!(
                     "ech: ECHConfigList {} bytes exceeds the u16 wire bound",
                     bytes.len()
                 )));
             }
+            ensure_ech_config_list_usable(bytes)?;
         }
         if let Some(verify_name) = &config.verify_name {
             // `X509_VERIFY_PARAM_set1_host` rejects NUL bytes and names
@@ -521,7 +709,9 @@ impl BoringInner {
                 "min_version TLS 1.3 conflicts with max_version TLS 1.2".into(),
             ));
         }
-        if config.ech.is_some() && config.max_version == Some(TlsVersion::Tls12) {
+        if (config.ech.is_some() || config.ech_required)
+            && config.max_version == Some(TlsVersion::Tls12)
+        {
             return Err(TransportError::Config(
                 "ech requires TLS 1.3 but max_version caps at TLS 1.2".into(),
             ));
@@ -530,18 +720,26 @@ impl BoringInner {
             || config.client_cert.is_some()
             || config.curves.is_some()
         {
-            Self::build_connector(config)?;
+            Self::build_connector(config, false)?;
         }
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(config: &TlsConfig) -> Result<Self> {
+        Self::new_with_system_roots(config, false)
+    }
+
+    fn new_with_system_roots(config: &TlsConfig, include_system_roots: bool) -> Result<Self> {
         let server_name = config.sni.clone().ok_or_else(|| {
             TransportError::Config(
                 "TlsLayer requires sni to be Some; None is reserved for non-TLS paths.".into(),
             )
         })?;
-        let ctx = shared_connector(config)?;
+        if let Some(EchOpts::Config(bytes)) = &config.ech {
+            ensure_ech_config_list_usable(bytes)?;
+        }
+        let ctx = shared_connector(config, include_system_roots)?;
         Ok(Self {
             ctx,
             server_name: unbracket_ip_literal(&server_name).to_owned(),
@@ -553,6 +751,7 @@ impl BoringInner {
             min_version: config.min_version.map(TlsVersion::to_ssl),
             max_version: config.max_version.map(TlsVersion::to_ssl),
             ech: std::sync::Mutex::new(config.ech.clone()),
+            ech_required: config.ech_required || config.ech.is_some(),
         })
     }
 
@@ -561,17 +760,21 @@ impl BoringInner {
     ///
     /// Callers should go through [`shared_connector`] so identical shaping
     /// keys share a single context; this is the uncached primitive.
-    fn build_connector(config: &TlsConfig) -> Result<SharedConnector> {
+    fn build_connector(config: &TlsConfig, include_system_roots: bool) -> Result<SharedConnector> {
         let mut b = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls())
             .map_err(|e| TransportError::Config(format!("boring TLS init: {e}")))?;
 
         // ── Fingerprint shaping ──────────────────────────────────────────────
+        // The curve list actually installed, so a later hybrid-group strip
+        // can edit that list instead of guessing BoringSSL's default.
+        let mut applied_curves: Option<&str> = None;
         if let Some(fp_str) = &config.fingerprint {
             if let Some(p) = resolve_fingerprint(fp_str) {
                 b.set_cipher_list(p.cipher_list)
                     .map_err(|e| TransportError::Config(format!("boring: set_cipher_list: {e}")))?;
                 b.set_curves_list(p.curves_list)
                     .map_err(|e| TransportError::Config(format!("boring: set_curves_list: {e}")))?;
+                applied_curves = Some(p.curves_list);
                 b.set_grease_enabled(p.grease);
                 b.set_permute_extensions(p.permute_extensions);
                 b.set_sigalgs_list(p.sigalgs_list).map_err(|e| {
@@ -590,15 +793,27 @@ impl BoringInner {
 
         // ── supported_groups override ────────────────────────────────────────
         // An explicit `curves` list applies after — and therefore overrides —
-        // a resolved fingerprint profile's own list.  shadow-tls v2 uses it
-        // only when no profile resolved (its pin would otherwise clobber
-        // firefox/android's distinct group lists); upstream's
-        // `BuildRemovedX25519MLKEM768HandshakeState` removes the hybrid-PQ
-        // group surgically post-uTLS, which our whole-list override can only
-        // express as a fallback for the unshaped default hello.
+        // a resolved fingerprint profile's own list.
         if let Some(curves) = &config.curves {
             b.set_curves_list(curves)
                 .map_err(|e| TransportError::Config(format!("boring: set_curves_list: {e}")))?;
+            applied_curves = Some(curves.as_str());
+        }
+
+        // shadow-tls v2: drop hybrid groups after the profile (or the
+        // explicit list) is in place. `random` is resolved above, so the
+        // strip follows whichever parrot was drawn and keeps Firefox's
+        // P-521 and Android's P-256-first order. No list at all means
+        // BoringSSL's default hello, which offers `X25519MLKEM768`.
+        if config.strip_hybrid_pq {
+            let stripped = match applied_curves {
+                Some(list) => strip_hybrid_pq_groups(list),
+                None => CLASSIC_CURVES_PIN.to_string(),
+            };
+            if applied_curves != Some(stripped.as_str()) {
+                b.set_curves_list(&stripped)
+                    .map_err(|e| TransportError::Config(format!("boring: set_curves_list: {e}")))?;
+            }
         }
 
         // ── ALPN ────────────────────────────────────────────────────────────
@@ -628,12 +843,13 @@ impl BoringInner {
                 boring::ssl::SslVerifyMode::PEER,
                 super::distrust::verify_callback,
             );
-            // Mozilla CA bundle (plus any `additional_roots`) as the verify
-            // store, rebuilt per distinct connector cache key from the shared,
+            // Mozilla CA bundle (plus any `additional_roots`, plus a native
+            // snapshot when `include_system_roots`) as the verify store,
+            // rebuilt per distinct connector cache key from the shared,
             // pre-parsed root certs. `set_cert_store_builder` hands over the
             // builder as-is; boring 4.x deprecated the `X509Store` variant and
             // 5.x lifted that again, so either works.
-            let store = build_root_store(&config.additional_roots)?;
+            let store = build_root_store_with(&config.additional_roots, include_system_roots)?;
             b.set_cert_store_builder(store);
         }
 
@@ -830,6 +1046,11 @@ impl BoringInner {
         // is held only across this snapshot — never across the await.
         let ech_snapshot = self.ech.lock().expect("ech mutex poisoned").clone();
         let ech_requested = ech_snapshot.is_some();
+        if self.ech_required && !ech_requested {
+            return Err(ConnectTypedError::Transport(TransportError::Tls(
+                "ECH was required but no ECHConfigList is available; refusing to send a cleartext ClientHello".into(),
+            )));
+        }
 
         // ECH inline path — per-connection setup on ConnectConfiguration.
         if let Some(EchOpts::Config(ech_bytes)) = &ech_snapshot {
@@ -846,35 +1067,35 @@ impl BoringInner {
                 .map_err(ConnectTypedError::Transport)?;
         }
 
+        // `verify_name`-only (no pin): `into_ssl` would seed the verify
+        // param with `server_name` (hosts for DNS names, ip for IP
+        // literals), and `check_id` enforces hosts and ip
+        // *independently* — a `host=1.2.3.4; name-cert-verify=example.com`
+        // config would demand a cert matching both, and BoringSSL has no
+        // clear API (`set1_ip(NULL,0)` is rejected, unlike OpenSSL).
+        // Prevent the seed instead: the param stays clean and exactly
+        // one name check is installed below.  The pin arm doesn't need
+        // this — its custom verify callback replaces verification
+        // entirely, so the seeded fields are never consulted.
+        if self.cert_pin.is_none() && self.verify_name.is_some() {
+            cfg.set_verify_hostname(false);
+        }
+
+        // Same path `tokio_boring::connect` takes — `into_ssl` then
+        // `SslStreamBuilder::connect` — split so cached tickets and verify
+        // overrides can be installed on `SSL*`.
+        let mut ssl = cfg
+            .into_ssl(&self.server_name)
+            .map_err(|e| TransportError::Tls(format!("boring: into_ssl: {e}")))
+            .map_err(ConnectTypedError::Transport)?;
+        let session_offered = self.offer_cached_session(&mut ssl);
+
         // `name-cert-verify` (mihomo `NameCertVerify`): the certificate is
         // verified against `verify_name` while SNI keeps `server_name`.
-        // `tokio_boring::connect` couples both to one domain, so this path
-        // builds the `Ssl` by hand and overrides `X509_VERIFY_PARAM`'s host.
-        //
         // `fingerprint` (mihomo SSL pinning) goes further: upstream sets
         // `InsecureSkipVerify` and replaces verification with a SHA-256
-        // pin check, so it installs `SSL_set_custom_verify` instead —
-        // the callback then owns the accept/reject decision entirely.
-        let (handshake, session_offered) = if self.verify_name.is_some() || self.cert_pin.is_some()
-        {
-            // `verify_name`-only (no pin): `into_ssl` would seed the verify
-            // param with `server_name` (hosts for DNS names, ip for IP
-            // literals), and `check_id` enforces hosts and ip
-            // *independently* — a `host=1.2.3.4; name-cert-verify=example.com`
-            // config would demand a cert matching both, and BoringSSL has no
-            // clear API (`set1_ip(NULL,0)` is rejected, unlike OpenSSL).
-            // Prevent the seed instead: the param stays clean and exactly
-            // one name check is installed below.  The pin arm doesn't need
-            // this — its custom verify callback replaces verification
-            // entirely, so the seeded fields are never consulted.
-            if self.cert_pin.is_none() && self.verify_name.is_some() {
-                cfg.set_verify_hostname(false);
-            }
-            let mut ssl = cfg
-                .into_ssl(&self.server_name)
-                .map_err(|e| TransportError::Tls(format!("boring: into_ssl: {e}")))
-                .map_err(ConnectTypedError::Transport)?;
-            let session_offered = self.offer_cached_session(&mut ssl);
+        // pin check via `SSL_set_custom_verify`.
+        if self.verify_name.is_some() || self.cert_pin.is_some() {
             // INVARIANT: every verify-override connection MUST set
             // VERIFY_OVERRIDE — the new-session gate in
             // `build_connector` depends on it; a missed flag lets
@@ -906,43 +1127,30 @@ impl BoringInner {
                 .map_err(|e| TransportError::Tls(format!("boring: set verify name: {e}")))
                 .map_err(ConnectTypedError::Transport)?;
             }
-            (
-                tokio_boring::SslStreamBuilder::new(ssl, inner)
-                    .connect()
-                    .await,
-                session_offered,
-            )
-        } else {
-            // Same path `tokio_boring::connect` takes — `into_ssl` then
-            // `SslStreamBuilder::connect` — split so a cached ticket can
-            // be offered between them.  An `into_ssl` failure surfaces as
-            // `Transport` rather than `Handshake(SetupFailure)`: equally
-            // streamless either way (setup failures carry no `S`).
-            let mut ssl = cfg
-                .into_ssl(&self.server_name)
-                .map_err(|e| TransportError::Tls(format!("boring: into_ssl: {e}")))
-                .map_err(ConnectTypedError::Transport)?;
-            let session_offered = self.offer_cached_session(&mut ssl);
-            (
-                tokio_boring::SslStreamBuilder::new(ssl, inner)
-                    .connect()
-                    .await,
-                session_offered,
-            )
-        };
+        }
+        let handshake = tokio_boring::SslStreamBuilder::new(ssl, inner)
+            .connect()
+            .await;
 
         match handshake {
             Ok(tls_stream) => {
                 let ech_accepted = tls_stream.ssl().ech_accepted();
                 let version = tls_stream.ssl().version_str();
+                let kex = tls_stream.ssl().curve_name().unwrap_or("unknown");
                 tracing::debug!(
                     sni = %self.server_name,
                     ech_requested = ech_requested,
                     ech_accepted = ech_accepted,
                     tls_version = %version,
+                    kex = kex,
                     session_reused = tls_stream.ssl().session_reused(),
                     "boring TLS handshake complete"
                 );
+                if ech_requested && !ech_accepted {
+                    return Err(ConnectTypedError::Transport(TransportError::Tls(
+                        "boring TLS handshake completed without accepting ECH; refusing the cleartext session".into(),
+                    )));
+                }
                 Ok(tls_stream)
             }
             Err(e) => {
@@ -976,6 +1184,9 @@ impl BoringInner {
                     {
                         if !retry_configs.is_empty() {
                             let new_bytes = retry_configs.to_vec();
+                            if let Err(err) = ensure_ech_config_list_usable(&new_bytes) {
+                                return Err(ConnectTypedError::Transport(err));
+                            }
                             let hex = new_bytes
                                 .iter()
                                 .map(|b| format!("{b:02x}"))
@@ -1028,6 +1239,7 @@ fn handshake_failed_ech_rejected<S>(e: &tokio_boring::HandshakeError<S>) -> bool
 /// fail; if it does, the error is stored and returned from every `connect`.
 pub(super) struct LazyBoringInner {
     config: TlsConfig,
+    include_system_roots: bool,
     /// `Err` only if construction fails despite [`BoringInner::validate`]
     /// having passed (e.g. BoringSSL out of memory); surfaced as
     /// `TransportError::Config` on every connect rather than panicking.
@@ -1035,16 +1247,20 @@ pub(super) struct LazyBoringInner {
 }
 
 impl LazyBoringInner {
-    pub(super) fn new(config: TlsConfig) -> Self {
+    pub(super) fn new(config: TlsConfig, include_system_roots: bool) -> Self {
         Self {
             config,
+            include_system_roots,
             inner: OnceLock::new(),
         }
     }
 
     fn get_or_init(&self) -> Result<&BoringInner> {
         self.inner
-            .get_or_init(|| BoringInner::new(&self.config).map_err(|e| e.to_string()))
+            .get_or_init(|| {
+                BoringInner::new_with_system_roots(&self.config, self.include_system_roots)
+                    .map_err(|e| e.to_string())
+            })
             .as_ref()
             .map_err(|e| TransportError::Config(format!("boring TLS init: {e}")))
     }
@@ -1205,78 +1421,291 @@ fn verify_leaf_under_pinned_cert(
     }
 }
 
+/// BoringSSL's `SSL_set1_ech_config_list` accepts syntactically valid
+/// `ECHConfigList`s whose entries it cannot offer (unsupported KEM/AEAD,
+/// invalid `public_name`, unknown mandatory extensions) and silently falls
+/// back to a cleartext ClientHello (`boring-sys 5.2` does not yet expose
+/// `SSL_set_reject_unusable_ech_config`). Refuse those lists eagerly at
+/// construction and `retry_configs` rotation, mirroring BoringSSL's
+/// `encrypted_client_hello.cc` (`parse_ech_config` + `ssl_select_ech_config`:
+/// X25519 + HKDF-SHA256 + AES-128-GCM / AES-256-GCM / ChaCha20-Poly1305).
+fn ensure_ech_config_list_usable(bytes: &[u8]) -> Result<()> {
+    match ech_config_list_support(bytes) {
+        EchListSupport::Usable => Ok(()),
+        EchListSupport::Malformed => Err(TransportError::Config(
+            "ech: ECHConfigList is malformed; refusing to send a cleartext ClientHello".into(),
+        )),
+        EchListSupport::Unsupported => Err(TransportError::Config(
+            "ech: ECHConfigList has no HPKE suite or usable config this client can offer; refusing to send a cleartext ClientHello".into(),
+        )),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EchListSupport {
+    Usable,
+    Malformed,
+    Unsupported,
+}
+
+fn ech_config_list_support(bytes: &[u8]) -> EchListSupport {
+    let Some((list_len, rest)) = take_u16(bytes) else {
+        return EchListSupport::Malformed;
+    };
+    if list_len == 0 || rest.len() != list_len {
+        return EchListSupport::Malformed;
+    }
+    let mut rest = rest;
+    let mut usable = false;
+    while !rest.is_empty() {
+        let Some((version, after_version)) = take_u16(rest) else {
+            return EchListSupport::Malformed;
+        };
+        let Some((contents_len, after_len)) = take_u16(after_version) else {
+            return EchListSupport::Malformed;
+        };
+        if after_len.len() < contents_len {
+            return EchListSupport::Malformed;
+        }
+        let (contents, next) = after_len.split_at(contents_len);
+        rest = next;
+        if version != 0xfe0d {
+            continue;
+        }
+        match ech_contents_supported(contents) {
+            EchListSupport::Usable => usable = true,
+            EchListSupport::Unsupported => {}
+            EchListSupport::Malformed => return EchListSupport::Malformed,
+        }
+    }
+    if usable {
+        EchListSupport::Usable
+    } else {
+        EchListSupport::Unsupported
+    }
+}
+
+fn ech_contents_supported(bytes: &[u8]) -> EchListSupport {
+    let Some((_config_id, rest)) = take_u8(bytes) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((kem, rest)) = take_u16(rest) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((pk_len, rest)) = take_u16(rest) else {
+        return EchListSupport::Malformed;
+    };
+    if pk_len == 0 {
+        return EchListSupport::Malformed;
+    }
+    let Some((_pk, rest)) = take_bytes(rest, pk_len) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((suites_len, rest)) = take_u16(rest) else {
+        return EchListSupport::Malformed;
+    };
+    if suites_len < 4 || suites_len % 4 != 0 {
+        return EchListSupport::Malformed;
+    }
+    let Some((suites, rest)) = take_bytes(rest, suites_len) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((_max_name, rest)) = take_u8(rest) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((name_len, rest)) = take_u8(rest) else {
+        return EchListSupport::Malformed;
+    };
+    if name_len == 0 {
+        return EchListSupport::Malformed;
+    }
+    let Some((public_name, rest)) = take_bytes(rest, name_len) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((ext_len, rest)) = take_u16(rest) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((mut ext_rest, rest)) = take_bytes(rest, ext_len) else {
+        return EchListSupport::Malformed;
+    };
+    if !rest.is_empty() {
+        return EchListSupport::Malformed;
+    }
+    // Mirror BoringSSL `parse_ech_config`: validate extension framing (malformed
+    // is a decode error) and skip any config with a mandatory unknown extension
+    // (high bit `0x8000` set — BoringSSL currently implements no ECH extensions).
+    let mut has_mandatory_extension = false;
+    while !ext_rest.is_empty() {
+        let Some((ext_type, after_type)) = take_u16(ext_rest) else {
+            return EchListSupport::Malformed;
+        };
+        let Some((body_len, after_len)) = take_u16(after_type) else {
+            return EchListSupport::Malformed;
+        };
+        let Some((_body, next)) = take_bytes(after_len, body_len) else {
+            return EchListSupport::Malformed;
+        };
+        if (ext_type & 0x8000) != 0 {
+            has_mandatory_extension = true;
+        }
+        ext_rest = next;
+    }
+    if has_mandatory_extension || !is_valid_ech_public_name(public_name) {
+        return EchListSupport::Unsupported;
+    }
+    let suite_ok = suites.as_chunks::<4>().0.iter().any(|suite| {
+        let kdf = u16::from_be_bytes([suite[0], suite[1]]);
+        let aead = u16::from_be_bytes([suite[2], suite[3]]);
+        // Match BoringSSL `kSupportedAEADs`: AES-128-GCM (0x0001),
+        // AES-256-GCM (0x0002), ChaCha20-Poly1305 (0x0003).
+        kdf == 0x0001 && matches!(aead, 0x0001..=0x0003)
+    });
+    if kem == 0x0020 && pk_len == 32 && suite_ok {
+        EchListSupport::Usable
+    } else {
+        EchListSupport::Unsupported
+    }
+}
+
+/// Mirror BoringSSL's `ssl_is_valid_ech_public_name` (RFC 9849 §4 / RFC 5890
+/// LDH labels, no leading/trailing dot, final label neither decimal nor `0x`
+/// hex).
+fn is_valid_ech_public_name(public_name: &[u8]) -> bool {
+    if public_name.is_empty() {
+        return false;
+    }
+    let mut last: &[u8] = &[];
+    for label in public_name.split(|&b| b == b'.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label[0] == b'-'
+            || label[label.len() - 1] == b'-'
+            || !label
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+        last = label;
+    }
+    let is_decimal = !last.is_empty() && last.iter().all(u8::is_ascii_digit);
+    let is_hex = last.len() >= 2
+        && last[0] == b'0'
+        && (last[1] == b'x' || last[1] == b'X')
+        && last[2..].iter().all(u8::is_ascii_hexdigit);
+    !is_decimal && !is_hex
+}
+
+fn take_u8(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let (&first, rest) = bytes.split_first()?;
+    Some((usize::from(first), rest))
+}
+
+fn take_u16(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let (prefix, rest) = take_bytes(bytes, 2)?;
+    Some((u16::from_be_bytes([prefix[0], prefix[1]]) as usize, rest))
+}
+
+fn take_bytes(bytes: &[u8], len: usize) -> Option<(&[u8], &[u8])> {
+    if bytes.len() < len {
+        None
+    } else {
+        Some(bytes.split_at(len))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::TlsLayer;
+    use crate::Transport as _;
 
     fn same_ctx(a: &SharedConnector, b: &SharedConnector) -> bool {
         std::ptr::eq(a.connector.context(), b.connector.context())
     }
 
-    /// Same (fingerprint, curves, alpn, skip_cert_verify) → same shared
-    /// `SSL_CTX`; different key → different context; uncacheable configs
-    /// bypass the cache.
+    /// Same (fingerprint, curves, alpn, skip_cert_verify, system-roots bit)
+    /// → same shared `SSL_CTX`; different key → different context;
+    /// uncacheable configs bypass the cache.
     #[test]
     fn boring_connector_is_shared_per_key() {
-        let a = shared_connector(&TlsConfig::new("a.example")).expect("build a");
-        let b = shared_connector(&TlsConfig::new("b.example")).expect("build b");
+        let a = shared_connector(&TlsConfig::new("a.example"), false).expect("build a");
+        let b = shared_connector(&TlsConfig::new("b.example"), false).expect("build b");
         assert!(
             same_ctx(&a, &b),
             "same key (no fingerprint, no alpn, no skip-verify) must share one SSL_CTX"
         );
 
-        let alpn = shared_connector(&TlsConfig {
-            alpn: vec!["h2".into()],
-            ..TlsConfig::new("c.example")
-        })
+        let alpn = shared_connector(
+            &TlsConfig {
+                alpn: vec!["h2".into()],
+                ..TlsConfig::new("c.example")
+            },
+            false,
+        )
         .expect("build alpn");
         assert!(
             !same_ctx(&a, &alpn),
             "different alpn must build a distinct SSL_CTX"
         );
 
-        let fp = shared_connector(&TlsConfig {
-            fingerprint: Some("chrome".into()),
-            ..TlsConfig::new("d.example")
-        })
+        let fp = shared_connector(
+            &TlsConfig {
+                fingerprint: Some("chrome".into()),
+                ..TlsConfig::new("d.example")
+            },
+            false,
+        )
         .expect("build fp");
         assert!(
             !same_ctx(&a, &fp),
             "fingerprint must build a distinct SSL_CTX"
         );
-        let fp2 = shared_connector(&TlsConfig {
-            fingerprint: Some("chrome".into()),
-            ..TlsConfig::new("e.example")
-        })
+        let fp2 = shared_connector(
+            &TlsConfig {
+                fingerprint: Some("chrome".into()),
+                ..TlsConfig::new("e.example")
+            },
+            false,
+        )
         .expect("build fp2");
         assert!(
             same_ctx(&fp, &fp2),
             "same fingerprint must share the SSL_CTX"
         );
 
-        let curves = shared_connector(&TlsConfig {
-            curves: Some("X25519:P-256:P-384".into()),
-            ..TlsConfig::new("g.example")
-        })
+        let curves = shared_connector(
+            &TlsConfig {
+                curves: Some("X25519:P-256:P-384".into()),
+                ..TlsConfig::new("g.example")
+            },
+            false,
+        )
         .expect("build curves");
         assert!(
             !same_ctx(&a, &curves),
             "explicit curves must build a distinct SSL_CTX"
         );
-        let curves2 = shared_connector(&TlsConfig {
-            curves: Some("P-256:X25519".into()),
-            ..TlsConfig::new("h.example")
-        })
+        let curves2 = shared_connector(
+            &TlsConfig {
+                curves: Some("P-256:X25519".into()),
+                ..TlsConfig::new("h.example")
+            },
+            false,
+        )
         .expect("build curves2");
         assert!(
             !same_ctx(&curves, &curves2),
             "different curves lists must build distinct SSL_CTXs"
         );
 
-        let skip = shared_connector(&TlsConfig {
-            skip_cert_verify: true,
-            ..TlsConfig::new("f.example")
-        })
+        let skip = shared_connector(
+            &TlsConfig {
+                skip_cert_verify: true,
+                ..TlsConfig::new("f.example")
+            },
+            false,
+        )
         .expect("build skip");
         assert!(
             !same_ctx(&a, &skip),
@@ -1284,58 +1713,172 @@ mod tests {
         );
 
         // `random` draws a profile per construction — never shared.
-        let r1 = shared_connector(&TlsConfig {
-            fingerprint: Some("random".into()),
-            ..TlsConfig::new("g.example")
-        })
+        let r1 = shared_connector(
+            &TlsConfig {
+                fingerprint: Some("random".into()),
+                ..TlsConfig::new("g.example")
+            },
+            false,
+        )
         .expect("build r1");
-        let r2 = shared_connector(&TlsConfig {
-            fingerprint: Some("random".into()),
-            ..TlsConfig::new("h.example")
-        })
+        let r2 = shared_connector(
+            &TlsConfig {
+                fingerprint: Some("random".into()),
+                ..TlsConfig::new("h.example")
+            },
+            false,
+        )
         .expect("build r2");
         assert!(!same_ctx(&r1, &r2), "random fingerprint must not be cached");
 
         // Re-asking for an existing key hits the cache.
-        let a2 = shared_connector(&TlsConfig::new("i.example")).expect("build a2");
+        let a2 = shared_connector(&TlsConfig::new("i.example"), false).expect("build a2");
         assert!(same_ctx(&a, &a2));
     }
 
-    /// The shadow-tls v2 pin lifts for *known* fingerprints on the
-    /// assumption that every shipped profile is hybrid-PQ-free — upstream
-    /// strips `X25519MLKEM768`/`P256Kyber768Draft00` surgically after uTLS
-    /// shaping, which our whole-list `curves` override cannot express.  If
-    /// a future parrot adds a PQ group, this test fails loudly and the pin
-    /// decision in `meow-proxy`'s `tls_config_for` must be revisited.
+    /// Mozilla-only and system-roots connectors must never share an
+    /// `SSL_CTX`, in either warm-up order — otherwise outbound TLS and
+    /// opted-in internal HTTPS would reuse each other's trust store.
     #[test]
-    fn all_named_profiles_are_hybrid_pq_free() {
-        for name in [
-            "chrome",
-            "chrome120",
-            "firefox",
-            "firefox120",
-            "safari",
-            "safari16",
-            "ios",
-            "android",
-            "edge",
+    fn connector_key_distinguishes_system_roots_either_order() {
+        let mozilla_first =
+            shared_connector(&TlsConfig::new("sysca-a.example"), false).expect("mozilla first");
+        let system_after = shared_connector(&TlsConfig::new("sysca-a.example"), true)
+            .expect("system after mozilla");
+        assert!(
+            !same_ctx(&mozilla_first, &system_after),
+            "mozilla-then-system must not reuse the Mozilla-only SSL_CTX"
+        );
+
+        let system_first =
+            shared_connector(&TlsConfig::new("sysca-b.example"), true).expect("system first");
+        let mozilla_after = shared_connector(&TlsConfig::new("sysca-b.example"), false)
+            .expect("mozilla after system");
+        assert!(
+            !same_ctx(&system_first, &mozilla_after),
+            "system-then-mozilla must not reuse the system-roots SSL_CTX"
+        );
+
+        assert!(
+            same_ctx(&mozilla_first, &mozilla_after),
+            "mozilla-only slots still share across warm-up order"
+        );
+        assert!(
+            same_ctx(&system_after, &system_first),
+            "system-roots slots still share across warm-up order"
+        );
+    }
+
+    /// Nonempty `additional_roots` must bypass the cache even when the
+    /// system-roots bit matches — the bit is not a hash of the extra DERs.
+    #[test]
+    fn additional_roots_bypass_connector_cache() {
+        let ca = make_cert("cache-bypass CA", &CA, None).0.to_der().unwrap();
+        let cfg = |sni: &str| TlsConfig {
+            additional_roots: vec![ca.clone()],
+            ..TlsConfig::new(sni)
+        };
+        let a = shared_connector(&cfg("a.example"), false).expect("a mozilla");
+        let b = shared_connector(&cfg("b.example"), false).expect("b mozilla");
+        assert!(
+            !same_ctx(&a, &b),
+            "nonempty additional_roots must not share an SSL_CTX"
+        );
+
+        let c = shared_connector(&cfg("c.example"), true).expect("c system");
+        let d = shared_connector(&cfg("d.example"), true).expect("d system");
+        assert!(
+            !same_ctx(&c, &d),
+            "nonempty additional_roots must stay uncached with system roots too"
+        );
+        assert!(!same_ctx(&a, &c));
+    }
+
+    #[test]
+    fn native_root_parse_keeps_usable_anchors() {
+        let good = make_cert("parse CA", &CA, None).0.to_der().unwrap();
+        let (usable, failed) = parse_native_der_anchors([&good[..], b"not-a-cert", &good[..]]);
+        assert_eq!(failed, 1, "garbage DER must count as a parse failure");
+        assert_eq!(
+            usable.len(),
+            2,
+            "valid anchors must be kept when a sibling fails to parse"
+        );
+    }
+
+    /// Unversioned Chrome, Firefox, Safari, iOS and Edge lead with the
+    /// hybrid share. Version-pinned parrots and Android stay classical.
+    /// `random` draws chrome, safari, ios and firefox, so every draw is hybrid.
+    #[test]
+    fn named_profiles_hybrid_pq_groups() {
+        for (name, hybrid) in [
+            ("chrome", true),
+            ("chrome120", false),
+            ("firefox", true),
+            ("firefox120", false),
+            ("safari", true),
+            ("safari16", false),
+            ("ios", true),
+            ("ios14", false),
+            ("android", false),
+            ("edge", true),
+            ("edge85", false),
         ] {
             let p = resolve_named_fingerprint(name).expect("named profile");
-            assert!(
-                !p.curves_list.contains("MLKEM") && !p.curves_list.contains("KYBER"),
-                "profile {name} carries a hybrid-PQ group ({}) — the \
-                 shadow-tls v2 conditional pin would lift and leak it",
-                p.curves_list
-            );
+            let curves = p.curves_list;
+            let upper = curves.to_ascii_uppercase();
+            let offers = upper.contains("MLKEM") || upper.contains("KYBER");
+            assert_eq!(offers, hybrid, "{name} curves {curves}");
+            if hybrid {
+                assert!(
+                    curves.starts_with("X25519MLKEM768:"),
+                    "{name} must lead with the hybrid group, got {curves}"
+                );
+            }
         }
-        // The `random` pool must be covered by the same invariant.
-        for p in [&CHROME, &SAFARI, &IOS, &FIREFOX] {
-            assert!(
-                !p.curves_list.contains("MLKEM") && !p.curves_list.contains("KYBER"),
-                "random-pool profile carries a hybrid-PQ group ({})",
-                p.curves_list
-            );
-        }
+        assert!(CHROME.curves_list.starts_with("X25519MLKEM768:"));
+        assert!(FIREFOX.curves_list.starts_with("X25519MLKEM768:"));
+        assert!(SAFARI.curves_list.starts_with("X25519MLKEM768:"));
+        assert!(IOS.curves_list.starts_with("X25519MLKEM768:"));
+        assert!(EDGE.curves_list.starts_with("X25519MLKEM768:"));
+        assert!(!ANDROID.curves_list.to_ascii_uppercase().contains("MLKEM"));
+    }
+
+    #[test]
+    fn strip_hybrid_pq_groups_keeps_the_classical_tail() {
+        assert_eq!(
+            strip_hybrid_pq_groups("X25519MLKEM768:X25519:P-256:P-384:P-521"),
+            "X25519:P-256:P-384:P-521"
+        );
+        assert_eq!(
+            strip_hybrid_pq_groups("P-256:X25519"),
+            "P-256:X25519",
+            "a classical list is unchanged, including Android's order"
+        );
+        assert_eq!(
+            strip_hybrid_pq_groups("X25519MLKEM768:P256Kyber768Draft00"),
+            CLASSIC_CURVES_PIN,
+            "a list of only hybrid groups falls back to the classical pin"
+        );
+    }
+
+    #[test]
+    fn strip_hybrid_pq_does_not_share_a_context_with_the_offering_profile() {
+        let offering = TlsConfig {
+            fingerprint: Some("chrome".into()),
+            skip_cert_verify: true,
+            ..TlsConfig::new("example.com")
+        };
+        let stripped = TlsConfig {
+            strip_hybrid_pq: true,
+            ..offering.clone()
+        };
+        let offered = shared_connector(&offering, false).expect("offering chrome");
+        let without = shared_connector(&stripped, false).expect("stripped chrome");
+        assert!(
+            !same_ctx(&offered, &without),
+            "stripping the hybrid group must not reuse the offering SSL_CTX"
+        );
     }
 
     /// Issue #701: `server: "[::1]"` propagated as the default SNI /
@@ -1555,6 +2098,200 @@ mod tests {
         ..CertOpts::DEFAULT
     };
 
+    fn push_test_native_root(cert: &boring::x509::X509) {
+        TEST_EXTRA_NATIVE_ROOTS
+            .lock()
+            .expect("test native roots poisoned")
+            .push(cert.clone());
+    }
+
+    /// Distinct from the empty-curves slot cache-key tests populate, so
+    /// the store is built after `push_test_native_root` rather than
+    /// reused from a Mozilla+OS snapshot that lacks the private CA.
+    fn system_ca_handshake_config(sni: &str) -> TlsConfig {
+        TlsConfig {
+            curves: Some("X25519:P-256".into()),
+            ..TlsConfig::new(sni)
+        }
+    }
+
+    async fn spawn_tls_once(
+        leaf: boring::x509::X509,
+        key: boring::pkey::PKey<boring::pkey::Private>,
+    ) -> std::net::SocketAddr {
+        let mut builder =
+            boring::ssl::SslAcceptor::mozilla_intermediate_v5(boring::ssl::SslMethod::tls())
+                .expect("acceptor");
+        builder.set_certificate(&leaf).unwrap();
+        builder.set_private_key(&key).unwrap();
+        let acceptor = builder.build();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = tokio_boring::accept(&acceptor, tcp).await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn handshake(layer: &TlsLayer, addr: std::net::SocketAddr) -> Result<()> {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        layer.connect(Box::new(tcp)).await.map(|_| ())
+    }
+
+    /// An unfingerprinted client must negotiate BoringSSL's default hybrid
+    /// group, and the handshake debug line must name it. `current_thread`
+    /// keeps the subscriber on the task that emits the log.
+    #[tokio::test(flavor = "current_thread")]
+    async fn default_handshake_logs_x25519mlkem768() {
+        let (leaf, leaf_key) = make_cert(
+            "localhost",
+            &CertOpts {
+                dns: &["localhost"],
+                ..CertOpts::DEFAULT
+            },
+            None,
+        );
+        let addr = spawn_tls_once(leaf, leaf_key).await;
+        let layer = TlsLayer::new(&TlsConfig {
+            skip_cert_verify: true,
+            ..TlsConfig::new("localhost")
+        })
+        .expect("default client");
+
+        // Prevent parallel test threads running without a subscriber from
+        // caching `Interest::never` on the handshake `debug!` callsite before
+        // this scoped subscriber is installed (same pattern as meow-config's
+        // `install_global_discard_subscriber`).
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .finish(),
+        );
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let captured = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || LogBuf(Arc::clone(&captured)))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        handshake(&layer, addr)
+            .await
+            .expect("default groups must complete against mozilla_intermediate_v5");
+        drop(_guard);
+
+        let text = String::from_utf8(buf.lock().expect("log buf").clone()).expect("utf-8 log");
+        assert!(
+            text.contains("boring TLS handshake complete"),
+            "handshake log missing: {text}"
+        );
+        assert!(
+            text.contains("X25519MLKEM768"),
+            "negotiated group was not the hybrid default: {text}"
+        );
+    }
+
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buf").extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Private-CA leaf: Mozilla-only rejects; system-roots (with the CA
+    /// in the native extras) accepts. Both warm-up orders, plus a
+    /// hostname mismatch and an untrusted CA, still fail.
+    #[tokio::test]
+    async fn system_roots_trust_native_ca_without_skipping_verify() {
+        let (ca, ca_key) = make_cert("native-test CA", &CA, None);
+        push_test_native_root(&ca);
+        let (leaf, leaf_key) = make_cert(
+            "localhost",
+            &CertOpts {
+                dns: &["localhost"],
+                ..CertOpts::DEFAULT
+            },
+            Some(("native-test CA", &ca, &ca_key)),
+        );
+        let addr = spawn_tls_once(leaf, leaf_key).await;
+        let cfg = system_ca_handshake_config("localhost");
+
+        // Mozilla first, then system roots.
+        let mozilla = TlsLayer::new(&cfg).expect("mozilla layer");
+        let mozilla_err = handshake(&mozilla, addr).await.expect_err("mozilla-only");
+        let mozilla_msg = mozilla_err.to_string();
+        assert!(
+            mozilla_msg.contains("tls")
+                || mozilla_msg.contains("handshake")
+                || mozilla_msg.contains("certificate"),
+            "mozilla-only error should mention TLS: {mozilla_msg}"
+        );
+
+        let system = TlsLayer::with_system_roots(&cfg).expect("system layer");
+        handshake(&system, addr)
+            .await
+            .expect("native CA must be trusted with system roots");
+
+        // System-roots already warm: a fresh Mozilla layer must still reject.
+        let mozilla_again = TlsLayer::new(&cfg).expect("mozilla again");
+        assert!(
+            handshake(&mozilla_again, addr).await.is_err(),
+            "warming the system-roots slot must not poison Mozilla-only"
+        );
+        let system_again = TlsLayer::with_system_roots(&cfg).expect("system again");
+        handshake(&system_again, addr)
+            .await
+            .expect("system-roots slot still trusts the native CA");
+
+        // Wrong hostname, same CA.
+        let (wrong_leaf, wrong_key) = make_cert(
+            "wrong.example",
+            &CertOpts {
+                dns: &["wrong.example"],
+                ..CertOpts::DEFAULT
+            },
+            Some(("native-test CA", &ca, &ca_key)),
+        );
+        let wrong_addr = spawn_tls_once(wrong_leaf, wrong_key).await;
+        assert!(
+            handshake(&system, wrong_addr).await.is_err(),
+            "hostname mismatch must fail even with the native CA trusted"
+        );
+
+        // Matching hostname, untrusted CA.
+        let (other_ca, other_key) = make_cert("other CA", &CA, None);
+        let (untrusted, untrusted_key) = make_cert(
+            "localhost",
+            &CertOpts {
+                dns: &["localhost"],
+                ..CertOpts::DEFAULT
+            },
+            Some(("other CA", &other_ca, &other_key)),
+        );
+        let untrusted_addr = spawn_tls_once(untrusted, untrusted_key).await;
+        assert!(
+            handshake(&system, untrusted_addr).await.is_err(),
+            "a CA absent from the native snapshot must fail"
+        );
+    }
+
     /// `FingerprintVerifier` i>0 arm: pinning a CA cert accepts a leaf
     /// that chains to it and matches the check name; a name mismatch or
     /// unrelated issuer must fail.
@@ -1760,10 +2497,11 @@ mod tests {
     }
 
     /// Roots pulled from the Mozilla store after a CA compromise, by the
-    /// SHA-256 of their DER. meow never consults the OS store, so the
-    /// `webpki-root-certs` floor in the workspace `Cargo.toml` is the only
-    /// thing that drops them; this keeps a loosened floor from quietly
-    /// trusting one again.
+    /// SHA-256 of their DER. Outbound TLS never consults the OS store, so
+    /// the `webpki-root-certs` floor in the workspace `Cargo.toml` is the
+    /// only thing that drops them from that path; this keeps a loosened
+    /// floor from quietly trusting one again. Native roots (internal HTTPS
+    /// opt-in) cannot suppress the distrust callback.
     const DISTRUSTED_ROOTS: &[(&str, &str)] = &[
         // eMudhra intermediate key compromise (Mozilla bug 2083449): the
         // EM DV/OV/EV TLS CA - G3B/G3C keys are recoverable from the
@@ -2232,6 +2970,180 @@ mod tests {
             us(ts[N / 2]),
             us(ts[N * 99 / 100]),
             us(ts.iter().sum::<std::time::Duration>()) / N as u128
+        );
+    }
+
+    fn sample_ech_list_custom(kem: u16, aead: u16, public_name: &[u8], exts: &[u8]) -> Vec<u8> {
+        let mut contents = vec![0x01];
+        contents.extend_from_slice(&kem.to_be_bytes());
+        contents.extend_from_slice(&32u16.to_be_bytes());
+        contents.extend_from_slice(&[0x11; 32]);
+        contents.extend_from_slice(&4u16.to_be_bytes());
+        contents.extend_from_slice(&0x0001u16.to_be_bytes());
+        contents.extend_from_slice(&aead.to_be_bytes());
+        contents.push(32);
+        contents.push(u8::try_from(public_name.len()).unwrap());
+        contents.extend_from_slice(public_name);
+        contents.extend_from_slice(&u16::try_from(exts.len()).unwrap().to_be_bytes());
+        contents.extend_from_slice(exts);
+        let mut config = Vec::new();
+        config.extend_from_slice(&0xfe0du16.to_be_bytes());
+        config.extend_from_slice(&u16::try_from(contents.len()).unwrap().to_be_bytes());
+        config.extend_from_slice(&contents);
+        let mut list = Vec::new();
+        list.extend_from_slice(&u16::try_from(config.len()).unwrap().to_be_bytes());
+        list.extend_from_slice(&config);
+        list
+    }
+
+    fn sample_ech_list(kem: u16) -> Vec<u8> {
+        sample_ech_list_custom(kem, 0x0001, b"public.example", &[])
+    }
+
+    #[test]
+    fn supported_ech_shape_is_accepted_and_an_unknown_kem_is_not() {
+        let mut config = TlsConfig::new("example.com");
+        for aead in [0x0001u16, 0x0002, 0x0003] {
+            config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+                0x0020,
+                aead,
+                b"public.example",
+                &[],
+            )));
+            BoringInner::validate(&config).unwrap_or_else(|e| {
+                panic!("X25519 HKDF-SHA256 AEAD 0x{aead:04x} must be usable: {e}")
+            });
+        }
+
+        // Unsupported AEAD.
+        config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+            0x0020,
+            0x0004,
+            b"public.example",
+            &[],
+        )));
+        let err = BoringInner::validate(&config).expect_err("unknown AEAD must not fall open");
+        assert!(err.to_string().contains("no HPKE suite"), "{err}");
+
+        // Unknown KEM.
+        config.ech = Some(EchOpts::Config(sample_ech_list(0xffff)));
+        let err = BoringInner::validate(&config).expect_err("unknown KEM must not fall open");
+        assert!(err.to_string().contains("no HPKE suite"), "{err}");
+
+        // Invalid public_name forms skipped by BoringSSL's `ssl_is_valid_ech_public_name`.
+        for bad_name in [
+            b"public.example.".as_slice(),
+            b"bad_name.example".as_slice(),
+            b"1.2.3.4".as_slice(),
+            b"foo.0x1a".as_slice(),
+        ] {
+            config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+                0x0020,
+                0x0001,
+                bad_name,
+                &[],
+            )));
+            BoringInner::validate(&config).expect_err(&format!(
+                "invalid public_name {bad_name:?} must be rejected"
+            ));
+        }
+
+        // Optional unknown extension (high bit clear) is ignored per RFC 9849;
+        // mandatory unknown extension (high bit set) makes the config unusable.
+        config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+            0x0020,
+            0x0001,
+            b"public.example",
+            &[0x00, 0x01, 0x00, 0x00],
+        )));
+        BoringInner::validate(&config).expect("optional unknown extension is allowed");
+
+        config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+            0x0020,
+            0x0001,
+            b"public.example",
+            &[0x80, 0x01, 0x00, 0x00],
+        )));
+        BoringInner::validate(&config).expect_err("mandatory unknown extension must be rejected");
+
+        // Truncated extension framing is malformed.
+        config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+            0x0020,
+            0x0001,
+            b"public.example",
+            &[0x00, 0x01, 0x00],
+        )));
+        let err = BoringInner::validate(&config).expect_err("truncated extension");
+        assert!(err.to_string().contains("malformed"), "{err}");
+
+        config.ech = Some(EchOpts::Config(vec![0, 1, 0xff]));
+        let err = BoringInner::validate(&config).expect_err("truncated list");
+        assert!(err.to_string().contains("malformed"), "{err}");
+
+        // ech_required with max_version TLS 1.2 is rejected even without an inline list.
+        let mut tls12 = TlsConfig::new("example.com");
+        tls12.ech_required = true;
+        tls12.max_version = Some(TlsVersion::Tls12);
+        BoringInner::validate(&tls12).expect_err("ech_required conflicts with max_version TLS 1.2");
+    }
+
+    #[test]
+    fn boring_inner_new_rejects_unusable_public_name_and_mandatory_ext() {
+        let mut config = TlsConfig::new("example.com");
+        config.skip_cert_verify = true;
+        config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+            0x0020,
+            0x0001,
+            b"public.example.",
+            &[],
+        )));
+        assert!(
+            BoringInner::new(&config).is_err(),
+            "trailing-dot public_name must fail construction"
+        );
+
+        config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+            0x0020,
+            0x0001,
+            b"public.example",
+            &[0x80, 0x01, 0x00, 0x00],
+        )));
+        assert!(
+            BoringInner::new(&config).is_err(),
+            "mandatory unknown extension must fail construction"
+        );
+
+        config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+            0x0020,
+            0x0002,
+            b"public.example",
+            &[],
+        )));
+        assert!(
+            BoringInner::new(&config).is_ok(),
+            "AES-256-GCM ECH config must succeed"
+        );
+    }
+
+    #[tokio::test]
+    async fn required_ech_without_config_writes_no_client_hello() {
+        let mut config = TlsConfig::new("example.com");
+        config.ech_required = true;
+        config.skip_cert_verify = true;
+        let inner = BoringInner::new(&config).expect("a missing list is a dial failure");
+        let (client, mut peer) = tokio::io::duplex(32);
+        let err = inner
+            .connect_typed(client)
+            .await
+            .expect_err("dial must fail closed");
+        let message = err.into_transport().to_string();
+        assert!(message.contains("cleartext ClientHello"), "{message}");
+        let mut buf = [0u8; 8];
+        let read = tokio::io::AsyncReadExt::read(&mut peer, &mut buf).await;
+        assert_eq!(
+            read.unwrap(),
+            0,
+            "dropping the dial must not have written a hello"
         );
     }
 }

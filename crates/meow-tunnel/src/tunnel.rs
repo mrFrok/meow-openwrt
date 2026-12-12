@@ -1,4 +1,3 @@
-use crate::match_engine::DomainIndex;
 use crate::rule_ir::{CompiledMatchResult, CompiledRuleSet, DemandGate, LazyMatchOutcome};
 use crate::statistics::Statistics;
 use crate::udp::{self, NatTable};
@@ -18,11 +17,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use tracing::{debug, info, warn};
 
-/// Bundled rules + domain index + proxies map, swapped as one `Arc` on
+/// Bundled rules + compiled matcher + proxies map, swapped as one `Arc` on
 /// config reload. Reads on the connection-setup hot path take a single
 /// short `RwLock` read (an `Arc` refcount bump) — previously each
-/// `resolve_proxy` call acquired three `parking_lot::RwLock` guards (rules,
-/// domain_index, proxies). Swapping the whole table also guarantees rules +
+/// `resolve_proxy` call acquired three `parking_lot::RwLock` guards. Swapping
+/// the whole table also guarantees rules +
 /// proxies are observed as a consistent snapshot, so a connection can no
 /// longer match a rule that points at a proxy not yet inserted.
 ///
@@ -33,7 +32,7 @@ use tracing::{debug, info, warn};
 /// (issue #327). Route reload is rare and the read critical section is a
 /// clone, so this is nowhere near a bottleneck.
 ///
-/// `rules` and `domain_index` are themselves `Arc`-wrapped so a partial
+/// `rules` and `compiled_rules` are themselves `Arc`-wrapped so a partial
 /// update (e.g. `update_proxies` keeping the rules) is a refcount bump
 /// rather than a deep clone — `Box<dyn Rule>` is not `Clone`.
 /// One named `sub-rules:` block as a scannable table — the shared rule
@@ -52,7 +51,6 @@ pub struct SubRuleRoute {
 
 pub struct RouteTable {
     pub rules: Arc<Vec<Box<dyn Rule>>>,
-    pub domain_index: Arc<DomainIndex>,
     pub compiled_rules: Arc<CompiledRuleSet>,
     /// `sub-rules:` blocks a named listener's `rule:` override selects by
     /// name. Published inside the same snapshot as `rules`/`proxies` so a
@@ -88,13 +86,11 @@ impl RouteTable {
             || crate::rule_stats::RuleStats::new(rules.len()),
             |p| crate::rule_stats::RuleStats::carried(&p.rules, &p.rule_stats, &rules),
         );
-        let domain_index = DomainIndex::build(&rules);
         let compiled_rules = CompiledRuleSet::build_masked(&rules, |i| rule_stats.is_disabled(i));
         let sub_rules = compile_sub_rule_routes(sub_rules);
         Self {
             rule_stats: Arc::new(rule_stats),
             rules: Arc::new(rules),
-            domain_index: Arc::new(domain_index),
             compiled_rules: Arc::new(compiled_rules),
             sub_rules: Arc::new(sub_rules),
             proxies: Arc::new(proxies),
@@ -105,7 +101,6 @@ impl RouteTable {
     fn empty() -> Self {
         Self {
             rules: Arc::new(Vec::new()),
-            domain_index: Arc::new(DomainIndex::empty()),
             compiled_rules: Arc::new(CompiledRuleSet::empty()),
             sub_rules: Arc::new(HashMap::new()),
             proxies: Arc::new(HashMap::new()),
@@ -121,7 +116,6 @@ impl RouteTable {
     fn inherit(&self) -> Self {
         Self {
             rules: Arc::clone(&self.rules),
-            domain_index: Arc::clone(&self.domain_index),
             compiled_rules: Arc::clone(&self.compiled_rules),
             sub_rules: Arc::clone(&self.sub_rules),
             proxies: Arc::clone(&self.proxies),
@@ -432,6 +426,18 @@ impl TunnelInner {
     ///   `replaceDomain` clears the IP too; a snooped name and real
     ///   addresses keep their literal.
     pub fn pre_handle_metadata(&self, metadata: &mut Metadata) -> PreHandleVerdict {
+        match self.pre_handle_metadata_with_provenance(metadata) {
+            PreHandleOutcome::Drop => PreHandleVerdict::Drop,
+            PreHandleOutcome::Continue
+            | PreHandleOutcome::FakeIpPool(_)
+            | PreHandleOutcome::FakeRangeCacheHit(_) => PreHandleVerdict::Continue,
+        }
+    }
+
+    /// Like [`Self::pre_handle_metadata`], returning reverse-lookup provenance
+    /// atomically from the same lookup when an in-fake-range destination is
+    /// rewritten (issue #1074).
+    pub fn pre_handle_metadata_with_provenance(&self, metadata: &mut Metadata) -> PreHandleOutcome {
         // `fixMetadata` parity: an IP literal in `host` IS the
         // destination, not a name — fold it into `dst_ip` so a
         // domain-typed literal cannot slip past the range check below.
@@ -454,39 +460,51 @@ impl TunnelInner {
                 "Destination {:?} is not a hostname; dropped",
                 metadata.host
             );
-            return PreHandleVerdict::Drop;
+            return PreHandleOutcome::Drop;
         }
         // Unmap `::ffff:a.b.c.d` so a mapped literal still hits the
         // fake-IP range check and v4 rules (`fixMetadata` parity).
         let Some(ip) = metadata.dst_ip.map(|ip| ip.to_canonical()) else {
-            return PreHandleVerdict::Continue;
+            return PreHandleOutcome::Continue;
         };
         metadata.dst_ip = Some(ip);
         let resolver = self.resolver();
         if resolver.in_fake_ip_range(ip) {
-            match resolver.reverse_lookup(ip) {
-                Some(host) if !is_valid_host(&host) => {
-                    debug!("pre_handle_metadata: drop fake-ip {ip} → non-hostname {host:?}");
+            match resolver.reverse_lookup_with_source(ip) {
+                Some(hit) if !is_valid_host(&hit.host) => {
+                    debug!(
+                        "pre_handle_metadata: drop fake-ip {ip} → non-hostname {:?}",
+                        hit.host
+                    );
                     conn_note!(
                         Dns,
-                        "Fake IP {ip} maps to {host:?}, which is not a hostname; dropped"
+                        "Fake IP {ip} maps to {:?}, which is not a hostname; dropped",
+                        hit.host
                     );
-                    return PreHandleVerdict::Drop;
+                    return PreHandleOutcome::Drop;
                 }
-                Some(host) => {
-                    debug!("pre_handle_metadata: fake-ip {ip} → {host}");
-                    conn_note!(Dns, "Fake IP {ip} maps to {host}");
+                Some(hit) => {
+                    debug!("pre_handle_metadata: fake-ip {ip} → {}", hit.host);
+                    conn_note!(Dns, "Fake IP {ip} maps to {}", hit.host);
                     // The live allocation wins routing and the dial: a
                     // sniffed name that differs is discarded so
                     // `rule_host()` returns the mapped name rather than
                     // another domain's. A sniffed name that matches
                     // (modulo a trailing dot — its FQDN spelling) is
                     // kept verbatim for the API's sniffHost field.
-                    if sniff_conflicts(&metadata.sniff_host, &host) {
+                    if sniff_conflicts(&metadata.sniff_host, &hit.host) {
                         metadata.sniff_host = Default::default();
                     }
-                    metadata.host = host;
+                    metadata.host = hit.host;
                     metadata.dst_ip = None;
+                    return match hit.source {
+                        meow_dns::ReverseLookupSource::FakeIpPool => {
+                            PreHandleOutcome::FakeIpPool(ip)
+                        }
+                        meow_dns::ReverseLookupSource::OrdinaryCache => {
+                            PreHandleOutcome::FakeRangeCacheHit(ip)
+                        }
+                    };
                 }
                 None => {
                     // In range with no live allocation — a stale pool row
@@ -515,7 +533,7 @@ impl TunnelInner {
                             "Fake IP {ip} has no live mapping and the flow carries no \
                              name; dropped"
                         );
-                        return PreHandleVerdict::Drop;
+                        return PreHandleOutcome::Drop;
                     }
                     conn_note!(
                         Dns,
@@ -525,7 +543,7 @@ impl TunnelInner {
                     metadata.dst_ip = None;
                 }
             }
-            return PreHandleVerdict::Continue;
+            return PreHandleOutcome::Continue;
         }
         // Outside fake-IP mode — also fold in a snooping-cache hostname
         // if metadata.host is currently empty. Preserves the upstream
@@ -566,7 +584,7 @@ impl TunnelInner {
             metadata.host = metadata.sniff_host.clone();
             metadata.dst_ip = None;
         }
-        PreHandleVerdict::Continue
+        PreHandleOutcome::Continue
     }
 
     /// Whether [`Self::pre_handle_metadata`] can route `metadata` only by a
@@ -950,12 +968,9 @@ impl TunnelInner {
     /// enrichment**: DNS pre-resolution and process lookup are performed
     /// only when the rule scan actually reaches a slot that demands them —
     /// a connection matched by an earlier rule (typically a domain rule)
-    /// pays for neither. Replaces the `pre_resolve` + `resolve_proxy` pair
-    /// on TCP paths; may populate `metadata.dst_ip` exactly like
-    /// `pre_resolve` did.
-    ///
-    /// UDP paths must keep calling `pre_resolve`: their NAT session key
-    /// requires a resolved `dst_ip` regardless of what the rules demand.
+    /// pays for neither. This can populate `metadata.dst_ip` when a rule
+    /// needs it. UDP listeners that key flows by the original destination
+    /// can use this path and pass a host-only association to the outbound.
     pub async fn resolve_proxy_lazy(&self, metadata: &mut Metadata) -> Option<ResolvedTarget> {
         let mode = *self.mode.read();
         // A forced `proxy:` overrides every mode upstream — it must win
@@ -1573,6 +1588,22 @@ pub struct ResolvedTarget {
     pub route: Arc<RouteTable>,
 }
 
+/// Outcome from [`TunnelInner::pre_handle_metadata_with_provenance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a Drop outcome must abort the flow — ignoring it dials a stale fake IP (issue #618)"]
+pub enum PreHandleOutcome {
+    /// Proceed without an in-fake-range reverse-lookup rewrite.
+    Continue,
+    /// An in-fake-range literal was rewritten from a live fake-IP pool
+    /// allocation.
+    FakeIpPool(std::net::IpAddr),
+    /// An in-fake-range literal was rewritten from the ordinary DNS reverse
+    /// cache rather than a live fake-IP pool allocation.
+    FakeRangeCacheHit(std::net::IpAddr),
+    /// Drop the flow (invalid host or unmapped fake IP with no name).
+    Drop,
+}
+
 /// Verdict from [`TunnelInner::pre_handle_metadata`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "a Drop verdict must abort the flow — ignoring it dials a stale fake IP (issue #618)"]
@@ -1597,7 +1628,7 @@ struct DecisionHits {
     /// Top-level rule slots each committed pass chose — transition picks
     /// included. `sub-rules` block matches add nothing: a block-local
     /// index must not alias the top-level /rules counters.
-    slots: Vec<usize>,
+    slots: smallvec::SmallVec<[usize; 2]>,
     /// The terminal outcome's `rule_match` bucket — absent on the
     /// mode-dispatch early outs, which tally nothing.
     outcome: Option<(&'static str, &'static str)>,
@@ -2099,7 +2130,6 @@ impl Tunnel {
             let prior = self.route_snapshot();
             crate::rule_stats::RuleStats::carried(&prior.rules, &prior.rule_stats, &rules)
         };
-        let new_index = DomainIndex::build(&rules);
         let compiled_rules = CompiledRuleSet::build_masked(&rules, |i| rule_stats.is_disabled(i));
         // Take the enrichment flags from the compiled plan rather than the
         // raw rule list: rules pruned by the IR clean-up passes (dead after
@@ -2117,7 +2147,6 @@ impl Tunnel {
             let new_route = RouteTable {
                 rule_stats: Arc::new(rule_stats),
                 rules: Arc::new(rules),
-                domain_index: Arc::new(new_index),
                 compiled_rules: Arc::new(compiled_rules),
                 sub_rules: sub_rules.map_or_else(|| Arc::clone(&route.sub_rules), Arc::new),
                 ..route.inherit()
@@ -2335,16 +2364,20 @@ impl Tunnel {
     /// their own once signalled, including flows still dialling. Clients'
     /// next datagrams open fresh flows with fresh dials. Issue #695.
     pub fn close_all_udp_sessions(&self) -> usize {
-        let mut closed = 0;
+        // Bump the flush generation BEFORE draining `nat_table`: any concurrent
+        // `handle_udp` that inserts after our `retain` will observe the bumped
+        // generation on its post-insert `is_flushed()` check and self-evict,
+        // closing the race window where a pre-flush unbound socket could
+        // survive in `nat_table`.
+        let mut closed = self.inner.udp_flush.receiver_count();
+        self.inner
+            .udp_flush
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
         self.inner.nat_table.retain(|_, session| {
             let _ = session.conn.close();
             closed += 1;
             false
         });
-        closed += self.inner.udp_flush.receiver_count();
-        self.inner
-            .udp_flush
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
         closed
     }
 
@@ -3332,6 +3365,194 @@ mod tests {
             adapter.name(),
             "DIRECT",
             "absent targets keep continue-on-missing semantics"
+        );
+    }
+
+    /// Spec §11 row 1/2 end-to-end through the real routing entry: a static
+    /// leaf that fails to parse keeps its name bound dead, so the rule
+    /// naming it RESOLVES to the placeholder — TCP and UDP alike — instead
+    /// of sliding to a later rule or the implicit DIRECT. The loopback
+    /// listener counting accepts is the discriminator: sliding anywhere
+    /// else would physically dial it.
+    #[tokio::test]
+    async fn failed_static_leaf_rule_resolves_to_placeholder_and_never_dials() {
+        let yaml = "proxies:\n  - name: ssout\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: definitely-not-a-cipher\n    password: x\nrules:\n  - MATCH,ssout\n";
+        let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        let rebuilt = meow_config::rebuild_from_raw(&raw).unwrap();
+        let tunnel = test_tunnel();
+        tunnel.update_routing(
+            rebuilt.proxies,
+            rebuilt.rules,
+            Default::default(),
+            Default::default(),
+        );
+
+        // A loopback target that must never be contacted: any slide to
+        // DIRECT (or any other live adapter) would physically reach it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let udp_sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_sink.local_addr().unwrap().port();
+
+        for network in [Network::Tcp, Network::Udp] {
+            let meta = Metadata {
+                host: "127.0.0.1".into(),
+                dst_port: port,
+                network,
+                ..Default::default()
+            };
+            let adapter = tunnel
+                .inner()
+                .resolve_proxy(&meta)
+                .await
+                .expect("the rule must still resolve")
+                .adapter;
+            assert_eq!(
+                adapter.name(),
+                "ssout",
+                "{network:?} must resolve to the placeholder, not slide past it"
+            );
+            let err = match network {
+                Network::Tcp => adapter
+                    .dial_tcp(&meta)
+                    .await
+                    .err()
+                    .expect("the placeholder must refuse TCP")
+                    .to_string(),
+                _ => adapter
+                    .dial_udp(&meta)
+                    .await
+                    .err()
+                    .expect("the placeholder must refuse UDP")
+                    .to_string(),
+            };
+            assert!(err.contains("ssout"), "{err}");
+        }
+        // Exercise the real UDP forwarding entrance too: the TCP listener
+        // cannot observe a datagram a wrongful DIRECT slide would emit.
+        let udp_src: std::net::SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let udp_meta = Metadata {
+            network: Network::Udp,
+            src_ip: Some(udp_src.ip()),
+            src_port: udp_src.port(),
+            dst_ip: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            dst_port: udp_port,
+            ..Default::default()
+        };
+        crate::udp::handle_udp(tunnel.inner(), b"probe", udp_src, udp_meta).await;
+        let mut udp_buf = [0u8; 16];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                udp_sink.recv_from(&mut udp_buf)
+            )
+            .await
+            .is_err(),
+            "the loopback UDP target must receive zero datagrams"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "the loopback target must receive zero connections"
+        );
+    }
+
+    /// The same placeholder ahead of a `DIRECT` continuation: traffic the
+    /// first rule covers stays on the dead node, while a genuinely MISSING
+    /// target keeps the #513 scan-continuation semantics — the control pair
+    /// proving the placeholder is what pins the rule, not rule scanning in
+    /// general.
+    #[tokio::test]
+    async fn placeholder_pins_its_rule_while_missing_target_still_slides() {
+        use meow_rules::{domain_suffix::DomainSuffixRule, final_rule::FinalRule};
+
+        let yaml = "proxies:\n  - name: ssout\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: definitely-not-a-cipher\n    password: x\n";
+        let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        let rebuilt = meow_config::rebuild_from_raw(&raw).unwrap();
+        let tunnel = test_tunnel();
+        tunnel.update_routing(
+            rebuilt.proxies,
+            vec![
+                Box::new(DomainSuffixRule::new("dead.example.com", "ssout")),
+                Box::new(DomainSuffixRule::new("gone.example.com", "ghost")),
+                Box::new(FinalRule::new("DIRECT")),
+            ],
+            Default::default(),
+            Default::default(),
+        );
+        // The failed leaf's rule resolves to it, even though DIRECT is
+        // one scan step away.
+        let meta = Metadata {
+            host: "x.dead.example.com".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let adapter = tunnel.inner().resolve_proxy(&meta).await.unwrap().adapter;
+        assert_eq!(adapter.name(), "ssout", "the placeholder must pin its rule");
+        // The control: a name that was never declared still slides.
+        let meta = Metadata {
+            host: "x.gone.example.com".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let adapter = tunnel.inner().resolve_proxy(&meta).await.unwrap().adapter;
+        assert_eq!(
+            adapter.name(),
+            "DIRECT",
+            "a truly missing target keeps sliding (#513 control)"
+        );
+    }
+
+    /// An invalid `type: direct` leaf inside a relay carries the neutral
+    /// `Unavailable` tag, so relay cannot treat it as a transparent hop and
+    /// strip it: the chain fails before any dial instead of collapsing to
+    /// the surviving leg.
+    #[tokio::test]
+    async fn relay_with_invalid_direct_fails_before_any_dial() {
+        use meow_rules::final_rule::FinalRule;
+
+        let yaml = "proxies:\n  - name: bad-direct\n    type: direct\n    connect-timeout: fast\n  - name: good\n    type: direct\nproxy-groups:\n  - name: rel\n    type: relay\n    proxies: [bad-direct, good]\n";
+        let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        let rebuilt = meow_config::rebuild_from_raw(&raw).unwrap();
+        assert!(
+            rebuilt.proxies.contains_key("rel"),
+            "the relay group must build with the dead hop bound"
+        );
+        let tunnel = test_tunnel();
+        tunnel.update_routing(
+            rebuilt.proxies,
+            vec![Box::new(FinalRule::new("rel"))],
+            Default::default(),
+            Default::default(),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let meta = Metadata {
+            host: "127.0.0.1".into(),
+            dst_port: port,
+            ..Default::default()
+        };
+        let adapter = tunnel
+            .inner()
+            .resolve_proxy(&meta)
+            .await
+            .expect("the relay must resolve as a target")
+            .adapter;
+        assert_eq!(adapter.name(), "rel");
+        let err = adapter
+            .dial_tcp(&meta)
+            .await
+            .err()
+            .expect("the chain must fail through the dead hop")
+            .to_string();
+        assert!(err.contains("bad-direct"), "{err}");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "a stripped transparent hop would have dialed the loopback target"
         );
     }
 
@@ -5858,6 +6079,7 @@ sub-rules:
         async fn provider_malformed_marker_drops_line_not_set() {
             let tunnel = rematch_tunnel(
                 r#"
+strict: false
 rule-providers:
   prov:
     type: inline
@@ -5876,5 +6098,76 @@ rules:
                 "the valid sibling rule keeps the provider alive"
             );
         }
+    }
+
+    /// Issue #1074: `pre_handle_metadata_with_provenance` reports whether an
+    /// in-fake-range rewrite came from a live fake-IP pool allocation or the
+    /// ordinary DNS reverse cache from the same lookup.
+    #[test]
+    fn pre_handle_metadata_with_provenance_distinguishes_pool_and_cache() {
+        let mut resolver = meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::FakeIp,
+            meow_trie::DomainTrie::new(),
+            true,
+            true,
+        );
+        let pool = Arc::new(
+            meow_dns::fakeip::Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                Arc::new(meow_dns::fakeip::MemoryStore::new(256)),
+            )
+            .unwrap(),
+        );
+        let pool_ip = pool.lookup("pool.test");
+        resolver.set_fakeip_v4(pool);
+        let cache_ip: std::net::IpAddr = "198.18.9.9".parse().unwrap();
+        resolver.restore_reverse_cache([meow_dns::ReverseSnapshotEntry {
+            ip: cache_ip,
+            domain: "cache.test".into(),
+            remaining: std::time::Duration::from_secs(60),
+        }]);
+        let tunnel = Tunnel::new(Arc::new(resolver));
+
+        let mut md_pool = Metadata {
+            dst_ip: Some(pool_ip),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            tunnel
+                .inner()
+                .pre_handle_metadata_with_provenance(&mut md_pool),
+            PreHandleOutcome::FakeIpPool(pool_ip)
+        );
+        assert_eq!(md_pool.host, "pool.test");
+        assert_eq!(md_pool.dst_ip, None);
+
+        let mut md_cache = Metadata {
+            dst_ip: Some(cache_ip),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            tunnel
+                .inner()
+                .pre_handle_metadata_with_provenance(&mut md_cache),
+            PreHandleOutcome::FakeRangeCacheHit(cache_ip)
+        );
+        assert_eq!(md_cache.host, "cache.test");
+        assert_eq!(md_cache.dst_ip, None);
+
+        let mut md_unmapped = Metadata {
+            dst_ip: Some("198.18.9.10".parse().unwrap()),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            tunnel
+                .inner()
+                .pre_handle_metadata_with_provenance(&mut md_unmapped),
+            PreHandleOutcome::Drop
+        );
     }
 }

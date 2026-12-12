@@ -1,5 +1,55 @@
 use meow_config::{load_config_from_str, ListenerSpec};
 
+fn assert_dead_placeholder(
+    config: &meow_config::Config,
+    name: &str,
+    adapter_type: meow_common::AdapterType,
+) {
+    let proxy = config
+        .proxies
+        .get(name)
+        .unwrap_or_else(|| panic!("{name} must stay bound as a placeholder"));
+    assert_eq!(proxy.adapter_type(), adapter_type, "{name}");
+    assert!(!proxy.alive(), "{name}");
+    assert!(proxy.support_udp(), "{name}");
+}
+
+#[cfg(feature = "trojan")]
+#[tokio::test]
+async fn quoted_trojan_ports_survive_config_and_file_provider_ingest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    std::fs::write(
+        dir.path().join("nodes.yaml"),
+        r#"proxies:
+  - {name: Provider-T, type: trojan, server: 127.0.0.1, port: "443", password: fixture}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &path,
+        r#"strict: true
+proxies:
+  - {name: Static-T, type: trojan, server: 127.0.0.1, port: "443", password: fixture}
+proxy-providers:
+  fixture:
+    type: file
+    path: nodes.yaml
+proxy-groups:
+  - {name: Group, type: select, proxies: [Static-T], use: [fixture]}
+rules: ["MATCH,Group"]
+"#,
+    )
+    .unwrap();
+
+    let config = meow_config::load_config(path.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(config.proxies.contains_key("Static-T"));
+    let members = config.proxies["Group"].members().unwrap();
+    assert_eq!(members.as_slice(), ["Static-T", "Provider-T"]);
+}
+
 // Some tests use #[tokio::test] because ShadowsocksAdapter plugin startup
 // internally requires a tokio runtime (tokio::process::Command).
 
@@ -1182,6 +1232,7 @@ dns:
 /// the config is refused (ADR-0002 Class A) instead of silently serving plain
 /// HTTP/1.1 DoH; with it, `https://` entries carry the policy into the
 /// resolver's labels.
+#[cfg(feature = "dns-encrypted")]
 #[tokio::test]
 async fn test_dns_prefer_h3_requires_the_feature_and_applies() {
     let yaml = r#"
@@ -1229,6 +1280,7 @@ dns:
 
 /// A bare `?h3=true` entry is the same verdict as `prefer-h3`: no silent
 /// downgrade to HTTP/1.1 on a build without the feature.
+#[cfg(feature = "dns-encrypted")]
 #[tokio::test]
 async fn test_dns_per_entry_h3_requires_the_feature() {
     let yaml = r#"
@@ -1252,6 +1304,7 @@ dns:
 /// `prefer-h3` and DoH upstreams only under `nameserver-policy`, inspecting
 /// the raw strings misses the rewrite and a panic reaches client
 /// construction on a build without `dns-quic`.
+#[cfg(feature = "dns-encrypted")]
 #[tokio::test]
 async fn test_dns_prefer_h3_policy_only_is_gated() {
     let yaml = r#"
@@ -1418,13 +1471,6 @@ proxies:
     assert!(config.proxies.contains_key("trojan-double-mux"));
 }
 
-fn parsed(config: &meow_config::Config, name: &str) -> bool {
-    config
-        .proxies
-        .get(name)
-        .is_some_and(|p| !p.addr().is_empty())
-}
-
 #[tokio::test]
 async fn test_proxy_parsing_rejects_non_boolean_mux_enabled() {
     let yaml = r#"
@@ -1439,7 +1485,7 @@ proxies:
 "#;
     // A string "true" must not be silently treated as disabled.
     let config = load_config_from_str(yaml).await.unwrap();
-    assert!(!parsed(&config, "trojan-bad-mux"));
+    assert_dead_placeholder(&config, "trojan-bad-mux", meow_common::AdapterType::Trojan);
 }
 
 #[tokio::test]
@@ -1454,7 +1500,11 @@ proxies:
     smux: true
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    assert!(!parsed(&config, "trojan-scalar-mux"));
+    assert_dead_placeholder(
+        &config,
+        "trojan-scalar-mux",
+        meow_common::AdapterType::Trojan,
+    );
 }
 
 /// `strict: true` promotes the bad-`smux:` node defect to a document
@@ -1518,13 +1568,36 @@ proxies:
 async fn test_unsupported_proxy_type_skipped() {
     let yaml = r#"
 proxies:
+  - name: "tuic-server"
+    type: tuic
+    server: "1.2.3.4"
+    port: 443
+"#;
+    let config = load_config_from_str(yaml).await.unwrap();
+    assert_dead_placeholder(
+        &config,
+        "tuic-server",
+        meow_common::AdapterType::Unavailable,
+    );
+}
+
+/// meow-openwrt: an incomplete userspace-WireGuard node stays bound dead
+/// (the name is referenced by rules/groups) instead of vanishing.
+#[tokio::test]
+async fn test_incomplete_wireguard_node_stays_bound_dead() {
+    let yaml = r#"
+proxies:
   - name: "wireguard-server"
     type: wireguard
     server: "1.2.3.4"
     port: 443
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    assert!(!parsed(&config, "wireguard-server"));
+    let proxy = config
+        .proxies
+        .get("wireguard-server")
+        .expect("the failed node must stay bound");
+    assert!(!proxy.alive());
 }
 
 #[tokio::test]
@@ -1554,10 +1627,7 @@ proxies:
     cipher: zero
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    assert!(
-        !parsed(&config, "vmess-zero"),
-        "cipher:zero must be rejected"
-    );
+    assert_dead_placeholder(&config, "vmess-zero", meow_common::AdapterType::Vmess);
 }
 
 #[tokio::test]
@@ -1758,8 +1828,8 @@ rules:
 
 #[tokio::test]
 async fn test_proxy_parsing_ss_with_plugin_missing_binary() {
-    // A non-existent plugin binary causes proxy creation to fail.
-    // The config loader logs a warning and skips the proxy (does not panic).
+    // A non-existent plugin binary causes proxy construction to fail.
+    // Lenient loading binds the node dead instead of rejecting the document.
     let yaml = r#"
 proxies:
   - name: "ss-missing-plugin"
@@ -1774,8 +1844,12 @@ proxies:
       host: example.com
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    // The proxy is skipped because the plugin binary doesn't exist
-    assert!(!parsed(&config, "ss-missing-plugin"));
+    // The placeholder is dead because the plugin binary doesn't exist.
+    assert_dead_placeholder(
+        &config,
+        "ss-missing-plugin",
+        meow_common::AdapterType::Shadowsocks,
+    );
 }
 
 #[tokio::test]
@@ -1794,25 +1868,30 @@ proxies:
     plugin-opts: "obfs=http;obfs-host=example.com"
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    // Skipped because plugin binary doesn't exist, but config parsing succeeds
-    assert!(!parsed(&config, "ss-plugin-str"));
+    // The node stays bound dead because the plugin binary doesn't exist,
+    // but config parsing succeeds.
+    assert_dead_placeholder(
+        &config,
+        "ss-plugin-str",
+        meow_common::AdapterType::Shadowsocks,
+    );
 }
 
 #[tokio::test]
 async fn test_proxy_parsing_ss_with_builtin_obfs_table() {
     // Built-in simple-obfs (`plugin: obfs` / `plugin: simple-obfs`) needs no
-    // external binary, so a well-formed node must register; a node whose obfs
-    // config cannot be resolved to a valid mode must be skipped (never
-    // silently falling back to the "external plugin" path).
+    // external binary, so a well-formed node must register live; a node whose
+    // obfs config cannot be resolved to a valid mode must stay bound dead
+    // (never silently falling back to the "external plugin" path).
     //
     // Each case supplies the `plugin:`/`plugin-opts:` tail (and, where it
-    // matters, the `server:` value) plus the expected registration outcome.
+    // matters, the `server:` value) plus the expected liveness outcome.
     struct Case {
         label: &'static str,
         name: &'static str,
         server: &'static str,
         plugin_block: &'static str,
-        expect_present: bool,
+        expect_live: bool,
     }
 
     let cases = [
@@ -1821,70 +1900,70 @@ async fn test_proxy_parsing_ss_with_builtin_obfs_table() {
             name: "ss-obfs-http",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n    plugin-opts:\n      mode: http\n      host: bing.com\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "yaml map, mode=tls",
             name: "ss-obfs-tls",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n    plugin-opts:\n      mode: tls\n      host: gateway.icloud.com\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "SIP003 string form `obfs=tls;obfs-host=...`",
             name: "ss-obfs-str",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n    plugin-opts: \"obfs=tls;obfs-host=cloudflare.com\"\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "legacy `plugin: simple-obfs` alias",
             name: "ss-simple-obfs",
             server: "1.2.3.4",
             plugin_block: "    plugin: simple-obfs\n    plugin-opts:\n      mode: http\n      host: bing.com\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "yaml map with SIP003-native keys `obfs`/`obfs-host`",
             name: "ss-obfs-sip003-map",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n    plugin-opts:\n      obfs: tls\n      obfs-host: gateway.icloud.com\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "mode parsed case-insensitively (TLS)",
             name: "ss-obfs-upper",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n    plugin-opts:\n      mode: TLS\n      host: cloudflare.com\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "host omitted falls back to the ss server name",
             name: "ss-obfs-default-host",
             server: "ss.example.org",
             plugin_block: "    plugin: obfs\n    plugin-opts:\n      mode: http\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
-            label: "missing `mode` is invalid -> skipped",
+            label: "missing `mode` is invalid -> dead",
             name: "ss-obfs-bad",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n    plugin-opts:\n      host: example.com\n",
-            expect_present: false,
+            expect_live: false,
         },
         Case {
-            label: "no plugin-opts at all -> skipped, no external fallback",
+            label: "no plugin-opts at all -> dead, no external fallback",
             name: "ss-obfs-no-opts",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n",
-            expect_present: false,
+            expect_live: false,
         },
         Case {
-            label: "unknown mode `quic` -> skipped",
+            label: "unknown mode `quic` -> dead",
             name: "ss-obfs-bad-mode",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n    plugin-opts:\n      mode: quic\n      host: foo\n",
-            expect_present: false,
+            expect_live: false,
         },
     ];
 
@@ -1895,11 +1974,16 @@ async fn test_proxy_parsing_ss_with_builtin_obfs_table() {
             case.name, case.server, case.plugin_block
         );
         let config = load_config_from_str(&yaml).await.unwrap();
-        let present = parsed(&config, case.name);
-        if present != case.expect_present {
+        let state = match config.proxies.get(case.name) {
+            None => "missing",
+            Some(proxy) if proxy.alive() => "live",
+            Some(_) => "dead",
+        };
+        let expected = if case.expect_live { "live" } else { "dead" };
+        if state != expected {
             failures.push(format!(
-                "[{}] proxy `{}`: expected present={}, got present={}",
-                case.label, case.name, case.expect_present, present
+                "[{}] proxy `{}`: expected {}, got {}",
+                case.label, case.name, expected, state
             ));
         }
     }
@@ -1915,15 +1999,15 @@ async fn test_proxy_parsing_ss_with_builtin_obfs_table() {
 async fn test_proxy_parsing_ss_with_gost_plugin() {
     // `gost-plugin` is an in-process built-in (issue #533): a ws transport
     // with upstream defaults host=bing.com / mux=true.  Well-formed nodes
-    // register; a node whose `plugin-opts` is missing the required
-    // `mode: websocket` is skipped (never falls back to the external
+    // register live; a node whose `plugin-opts` is missing the required
+    // `mode: websocket` stays bound dead (never falls back to the external
     // SIP003 path).  Nested `headers`/`ech-opts` maps must survive
     // `plugin-opts` serialization.
     struct Case {
         label: &'static str,
         name: &'static str,
         plugin_block: &'static str,
-        expect_present: bool,
+        expect_live: bool,
     }
 
     let cases = [
@@ -1933,43 +2017,43 @@ async fn test_proxy_parsing_ss_with_gost_plugin() {
             label: "yaml map, mode=websocket",
             name: "ss-gost-basic",
             plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      mode: websocket\n      host: cdn.example.com\n      path: /ws\n      tls: true\n      mux: false\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "nested headers map",
             name: "ss-gost-headers",
             plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      mode: websocket\n      mux: false\n      headers:\n        CF-Token: abc\n        Host: edge.example.com\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "nested ech-opts map",
             name: "ss-gost-ech",
-            plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      mode: websocket\n      mux: false\n      tls: true\n      ech-opts:\n        enable: true\n        config: \"QUJD\"\n",
-            expect_present: true,
+            plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      mode: websocket\n      mux: false\n      tls: true\n      ech-opts:\n        enable: true\n        config: \"AEH+DQA9AQAgACAREREREREREREREREREREREREREREREREREREREREREQAEAAEAASAOcHVibGljLmV4YW1wbGUAAA==\"\n",
+            expect_live: true,
         },
         Case {
             label: "SIP003 string form",
             name: "ss-gost-str",
             plugin_block: "    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;tls;host=cdn.example.com;mux=false\"\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
-            label: "missing mode -> skipped",
+            label: "missing mode -> dead",
             name: "ss-gost-no-mode",
             plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      host: example.com\n      mux: false\n",
-            expect_present: false,
+            expect_live: false,
         },
         Case {
-            label: "unsupported mode -> skipped",
+            label: "unsupported mode -> dead",
             name: "ss-gost-bad-mode",
             plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      mode: quic\n      mux: false\n",
-            expect_present: false,
+            expect_live: false,
         },
         Case {
-            label: "lone certificate -> skipped",
+            label: "lone certificate -> dead",
             name: "ss-gost-bad-cert",
             plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      mode: websocket\n      mux: false\n      certificate: PEM\n",
-            expect_present: false,
+            expect_live: false,
         },
     ];
 
@@ -1980,11 +2064,16 @@ async fn test_proxy_parsing_ss_with_gost_plugin() {
             case.name, case.plugin_block
         );
         let config = load_config_from_str(&yaml).await.unwrap();
-        let present = parsed(&config, case.name);
-        if present != case.expect_present {
+        let state = match config.proxies.get(case.name) {
+            None => "missing",
+            Some(proxy) if proxy.alive() => "live",
+            Some(_) => "dead",
+        };
+        let expected = if case.expect_live { "live" } else { "dead" };
+        if state != expected {
             failures.push(format!(
-                "[{}] proxy `{}`: expected present={}, got present={}",
-                case.label, case.name, case.expect_present, present
+                "[{}] proxy `{}`: expected {}, got {}",
+                case.label, case.name, expected, state
             ));
         }
     }
@@ -2058,9 +2147,11 @@ rules:
 
 #[tokio::test]
 async fn test_missing_rule_provider_is_skipped() {
-    // Referencing an undefined rule-set should warn and skip, not panic.
+    // Historical leniency remains available, but only when the operator
+    // explicitly opts out of strict rule admission (issue #1062).
     let yaml = r#"
 mixed-port: 7890
+strict: false
 rules:
   - RULE-SET,nonexistent,REJECT
   - MATCH,DIRECT
@@ -2069,6 +2160,26 @@ rules:
     // Only the MATCH rule survives.
     assert_eq!(config.rules.len(), 1);
     assert_eq!(config.rules[0].rule_type().to_string(), "MATCH");
+}
+
+#[tokio::test]
+async fn test_missing_rule_provider_rejected_when_strict_is_omitted() {
+    let yaml = r#"
+mixed-port: 7890
+rules:
+  - RULE-SET,nonexistent,REJECT
+  - MATCH,DIRECT
+"#;
+    let Err(err) = load_config_from_str(yaml).await else {
+        panic!("an omitted strict key must reject an unknown rule-provider");
+    };
+    let msg = format!("{err:#}");
+    assert!(msg.contains("rules item 1"), "unexpected: {msg}");
+    assert!(
+        msg.contains("RULE-SET,nonexistent,REJECT"),
+        "unexpected: {msg}"
+    );
+    assert!(msg.contains("nonexistent"), "unexpected: {msg}");
 }
 
 // ─── SUB-RULE (M1.D-7) ─────────────────────────────────────────────
@@ -2819,12 +2930,56 @@ listeners:
     assert!(err.to_string().contains("udp-timeout"), "got: {err}");
 }
 
-/// IPv6 and dual-stack (`::`) binds are rejected for `udp: true` — the
-/// receive path is IPv4-only (`IP_RECVORIGDSTADDR`) and `::` would
-/// silently accept v6 datagrams it cannot handle.
+/// UDP TPROXY follows the family expressed by `listen`: a specific
+/// unscoped IPv6 address binds IPv6-only, while `::` asks the listener
+/// for the dual-stack pair. The parser keeps the normalized address as
+/// before — socket fan-out is a listener data-plane concern.
 #[tokio::test]
-async fn test_tproxy_udp_rejects_ipv6_listen() {
-    for listen in ["[::1]:5332", "[::]:5332", "[::ffff:1.2.3.4]:5332"] {
+async fn test_tproxy_udp_accepts_unscoped_ipv6_listen() {
+    for (listen, port_line, want_listen) in [
+        ("[::1]:5332", "", "::1"),
+        ("[::]:5332", "", "::"),
+        ("[2001:db8::1]:5332", "", "2001:db8::1"),
+        ("::", "    port: 5332\n", "::"),
+        ("2001:db8::1", "    port: 5332\n", "2001:db8::1"),
+    ] {
+        let yaml = format!(
+            r#"
+listeners:
+  - name: my-tproxy
+    type: tproxy
+    listen: "{listen}"
+{port_line}    firewall: false
+    udp: true
+"#
+        );
+        let config = load_config_from_str(&yaml)
+            .await
+            .unwrap_or_else(|e| panic!("{listen} must be accepted: {e}"));
+        let named = &config.listeners.named[0];
+        assert_eq!(named.listen, want_listen, "listen={listen}");
+        assert_eq!(named.port, 5332, "listen={listen}");
+        assert!(
+            matches!(named.spec, ListenerSpec::TProxy { udp: true, .. }),
+            "listen={listen}"
+        );
+    }
+}
+
+/// The v1 UDP data plane carries no scope zone and uses one socket per
+/// real family: IPv4-mapped, scoped, and link-local listen spellings are
+/// explicit configuration errors rather than silent partial support.
+#[tokio::test]
+async fn test_tproxy_udp_rejects_unsupported_ipv6_listen_shapes() {
+    for (listen, needle) in [
+        ("[::ffff:1.2.3.4]:5332", "IPv4-mapped"),
+        ("::ffff:1.2.3.4", "IPv4-mapped"),
+        ("[fe80::1%1]:5332", "scoped"),
+        ("[2001:db8::1%0]:5332", "scoped"),
+        ("[2001:db8::1%2]:5332", "scoped"),
+        ("[fe80::1]:5332", "link-local"),
+        ("fe80::1", "link-local"),
+    ] {
         let yaml = format!(
             r#"
 listeners:
@@ -2838,8 +2993,33 @@ listeners:
         let err = load_config_from_str(&yaml)
             .await
             .err()
-            .expect("udp: true on IPv6/dual-stack must fail");
-        assert!(err.to_string().contains("IPv4-only"), "got: {err}");
+            .unwrap_or_else(|| panic!("{listen} must be rejected"));
+        assert!(
+            err.to_string().contains(needle),
+            "{listen}: error must contain {needle:?}, got: {err}"
+        );
+    }
+}
+
+/// Without `udp: true`, an IPv6 bind is ordinary TCP listener input —
+/// the UDP-only shape rejections must not leak into the TCP contract.
+#[tokio::test]
+async fn test_tproxy_ipv6_listen_without_udp_is_legal() {
+    for listen in ["[::1]:5332", "[::1%0]:5332"] {
+        let yaml = format!(
+            r#"
+listeners:
+  - name: my-tproxy
+    type: tproxy
+    listen: "{listen}"
+    firewall: false
+"#
+        );
+        let config = load_config_from_str(&yaml).await.unwrap();
+        assert!(matches!(
+            config.listeners.named[0].spec,
+            ListenerSpec::TProxy { udp: false, .. }
+        ));
     }
 }
 
@@ -4341,6 +4521,41 @@ proxy-providers:
         );
     }
 
+    /// #1034: `network`/`ws-opts` are known Trojan keys; unknown ws-opts
+    /// subkeys stay warn-only and name their exact field path.
+    #[cfg(feature = "trojan")]
+    #[test]
+    fn trojan_ws_keys_and_unknown_subkey_warns() {
+        let (_config, logs) = load_and_capture_warns(
+            r#"
+proxies:
+  - name: t
+    type: trojan
+    server: example.org
+    port: 443
+    password: pw
+    network: ws
+    ws-opts:
+      path: /ws
+      bogus-ws-key: 1
+rules:
+  - MATCH,t
+"#,
+        );
+        assert!(
+            logs.contains("ws-opts.bogus-ws-key"),
+            "unknown subkey warning must carry the field path: {logs}"
+        );
+        assert!(
+            !logs.contains("unknown keys in proxy 't': network"),
+            "network is a known Trojan key: {logs}"
+        );
+        assert!(
+            !logs.contains("unknown keys in proxy 't': ws-opts"),
+            "ws-opts is a known Trojan key: {logs}"
+        );
+    }
+
     /// TV-2: a rebuild (the `PUT`/`PATCH /configs` path) re-emits — warns
     /// are not one-shot startup noise.
     #[test]
@@ -4550,7 +4765,7 @@ proxies:
     #[test]
     fn unknown_key_with_nonstring_nested_keys_loads() {
         let (config, logs) = load_and_capture_warns(
-            "mode: rule\nx-tpl: &h {123: 1.1.1.1, true: x, 1.5: y}\nrules: [MATCH,DIRECT]\n",
+            "mode: rule\nx-tpl: &h {123: 1.1.1.1, true: x, 1.5: y}\nrules: ['MATCH,DIRECT']\n",
         );
         assert!(
             logs.contains("unknown keys in top-level config: x-tpl"),
@@ -4941,6 +5156,39 @@ mod ntp_resolution {
         assert_eq!(tt.is_ok(), cfg!(feature = "trusttunnel"));
         // DIRECT remains the always-valid spelling.
         assert!(check("ntp:\n  enable: true\n  dialer-proxy: DIRECT\n").is_ok());
+    }
+
+    /// `GLOBAL` is normally the auto-created selector, but a static leaf
+    /// can occupy that name first. The declared-side mirror must judge the
+    /// leaf binding before falling back to the auto-group rule: a dead
+    /// placeholder is not a dialer, while a live leaf binding is.
+    #[test]
+    fn ntp_declared_global_static_leaf_binding_decides() {
+        let check = |yaml: &str| {
+            let raw = meow_config::parse_raw_yaml(yaml).unwrap();
+            let ntp = meow_config::resolve_ntp(&raw).unwrap();
+            meow_config::check_ntp_dialer_target_declared(&ntp, &raw, None)
+        };
+        let prefix = "ntp:\n  enable: true\n  dialer-proxy: GLOBAL\nproxies:\n  - name: GLOBAL\n";
+        assert!(
+            check(&format!(
+                "{prefix}    type: not-a-real-transport\n    server: s\n    port: 1\n"
+            ))
+            .is_err(),
+            "a placeholder occupying GLOBAL must fail the mirror"
+        );
+        assert!(
+            check(&format!("{prefix}    type: direct\n")).is_ok(),
+            "a live static GLOBAL binding must satisfy the mirror"
+        );
+        assert!(
+            check("ntp:\n  enable: true\n  dialer-proxy: GLOBAL\n").is_ok(),
+            "an unoccupied GLOBAL still means the auto-created group"
+        );
+        assert!(
+            check("ntp:\n  enable: true\n  dialer-proxy: GLOBAL\nproxy-groups:\n  - name: GLOBAL\n    type: select\n    proxies: [DIRECT]\n").is_ok(),
+            "a user GLOBAL group keeps the existing verdict"
+        );
     }
 
     /// The built-map side of the same gate: `proxies.contains_key` alone
@@ -5416,5 +5664,1132 @@ rules:
             .err()
             .unwrap_or_else(|| panic!("{bad} must be refused"));
         assert!(err.to_string().contains("escapes"), "{bad}: {err}");
+    }
+}
+
+#[cfg(feature = "ss")]
+#[tokio::test]
+async fn invalid_static_ss_stays_bound_dead_instead_of_vanishing() {
+    let yaml = r#"
+proxies:
+  - name: ssout
+    type: ss
+    server: 127.0.0.1
+    port: 8388
+    cipher: definitely-not-a-cipher
+    password: test-secret
+rules:
+  - MATCH,ssout
+"#;
+    let config = load_config_from_str(yaml)
+        .await
+        .expect("a bad static leaf must not reject a lenient config");
+    let proxy = config
+        .proxies
+        .get("ssout")
+        .expect("the failed static leaf must stay bound");
+    assert_eq!(proxy.adapter_type(), meow_common::AdapterType::Shadowsocks);
+    assert!(!proxy.alive());
+    assert!(
+        proxy.support_udp(),
+        "the UDP guard must keep the rule from sliding past the node"
+    );
+    for err in [
+        proxy
+            .dial_tcp(&meow_common::Metadata::default())
+            .await
+            .err()
+            .expect("TCP through the dead node must fail")
+            .to_string(),
+        proxy
+            .dial_udp(&meow_common::Metadata::default())
+            .await
+            .err()
+            .expect("UDP through the dead node must fail")
+            .to_string(),
+    ] {
+        assert!(err.contains("ssout"), "{err}");
+        assert!(err.contains("cipher"), "{err}");
+        assert!(!err.contains("test-secret"), "{err}");
+    }
+}
+
+#[cfg(feature = "ss")]
+#[tokio::test]
+async fn select_keeps_failed_static_leaf_ahead_of_direct() {
+    let yaml = r#"
+proxies:
+  - name: bad
+    type: ss
+    server: 127.0.0.1
+    port: 8388
+    cipher: definitely-not-a-cipher
+    password: test-secret
+proxy-groups:
+  - name: G
+    type: select
+    proxies: [bad, DIRECT]
+rules:
+  - MATCH,G
+"#;
+    let config = load_config_from_str(yaml).await.unwrap();
+    let group = config.proxies.get("G").expect("the group must build");
+    assert_eq!(group.current().as_deref(), Some("bad"));
+    let err = group
+        .dial_tcp(&meow_common::Metadata::default())
+        .await
+        .err()
+        .expect("the selected dead leaf must fail the dial");
+    assert!(err.to_string().contains("bad"), "{err}");
+}
+
+#[tokio::test]
+async fn failed_static_leaf_neutral_types_are_not_transparent() {
+    let yaml = r#"
+proxies:
+  - name: unknown-type
+    type: not-a-real-transport
+    server: 127.0.0.1
+    port: 1
+  - name: missing-type
+    server: 127.0.0.1
+    port: 1
+  - name: bad-direct
+    type: direct
+    connect-timeout: fast
+"#;
+    let config = load_config_from_str(yaml).await.unwrap();
+    for name in ["unknown-type", "missing-type", "bad-direct"] {
+        assert_dead_placeholder(&config, name, meow_common::AdapterType::Unavailable);
+    }
+}
+
+#[tokio::test]
+async fn invalid_static_leaf_names_skip_leniently_and_fail_strictly() {
+    for name_line in ["    name: \"\"\n", "    name: \"   \"\n", "    name: 7\n"] {
+        let yaml = format!(
+            "proxies:\n  - type: socks5\n{name_line}    server: 127.0.0.1\n    port: 1080\n"
+        );
+        assert!(
+            load_config_from_str(&yaml).await.is_ok(),
+            "lenient load must skip an unusable name: {yaml}"
+        );
+        let strict = format!("strict: true\n{yaml}");
+        let err = load_config_from_str(&strict)
+            .await
+            .err()
+            .expect("strict load must reject an unusable name");
+        assert!(err.to_string().contains("proxies[0].name"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn failed_duplicate_never_overwrites_live_and_live_replaces_placeholder() {
+    let bad = "  - name: dup\n    type: not-a-real-transport\n    server: 127.0.0.1\n    port: 1\n";
+    let good = "  - name: dup\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n";
+    for (blocks, live) in [
+        (format!("{bad}{good}"), true),
+        (format!("{good}{bad}"), true),
+        (format!("{bad}{bad}"), false),
+    ] {
+        let yaml = format!("proxies:\n{blocks}");
+        let config = load_config_from_str(&yaml).await.unwrap();
+        let proxy = config.proxies.get("dup").expect("dup must bind");
+        assert_eq!(proxy.alive(), live, "{yaml}");
+    }
+}
+
+/// A name that can never bind (empty or all-whitespace) is skipped before
+/// parsing — so it must not contribute a `dialer-proxy` edge either. If the
+/// edge collector judged bindability differently, the dangling target of an
+/// edge owned by a node that never exists would reject the whole lenient
+/// build (codex r1: edge collection / leaf insertion disagreement).
+#[tokio::test]
+async fn unbindable_leaf_name_contributes_no_dialer_edge() {
+    let yaml = r#"
+proxies:
+  - name: "   "
+    type: direct
+    dialer-proxy: ghost
+  - name: ok
+    type: direct
+rules:
+  - MATCH,ok
+"#;
+    let config = load_config_from_str(yaml)
+        .await
+        .expect("an unbindable entry must be skipped whole — edge included");
+    assert!(config.proxies.contains_key("ok"));
+    assert!(!config.proxies.contains_key("   "));
+}
+
+/// The mirror half of the same determination: the only static leaf has a
+/// whitespace-only name, so the real build skips it, `include-all-proxies`
+/// expands empty and the group never lands — the next startup's built-map
+/// NTP gate fails. The declared-side mirror used by the forced verbatim
+/// commit must agree, or it commits a document startup rejects (codex r1:
+/// NTP prediction counted the unbindable leaf into the group).
+#[test]
+fn ntp_declared_check_ignores_unbindable_leaf_names() {
+    let yaml = "ntp:\n  enable: true\n  dialer-proxy: G\nproxies:\n  - name: \"  \"\n    type: direct\nproxy-groups:\n  - name: G\n    type: select\n    include-all-proxies: true\n";
+    let raw = meow_config::parse_raw_yaml(yaml).unwrap();
+    let ntp = meow_config::resolve_ntp(&raw).unwrap();
+    meow_config::check_ntp_dialer_target_declared(&ntp, &raw, None)
+        .expect_err("the mirror must not count a leaf the build never binds");
+    // The real build agrees: the leaf never binds, the group never lands,
+    // and the built-map NTP gate then rejects the whole document — exactly
+    // the startup failure the forced verbatim commit must not persist.
+    assert!(
+        meow_config::rebuild_from_raw(&raw).is_err(),
+        "the built-map NTP gate must reject the same document"
+    );
+    // Control: the same document with a bindable leaf name passes the mirror.
+    let yaml = yaml.replace("name: \"  \"", "name: leaf");
+    let raw = meow_config::parse_raw_yaml(&yaml).unwrap();
+    let ntp = meow_config::resolve_ntp(&raw).unwrap();
+    meow_config::check_ntp_dialer_target_declared(&ntp, &raw, None)
+        .expect("a bindable leaf feeding include-all-proxies must land the group");
+}
+
+/// Credential material must never reach the placeholder's dial-error text —
+/// it is repeated in dial logs on every failed connection. Covers the codex
+/// r1 matrix: SS AEAD-2022 key material (whose base64 decode error carries
+/// byte/offset details — a single-byte leak), iPSK lists, credential-bearing
+/// mappings misfiled under `smux`, and UUIDs. The scan hunts full values,
+/// 4-byte fragments of them, and the base64 artifact words (`symbol` /
+/// `offset`) through which single bytes leak in decimal form.
+#[cfg(feature = "ss")]
+mod placeholder_credential_hygiene {
+    /// Every secret the fixtures carry. Deliberately realistic-looking so a
+    /// leak reads as a credential in a log pipeline.
+    const SS_KEY: &str = "q8uVZ3kcmE9xT2pwNzR1Qa!!";
+    // iPSK carries an invalid base64 byte (`!`); uPSK is a valid 16-byte key
+    // so decoding reaches the iPSK half of the EIH list.
+    const IPSK: &str = "c2VjcmV0LWlwc2t!";
+    const UPSK: &str = "MTIzNDU2Nzg5MDEyMzQ1Ng==";
+    // No english words or field names inside the secrets: the 4-byte fragment
+    // scan must never coincide with legitimate error text.
+    const SMUX_PASSWORD: &str = "pwX7q9Zm2vK4wQ";
+    const SMUX_KEY: &str = "kR3t8Bw5yN1pLz";
+    const VLESS_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    const BAD_UUID: &str = "zz31381d-6324-4d53-ad4f-8cda48b30811";
+    const TROJAN_PASSWORD: &str = "trJ9x4Qw7vZ2mP";
+
+    const SECRETS: &[&str] = &[
+        SS_KEY,
+        IPSK,
+        UPSK,
+        SMUX_PASSWORD,
+        SMUX_KEY,
+        VLESS_UUID,
+        BAD_UUID,
+        TROJAN_PASSWORD,
+    ];
+
+    fn assert_no_credential_leak(text: &str) {
+        for secret in SECRETS {
+            assert!(
+                !text.contains(secret),
+                "the error leaks the full secret {secret:?}: {text}"
+            );
+            // Partial echoes leak too: hunt every 4-byte fragment — a
+            // base64 key spilling in chunks is as recoverable as the whole.
+            if secret.len() > 4 {
+                for window in secret.as_bytes().windows(4) {
+                    let fragment = std::str::from_utf8(window).unwrap();
+                    assert!(
+                        !text.contains(fragment),
+                        "the error leaks fragment {fragment:?} of {secret:?}: {text}"
+                    );
+                }
+            }
+        }
+        // The base64 decode error renders a single key byte in decimal plus
+        // its offset ("Invalid symbol 33, offset 22.") — no alphabetic
+        // fragment scan can see it, but those artifact words never appear in
+        // a sanitized message.
+        for artifact in ["symbol", "offset", "Invalid input length"] {
+            assert!(
+                !text.contains(artifact),
+                "the error carries a base64 byte/offset artifact ({artifact}): {text}"
+            );
+        }
+    }
+
+    fn yaml() -> String {
+        format!(
+            "proxies:\n\
+            \x20 - name: ss-key\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n\
+            \x20   cipher: 2022-blake3-aes-128-gcm\n    password: \"{SS_KEY}\"\n\
+            \x20 - name: ss-ipsk\n    type: ss\n    server: 127.0.0.1\n    port: 8389\n\
+            \x20   cipher: 2022-blake3-aes-128-gcm\n    password: \"{IPSK}:{UPSK}\"\n\
+            \x20 - name: badmux\n    type: vless\n    server: vless.test\n    port: 443\n\
+            \x20   uuid: {VLESS_UUID}\n\
+            \x20   smux:\n      enabled:\n        password: {SMUX_PASSWORD}\n        private-key: {SMUX_KEY}\n\
+            \x20 - name: baduuid\n    type: vless\n    server: vless.test\n    port: 443\n\
+            \x20   uuid: \"{BAD_UUID}\"\n\
+            \x20 - name: badtrojan\n    type: trojan\n    server: trojan.test\n    port: 443\n\
+            \x20   password: {TROJAN_PASSWORD}\n    smux: \"{TROJAN_PASSWORD}\"\n\
+            rules:\n  - MATCH,DIRECT\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn dial_errors_never_carry_credentials() {
+        let config = crate::load_config_from_str(&yaml())
+            .await
+            .expect("lenient load binds the failed leaves dead");
+        for name in ["ss-key", "ss-ipsk", "badmux", "baduuid", "badtrojan"] {
+            let proxy = config
+                .proxies
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} must stay bound as a placeholder"));
+            assert!(!proxy.alive(), "{name}");
+            for err in [
+                proxy
+                    .dial_tcp(&meow_common::Metadata::default())
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{name} TCP must fail"))
+                    .to_string(),
+                proxy
+                    .dial_udp(&meow_common::Metadata::default())
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{name} UDP must fail"))
+                    .to_string(),
+            ] {
+                assert!(err.contains(name), "the error must name the node: {err}");
+                assert_no_credential_leak(&err);
+            }
+        }
+    }
+
+    /// The strict-mode and `-t` surfaces consume the same diagnostic — the
+    /// config error must be just as clean there.
+    #[tokio::test]
+    async fn strict_errors_never_carry_credentials() {
+        let strict = format!("strict: true\n{}", yaml());
+        let err = crate::load_config_from_str(&strict)
+            .await
+            .err()
+            .expect("strict load must reject the defective document")
+            .to_string();
+        assert_no_credential_leak(&err);
+    }
+}
+
+/// SIP003 string-form `plugin-opts` carries key material as one opaque
+/// scalar. The loader must never reinterpret a missing PEM marker as a
+/// displayable filesystem path, and redaction must understand the string's
+/// `private-key=` token as well (codex r2).
+#[cfg(feature = "gost-plugin")]
+mod sip003_plugin_credential_hygiene {
+    const PRIVATE_KEY: &str = "pk7A9f2Qm8Zx4Lw1Vc6N3y";
+    const PATH_TOKEN: &str = "q7X9vB2mK8pR4tZ6nL3w";
+
+    fn assert_no_secret_leak(text: &str, secret: &str) {
+        assert!(
+            !text.contains(secret),
+            "the diagnostic leaks the full SIP003 secret: {text}"
+        );
+        for window in secret.as_bytes().windows(4) {
+            let fragment = std::str::from_utf8(window).unwrap();
+            assert!(
+                !text.contains(fragment),
+                "the diagnostic leaks fragment {fragment:?} of the SIP003 secret: {text}"
+            );
+        }
+    }
+
+    fn assert_no_key_leak(text: &str) {
+        assert_no_secret_leak(text, PRIVATE_KEY);
+    }
+
+    fn path_yaml() -> String {
+        format!(
+            "connection-notes: true\nproxies:\n  - name: gost-path\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;path=/ws?token={PATH_TOKEN}&label=bad value\"\nrules:\n  - MATCH,gost-path\n"
+        )
+    }
+
+    fn yaml(strict: bool) -> String {
+        format!(
+            "strict: {strict}\nproxies:\n  - name: gost-mtls\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;tls=true;private-key={PRIVATE_KEY};certificate=missing-cert\"\nrules:\n  - MATCH,gost-mtls\n"
+        )
+    }
+
+    fn capture_warns<T>(f: impl FnOnce() -> T) -> (T, String) {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let sink = Sink(Arc::new(Mutex::new(Vec::new())));
+        // A global discard subscriber keeps bare-thread warnings from caching
+        // `Interest::never` before this scoped capture first hits the callsite.
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+        (out, logs)
+    }
+
+    #[test]
+    fn lenient_warning_and_dial_errors_never_carry_string_private_key() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (config, logs) = capture_warns(|| {
+            runtime
+                .block_on(crate::load_config_from_str(&yaml(false)))
+                .expect("lenient load binds the failed plugin leaf dead")
+        });
+        assert!(
+            logs.contains("gost-mtls"),
+            "the lenient warning must identify the node: {logs}"
+        );
+        assert_no_key_leak(&logs);
+
+        let proxy = config
+            .proxies
+            .get("gost-mtls")
+            .expect("the failed leaf must stay bound as a placeholder");
+        for err in [
+            runtime
+                .block_on(proxy.dial_tcp(&meow_common::Metadata::default()))
+                .err()
+                .expect("TCP dial must fail")
+                .to_string(),
+            runtime
+                .block_on(proxy.dial_udp(&meow_common::Metadata::default()))
+                .err()
+                .expect("UDP dial must fail")
+                .to_string(),
+        ] {
+            assert!(err.contains("gost-mtls"), "{err}");
+            assert_no_key_leak(&err);
+        }
+    }
+
+    /// The invalid-path parse failure is the static placeholder's reason:
+    /// the lenient build warning must keep the field name and failure, but
+    /// never the query string that made the WebSocket path credential-bearing.
+    #[test]
+    fn lenient_warning_never_carries_path_query_credential() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (config, logs) = capture_warns(|| {
+            runtime
+                .block_on(crate::load_config_from_str(&path_yaml()))
+                .expect("lenient load binds the failed plugin leaf dead")
+        });
+        let proxy = config
+            .proxies
+            .get("gost-path")
+            .expect("the failed leaf must stay bound as a placeholder");
+        assert!(!proxy.alive());
+        assert!(logs.contains("gost-path"), "{logs}");
+        assert!(
+            logs.contains("'path' contains an invalid character"),
+            "{logs}"
+        );
+        assert_no_secret_leak(&logs, PATH_TOKEN);
+    }
+
+    #[test]
+    fn strict_error_never_carries_string_private_key() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = runtime
+            .block_on(crate::load_config_from_str(&yaml(true)))
+            .err()
+            .expect("strict load must reject the defective plugin leaf")
+            .to_string();
+        assert!(err.contains("private-key"), "{err}");
+        assert_no_key_leak(&err);
+    }
+}
+
+/// A string-form `header=` opt missing the `Key:Value` separator — e.g. a
+/// Bearer credential pasted where a header pair belongs — is warn-dropped
+/// by the v2ray-plugin parser while the node still constructs, so the
+/// post-failure redaction never runs: the warning itself is the only
+/// surface and must log the shape, never the value (codex r3 — the GOST
+/// branch already does).
+#[cfg(feature = "ss-v2ray-plugin")]
+mod sip003_v2ray_header_hygiene {
+    const CREDENTIAL: &str = "Bearer pk7A9f2Qm8Zx4Lw1Vc6N3y";
+
+    fn capture_warns<T>(f: impl FnOnce() -> T) -> (T, String) {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let sink = Sink(Arc::new(Mutex::new(Vec::new())));
+        // A global discard subscriber keeps bare-thread warnings from caching
+        // `Interest::never` before this scoped capture first hits the callsite.
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+        (out, logs)
+    }
+
+    #[test]
+    fn malformed_header_warns_shape_without_credential() {
+        let yaml = format!(
+            "proxies:\n  - name: v2ray-ws\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: v2ray-plugin\n    plugin-opts: \"mode=websocket;header={CREDENTIAL}\"\nrules:\n  - MATCH,v2ray-ws\n"
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (config, logs) = capture_warns(|| {
+            runtime
+                .block_on(crate::load_config_from_str(&yaml))
+                .expect("the malformed header is warn-dropped, not a parse failure")
+        });
+        assert!(
+            config.proxies.get("v2ray-ws").is_some_and(|p| p.alive()),
+            "the node constructs — only the malformed header is dropped"
+        );
+        assert!(
+            logs.contains("malformed header entry"),
+            "the dropped header must surface a warning: {logs}"
+        );
+        assert!(
+            !logs.contains(CREDENTIAL),
+            "the warning leaks the credential: {logs}"
+        );
+        for window in CREDENTIAL.as_bytes().windows(4) {
+            let fragment = std::str::from_utf8(window).unwrap();
+            assert!(
+                !logs.contains(fragment),
+                "the warning leaks fragment {fragment:?} of the credential: {logs}"
+            );
+        }
+    }
+}
+
+/// The failure class must come from the stage that actually rejects the
+/// node: shared dialer fields parse before the type dispatch, so a
+/// compiled-out protocol carrying an invalid `routing-mark` is an invalid
+/// configuration, not a build-capability gap.
+#[cfg(not(feature = "trusttunnel"))]
+#[tokio::test]
+async fn shared_field_failure_outranks_compiled_out_type_in_placeholder_class() {
+    let yaml = "proxies:\n  - name: tt\n    type: trusttunnel\n    server: tt.example\n    port: 443\n    routing-mark: nope\nrules: ['MATCH,tt']\n";
+    let config = load_config_from_str(yaml).await.unwrap();
+    let proxy = config.proxies.get("tt").expect("tt must stay bound dead");
+    let err = proxy
+        .dial_tcp(&meow_common::Metadata::default())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("routing-mark"), "{err}");
+    assert!(err.contains("invalid configuration"), "{err}");
+    assert!(!err.contains("unavailable in this build"), "{err}");
+}
+
+/// Redaction is a credential backstop, not a plaintext rewrite of ordinary
+/// parser vocabulary: a low-value password that happens to spell `cipher`
+/// must not destroy the `unknown cipher` diagnostic.
+#[cfg(feature = "ss")]
+#[tokio::test]
+async fn redaction_preserves_cipher_diagnostic_vocabulary() {
+    let yaml = "strict: true\nproxies:\n  - name: ss\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: definitely-not-a-cipher\n    password: cipher\n";
+    let err = match load_config_from_str(yaml).await {
+        Ok(_) => panic!("strict validation must reject the bad cipher"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("unknown cipher"), "{err}");
+    assert!(!err.contains("unknown <redacted>"), "{err}");
+}
+
+/// With `SKIP_SAFE_PATH_CHECK=1` the path-containment exemption downgrades to
+/// a loud warning — and for TLS-material callers that warning is the one
+/// surface ahead of every sanitized read error: a `private-key` missing its
+/// PEM marker, misread as an out-of-root path, must not be echoed through it
+/// (codex r3). The variable is process-global, so the scenario runs in a
+/// child process; the parent scans the child's real stderr for the leak.
+/// This exercises the VLESS material-check entry
+/// (`validate_vless_security_identity` — the same resolution `PUT /configs`
+/// runs); the AnyTLS listener entry is covered end-to-end in meow-app's
+/// offline tests.
+#[test]
+fn skip_safe_path_warning_never_echoes_tls_material() {
+    const CHILD: &str = "MEOW_TLS_MATERIAL_SKIP_CHILD";
+    const KEY: &str = "ak7A9f2Qm8Zx4Lw1Vc6N3y";
+    if std::env::var_os(CHILD).is_some() {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .init();
+        let security = meow_config::VlessSecurity::StandardTls {
+            certificate: "missing-cert.pem".to_string(),
+            // The traversal prefix carries the credential-shaped input
+            // outside every safe root on any platform, so the exemption
+            // warning is the only way it can surface.
+            private_key: format!("../../../../../../{KEY}"),
+            alpn: vec![],
+        };
+        let err = meow_config::validate_vless_security_identity(&security)
+            .expect_err("unreadable PEM files must fail the material check");
+        assert!(
+            !err.to_string().contains(KEY),
+            "the error itself leaks the key: {err}"
+        );
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("skip_safe_path_warning_never_echoes_tls_material")
+        .arg("--nocapture")
+        .env(CHILD, "1")
+        .env("SKIP_SAFE_PATH_CHECK", "1")
+        .output()
+        .unwrap();
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "the child material check must fail cleanly, not panic: {logs}"
+    );
+    assert!(
+        logs.contains("SKIP_SAFE_PATH_CHECK"),
+        "the exemption warning must still fire: {logs}"
+    );
+    assert!(!logs.contains(KEY), "the warning leaks the key: {logs}");
+    for window in KEY.as_bytes().windows(4) {
+        let fragment = std::str::from_utf8(window).unwrap();
+        assert!(
+            !logs.contains(fragment),
+            "the warning leaks fragment {fragment:?} of the key: {logs}"
+        );
+    }
+}
+
+// ── Trojan WebSocket transport config contract (issue #1034) ─────────────
+#[cfg(feature = "trojan")]
+mod trojan_ws_config {
+    use super::assert_dead_placeholder;
+    use meow_config::load_config_from_str;
+
+    const PASSWORD: &str = "tr0jan-ws-secret-9f27";
+    const HEADER_SECRET: &str = "header-secret-4d2c";
+    const PATH_SECRET: &str = "path-secret-81aa";
+
+    fn document(network_line: &str, ws_opts: &str) -> String {
+        format!(
+            "proxies:\n  - name: trojan-ws\n    type: trojan\n    server: edge.example.org\n    port: 443\n    password: {PASSWORD}\n    sni: sni.example.org\n{network_line}{ws_opts}rules:\n  - MATCH,trojan-ws\n"
+        )
+    }
+
+    fn ws_document(ws_opts_body: &str) -> String {
+        let ws_opts = if ws_opts_body.is_empty() {
+            String::new()
+        } else {
+            format!("    ws-opts:\n{ws_opts_body}")
+        };
+        document("    network: ws\n", &ws_opts)
+    }
+
+    fn assert_live(config: &meow_config::Config, name: &str) {
+        let proxy = config
+            .proxies
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} must bind"));
+        assert!(proxy.alive(), "{name} must be a live Trojan adapter");
+        assert_eq!(proxy.adapter_type(), meow_common::AdapterType::Trojan);
+    }
+
+    async fn assert_invalid(yaml: &str, needles: &[&str]) {
+        let config = load_config_from_str(yaml)
+            .await
+            .expect("lenient load must bind a failed Trojan node as a placeholder");
+        assert_dead_placeholder(&config, "trojan-ws", meow_common::AdapterType::Trojan);
+        let proxy = config.proxies.get("trojan-ws").unwrap();
+        let dial_error = proxy
+            .dial_tcp(&meow_common::Metadata::default())
+            .await
+            .err()
+            .expect("the placeholder must fail closed")
+            .to_string();
+        assert!(
+            dial_error.contains("invalid configuration"),
+            "placeholder class must be InvalidConfiguration: {dial_error}"
+        );
+        for needle in needles {
+            assert!(
+                dial_error.contains(needle),
+                "placeholder error misses {needle:?}: {dial_error}"
+            );
+        }
+
+        let strict = format!("strict: true\n{yaml}");
+        let strict_error = load_config_from_str(&strict)
+            .await
+            .err()
+            .expect("strict load must reject the invalid Trojan WS node")
+            .to_string();
+        for needle in needles {
+            assert!(
+                strict_error.contains(needle),
+                "strict error misses {needle:?}: {strict_error}"
+            );
+        }
+        for forbidden in [PASSWORD, HEADER_SECRET, PATH_SECRET] {
+            assert!(
+                !dial_error.contains(forbidden) && !strict_error.contains(forbidden),
+                "diagnostics leak credential-bearing input {forbidden:?}: \
+                 dial={dial_error} strict={strict_error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_network_spellings_and_empty_tcp_ws_opts_load() {
+        for (network_line, ws_opts) in [
+            ("", ""),
+            ("    network: tcp\n", ""),
+            ("    network: ''\n", ""),
+            ("    network: tcp\n", "    ws-opts: {}\n"),
+        ] {
+            let yaml = document(network_line, ws_opts);
+            let config = load_config_from_str(&yaml)
+                .await
+                .unwrap_or_else(|e| panic!("valid network spelling must load: {e}"));
+            assert_live(&config, "trojan-ws");
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_ws_options_load_leniently_and_strictly() {
+        let yaml = ws_document(
+            "      path: /ws?x=1&x=%65%64&foo=%65%64\n      headers:\n        Host: cdn.example.org:8443\n        X-Custom: present\n      max-early-data: 2048\n      early-data-header-name: X-Early-Data\n      v2ray-http-upgrade: false\n      v2ray-http-upgrade-fast-open: false\n",
+        );
+        let config = load_config_from_str(&yaml)
+            .await
+            .expect("valid Trojan WS config must load");
+        assert_live(&config, "trojan-ws");
+        let strict = format!("strict: true\n{yaml}");
+        let strict_config = load_config_from_str(&strict)
+            .await
+            .expect("strict load must accept valid Trojan WS options");
+        assert_live(&strict_config, "trojan-ws");
+    }
+
+    #[tokio::test]
+    async fn valid_ws_edge_forms_load() {
+        for body in [
+            // `ed` in a query VALUE is not the deferred v2ray URL shorthand.
+            "      path: /ws?foo=%65%64\n",
+            // Explicit authorities, including a port and bracketed IPv6.
+            "      headers:\n        Host: cdn.example.org:443\n",
+            "      headers:\n        Host: '[2001:db8::10]:8443'\n",
+            // Above-ceiling early data keeps the VMess warn-and-clamp contract.
+            "      max-early-data: 4096\n",
+            // The default early-data header is also legal when explicit.
+            "      max-early-data: 16\n      early-data-header-name: Sec-WebSocket-Protocol\n",
+            // A custom early-data header is legal when it does not collide.
+            "      max-early-data: 16\n      early-data-header-name: X-Early-Data\n",
+            // Both deferred HTTP-upgrade modes are accepted only as explicit false.
+            "      v2ray-http-upgrade: false\n      v2ray-http-upgrade-fast-open: false\n",
+        ] {
+            let yaml = ws_document(body);
+            let config = load_config_from_str(&yaml)
+                .await
+                .unwrap_or_else(|e| panic!("valid ws-opts must load: {body}: {e}"));
+            assert_live(&config, "trojan-ws");
+        }
+    }
+
+    async fn load_file_provider_group(provider_body: &str) -> meow_config::Config {
+        let directory = tempfile::tempdir().expect("provider tempdir");
+        std::fs::write(directory.path().join("nodes.yaml"), provider_body)
+            .expect("write provider payload");
+        let raw = meow_config::parse_raw_yaml(
+            "proxy-providers:
+  p:
+    type: file
+    path: nodes.yaml
+proxy-groups:
+  - name: g
+    type: select
+    use: [p]
+rules:
+  - MATCH,g
+",
+        )
+        .expect("provider config yaml");
+        // Keep the tempdir alive for the synchronous load: file providers are
+        // ingested during build_config, before the returned Config is used.
+        meow_config::build_config(raw, Some(directory.path()))
+            .await
+            .expect("provider config must build")
+    }
+
+    fn assert_group_leaf_is_live_trojan(config: &meow_config::Config) {
+        let group = config.proxies.get("g").expect("provider group binds");
+        let leaf = group
+            .unwrap_proxy(&meow_common::Metadata::default(), false)
+            .expect("provider group must unwrap to a leaf");
+        assert_eq!(leaf.adapter_type(), meow_common::AdapterType::Trojan);
+        assert!(leaf.alive(), "provider Trojan WS leaf must be live");
+    }
+
+    #[tokio::test]
+    async fn valid_yaml_provider_trojan_ws_node_loads() {
+        let config = load_file_provider_group(
+            "proxies:
+  - name: provider-ws
+    type: trojan
+    server: edge.example.org
+    port: 443
+    password: provider-secret
+    sni: sni.example.org
+    network: ws
+    ws-opts:
+      path: /provider-ws
+      headers:
+        Host: cdn.example.org
+",
+        )
+        .await;
+        assert_group_leaf_is_live_trojan(&config);
+    }
+
+    #[tokio::test]
+    async fn valid_trojan_share_link_ws_import_loads() {
+        let config = load_file_provider_group(
+            "trojan://provider-secret@edge.example.org:443?type=ws&path=%2Flinked-ws%3Fx%3D1&host=cdn.example.org&sni=sni.example.org#linked-ws
+",
+        )
+        .await;
+        assert_group_leaf_is_live_trojan(&config);
+    }
+
+    #[tokio::test]
+    async fn invalid_network_values_are_invalid_configuration() {
+        for network_line in [
+            "    network: wss\n",
+            "    network: WS\n",
+            "    network: null\n",
+            "    network: 1\n",
+        ] {
+            let yaml = document(network_line, "");
+            assert_invalid(&yaml, &["trojan-ws", "network"]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_opts_shape_and_tcp_misuse_are_invalid_configuration() {
+        for (network_line, ws_opts, needle) in [
+            ("    network: ws\n", "    ws-opts: null\n", "ws-opts"),
+            ("    network: ws\n", "    ws-opts: []\n", "ws-opts"),
+            ("    network: ws\n", "    ws-opts: true\n", "ws-opts"),
+            (
+                "    network: tcp\n",
+                "    ws-opts:\n      path: /ws\n",
+                "network",
+            ),
+            (
+                "    network: ''\n",
+                "    ws-opts:\n      path: /ws\n",
+                "network",
+            ),
+        ] {
+            let yaml = document(network_line, ws_opts);
+            assert_invalid(&yaml, &["trojan-ws", needle]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_ws_paths_are_invalid_configuration() {
+        for (path_line, needle) in [
+            ("      path: ''\n", "ws-opts.path"),
+            ("      path: relative\n", "ws-opts.path"),
+            ("      path: 'http://cdn.example.org/ws'\n", "ws-opts.path"),
+            ("      path: //cdn.example.org/ws\n", "ws-opts.path"),
+            ("      path: /ws#fragment\n", "ws-opts.path"),
+            ("      path: '/ws with space'\n", "ws-opts.path"),
+            ("      path: \"/ws\\ny\"\n", "ws-opts.path"),
+            ("      path: /ws%zz\n", "ws-opts.path"),
+            ("      path: /ws%2\n", "ws-opts.path"),
+            ("      path: '/ws\\\\x'\n", "ws-opts.path"),
+            ("      path: '/ws\"quoted\"'\n", "ws-opts.path"),
+            ("      path: /ws?ed=32\n", "max-early-data"),
+            ("      path: /ws?%65%64=32\n", "max-early-data"),
+        ] {
+            let yaml = ws_document(path_line);
+            assert_invalid(&yaml, &["trojan-ws", "ws-opts.path", needle]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_ws_header_shapes_and_duplicates_are_invalid_configuration() {
+        for body in [
+            "      headers:\n        X-Test: 1\n",
+            "      headers:\n        X-Test: true\n",
+            "      headers:\n        X-Test: null\n",
+            "      headers:\n        X-Test: []\n",
+            "      headers:\n        X-Test: {}\n",
+            "      headers: []\n",
+            "      headers: null\n",
+            "      headers:\n        'Bad Header': x\n",
+            "      headers:\n        X-Test: \"a\\r\\nb\"\n",
+            "      headers:\n        Host: cdn.example.org\n        host: cdn.example.org\n",
+            "      headers:\n        X-Dupe: one\n        x-dupe: two\n",
+        ] {
+            let yaml = ws_document(body);
+            assert_invalid(&yaml, &["trojan-ws", "ws-opts.headers"]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_ws_headers_are_rejected() {
+        for header in [
+            "Connection",
+            "Upgrade",
+            "Sec-WebSocket-Key",
+            "Sec-WebSocket-Version",
+            "Sec-WebSocket-Extensions",
+            "Sec-WebSocket-Protocol",
+            "Content-Length",
+            "Transfer-Encoding",
+        ] {
+            let body = format!("      headers:\n        {header}: forbidden\n");
+            let yaml = ws_document(&body);
+            assert_invalid(&yaml, &["trojan-ws", "ws-opts.headers"]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_ws_host_authorities_are_invalid_configuration() {
+        for host in [
+            "",
+            "user@cdn.example.org",
+            "cdn.example.org/path",
+            "cdn.example.org?query",
+            "cdn.example.org#fragment",
+            "cdn example.org",
+            "cdn.example.org:abc",
+            "cdn.example.org:",
+            "2001:db8::1",
+        ] {
+            let body = format!("      headers:\n        Host: '{host}'\n");
+            let yaml = ws_document(&body);
+            assert_invalid(&yaml, &["trojan-ws", "ws-opts.headers.Host"]).await;
+        }
+    }
+
+    /// The default WS Host is derived from `sni` (or `server` when no SNI is
+    /// set) and interpolated into the upgrade URI as the authority. A value
+    /// carrying a path, query, fragment, userinfo, or whitespace would
+    /// rewrite the request target (`sni: front.example/path` produces
+    /// `GET /path/ws` with `Host: front.example/path`), so the derived value
+    /// must pass the same authority validation as an explicit `headers.Host`.
+    #[tokio::test]
+    async fn invalid_derived_ws_host_authorities_are_invalid_configuration() {
+        fn derived_document(server: &str, sni_line: &str) -> String {
+            format!(
+                "proxies:\n  - name: trojan-ws\n    type: trojan\n    server: {server}\n    port: 443\n    password: {PASSWORD}\n{sni_line}    network: ws\n    ws-opts:\n      path: /ws\nrules:\n  - MATCH,trojan-ws\n"
+            )
+        }
+
+        for (server, sni, needle) in [
+            // Path/query/fragment/userinfo/whitespace in the SNI-derived Host.
+            ("edge.example.org", "front.example/path", "sni"),
+            ("edge.example.org", "front.example?x=1", "sni"),
+            ("edge.example.org", "front.example#frag", "sni"),
+            ("edge.example.org", "user@front.example", "sni"),
+            ("edge.example.org", "front example.org", "sni"),
+            ("edge.example.org", "front.example:abc", "sni"),
+            // No SNI: the hostile value arrives through `server` instead.
+            ("edge.example/path", "", "server"),
+            ("edge.example?x=1", "", "server"),
+        ] {
+            let sni_line = if sni.is_empty() {
+                String::new()
+            } else {
+                format!("    sni: '{sni}'\n")
+            };
+            let yaml = derived_document(server, &sni_line);
+            assert_invalid(&yaml, &["trojan-ws", needle]).await;
+        }
+    }
+
+    /// Positive controls for the derived Host: a bracketed IPv6 `server`
+    /// and a plain SNI hostname must keep loading as live Trojan nodes.
+    #[tokio::test]
+    async fn valid_derived_ws_host_authorities_load() {
+        for (server, sni_line) in [
+            ("edge.example.org", ""),
+            ("edge.example.org", "    sni: sni.example.org\n"),
+            ("edge.example.org", "    sni: 'cdn.example.org:8443'\n"),
+            ("2001:db8::10", ""),
+            ("'[2001:db8::10]'", ""),
+        ] {
+            let yaml = format!(
+                "proxies:\n  - name: trojan-ws\n    type: trojan\n    server: {server}\n    port: 443\n    password: {PASSWORD}\n{sni_line}    network: ws\n    ws-opts:\n      path: /ws\nrules:\n  - MATCH,trojan-ws\n"
+            );
+            let config = load_config_from_str(&yaml)
+                .await
+                .unwrap_or_else(|e| panic!("valid derived Host must load: {server}: {e}"));
+            assert_live(&config, "trojan-ws");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_max_early_data_types_are_invalid_configuration() {
+        for line in [
+            "      max-early-data: -1\n",
+            "      max-early-data: 1.5\n",
+            "      max-early-data: '128'\n",
+            "      max-early-data: null\n",
+            "      max-early-data: true\n",
+        ] {
+            let yaml = ws_document(line);
+            assert_invalid(&yaml, &["trojan-ws", "ws-opts.max-early-data"]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_early_data_header_names_are_invalid_configuration() {
+        for name in [
+            "",
+            "Bad Header",
+            "Host",
+            "Connection",
+            "Upgrade",
+            "Sec-WebSocket-Key",
+            "Sec-WebSocket-Version",
+            "Sec-WebSocket-Extensions",
+            "Content-Length",
+            "Transfer-Encoding",
+        ] {
+            let body = format!("      early-data-header-name: '{name}'\n");
+            let yaml = ws_document(&body);
+            assert_invalid(&yaml, &["trojan-ws", "ws-opts.early-data-header-name"]).await;
+        }
+
+        let conflict = ws_document(
+            "      early-data-header-name: X-Early-Data\n      headers:\n        x-early-data: present\n",
+        );
+        assert_invalid(&conflict, &["trojan-ws", "ws-opts.early-data-header-name"]).await;
+
+        for line in [
+            "      early-data-header-name: null\n",
+            "      early-data-header-name: 7\n",
+        ] {
+            let yaml = ws_document(line);
+            assert_invalid(&yaml, &["trojan-ws", "ws-opts.early-data-header-name"]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_http_upgrade_flags_are_invalid_when_enabled_or_nonboolean() {
+        for key in ["v2ray-http-upgrade", "v2ray-http-upgrade-fast-open"] {
+            for value in ["true", "'yes'", "1", "null"] {
+                let yaml = ws_document(&format!("      {key}: {value}\n"));
+                let needle = format!("ws-opts.{key}");
+                assert_invalid(&yaml, &["trojan-ws", needle.as_str()]).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnostics_do_not_leak_headers_url_or_password_material() {
+        let yaml = ws_document(&format!(
+            "      path: '/ws?token={PATH_SECRET}'\n      headers:\n        X-Test: \"a\\r\\n{HEADER_SECRET}\"\n"
+        ));
+        // The CRLF header value is invalid before the otherwise-valid path is
+        // consumed; both inputs must stay out of every diagnostic regardless.
+        assert_invalid(&yaml, &["trojan-ws", "ws-opts.headers"]).await;
+    }
+
+    #[tokio::test]
+    async fn invalid_ws_node_with_dialer_proxy_stays_fail_closed() {
+        let yaml = format!(
+            "proxies:\n  - name: front\n    type: direct\n  - name: trojan-ws\n    type: trojan\n    server: edge.example.org\n    port: 443\n    password: {PASSWORD}\n    dialer-proxy: front\n    network: ws\n    ws-opts:\n      path: relative\nrules:\n  - MATCH,trojan-ws\n"
+        );
+        assert_invalid(&yaml, &["trojan-ws", "ws-opts.path"]).await;
+    }
+}
+
+#[tokio::test]
+async fn external_ui_name_rejects_absolute_and_traversal() {
+    for bad in ["/etc", "../etc", "ui/../../etc", ".", "./x", "ui\0bad"] {
+        assert!(
+            meow_config::validate_external_ui_name(Some(bad)).is_err(),
+            "expected external-ui-name {bad:?} to be rejected"
+        );
+        let yaml = format!("external-ui: /tmp/ui\nexternal-ui-name: {bad:?}\n");
+        assert!(
+            meow_config::load_config_from_str(&yaml).await.is_err(),
+            "load_config_from_str must reject external-ui-name {bad:?}"
+        );
+    }
+    for good in [None, Some(""), Some("xd"), Some("sub/xd")] {
+        meow_config::validate_external_ui_name(good)
+            .unwrap_or_else(|e| panic!("expected external-ui-name {good:?} to pass: {e}"));
     }
 }

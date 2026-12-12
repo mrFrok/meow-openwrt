@@ -37,7 +37,7 @@ These always exist and need no definition:
 | `dialer-proxy` | string | — | Reach this server *through* another proxy/group (chained dialing). UDP-capable transports (e.g. kcptun's KCP sessions) tunnel their datagrams over the front proxy's UDP association too. Static-config cycles are rejected at load; a cycle that only forms through dynamic provider group membership fails the dial with a named error at 16 hops. Also honoured on provider-sourced nodes and via `override.dialer-proxy` on the provider; the value must name a top-level `proxies:`/`proxy-groups:` entry — provider node names are not valid targets |
 
 Several protocols are gated behind Cargo features (`ss`, `trojan`, `vless`, `vmess`,
-`hysteria2`, `snell`, `anytls`). Default builds enable the common set.
+`hysteria2`, `snell`, `anytls`, `masque`). Default builds enable the common set.
 
 ---
 
@@ -50,7 +50,7 @@ Several protocols are gated behind Cargo features (`ss`, `trojan`, `vless`, `vme
 | `password` | string | ✓ | — | |
 | `cipher` | string | ✓ | — | e.g. `aes-256-gcm`, `chacha20-ietf-poly1305` |
 | `udp` | bool | | `false` | Enable UDP relay |
-| `plugin` | string | | — | `obfs`/`simple-obfs` (behind `ss-obfs`), `v2ray-plugin` (behind `ss-v2ray-plugin`); `gost-plugin`, `shadow-tls`, `restls`, `jls`, `kcptun`, `ech-tls-tunnel` (built-in, no external binary — each behind its same-named Cargo feature: all ship in `full`/default builds, `minimal` ships `ss-obfs` only; enable with `--features <name>`, see the [feature-flags table](https://github.com/madeye/meow-rs/blob/main/docs/specs/cargo-feature-flags.md). A name the build lacks still loads, but the node stays unavailable and every dial through it fails with "not compiled into this build") |
+| `plugin` | string | | — | `obfs`/`simple-obfs` (behind `ss-obfs`), `v2ray-plugin` (behind `ss-v2ray-plugin`); `gost-plugin`, `shadow-tls`, `restls`, `jls`, `kcptun`, `ech-tls-tunnel` (built-in, no external binary — each behind its same-named Cargo feature: all ship in `full`/default builds, `minimal` ships `ss-obfs` only; enable with `--features <name>`, see the [feature-flags table](https://github.com/meow-rs/meow-rs/blob/main/docs/specs/cargo-feature-flags.md). A name the build lacks still loads, but the node stays unavailable and every dial through it fails with "not compiled into this build") |
 | `plugin-opts` | string \| map | | — | Plugin options |
 
 ```yaml
@@ -224,7 +224,36 @@ exactly as upstream (upstream itself flattens `nodelay` to a bool).
 | `password` | string | ✓ | — | |
 | `sni` | string | | server addr | TLS SNI |
 | `skip-cert-verify` | bool | | `false` | Disable cert validation |
-| `udp` | bool | | `false` | UDP relay over the TLS tunnel |
+| `udp` | bool | | `false` | Native UDP relay over the TLS tunnel |
+| `network` | string | | `tcp` | `tcp` or `ws` |
+| `ws-opts` | map | | — | WebSocket options (`network: ws` only) |
+
+For `network: ws`, `ws-opts` supports `path` (default `/`), a string-valued
+`headers` map, `max-early-data` (default `0`, capped at 2048), and
+`early-data-header-name` (default `Sec-WebSocket-Protocol`). The HTTP `Host`
+defaults to the explicit non-empty `sni`, then to `server`; set
+`headers.Host` to override it. TLS ALPN defaults to `http/1.1` on this
+transport.
+
+```yaml
+- name: trojan-wss
+  type: trojan
+  server: edge.example.com
+  port: 443
+  password: example-password
+  sni: tls.example.com
+  network: ws
+  ws-opts:
+    path: /trojan
+    headers:
+      Host: cdn.example.com
+```
+
+Early data stays disabled by default. Enabling it places Trojan bytes in an
+HTTP upgrade header, where TLS-terminating intermediaries can log a password
+digest. Stock mihomo inbound also omits the `Sec-WebSocket-Protocol` echo
+required for the default early-data mode; use `max-early-data: 0` with that
+combination. Trojan gRPC and the V2Ray HTTPUpgrade modes are not implemented.
 
 ---
 
@@ -249,7 +278,7 @@ The most feature-rich protocol: TLS, REALITY, XTLS-Vision flow, and five transpo
 | `reality-opts` | map | | — | REALITY config (see below) |
 | `ech-opts` | map | | — | Encrypted Client Hello (see below) |
 
-`mux` is parsed but not implemented (warn + ignore). The deprecated flows
+`mux` (`smux` / `yamux` / `h2mux` / `muxcool`) is supported on VLESS outbounds. The deprecated flows
 `xtls-rprx-direct` / `xtls-rprx-splice` are a hard error.
 
 **REALITY** (`reality-opts`):
@@ -258,7 +287,8 @@ The most feature-rich protocol: TLS, REALITY, XTLS-Vision flow, and five transpo
 | --- | --- | --- | --- |
 | `public-key` | string | ✓ | Base64url X25519 public key (32 bytes) |
 | `short-id` | string | | Hex, ≤ 8 bytes (zero-padded) |
-| `support-x25519mlkem768` | bool | | Default `false`. Offer an X25519MLKEM768 key share ahead of X25519. **Required by Xray REALITY servers ≥ 26.9.8** (they divert a hello without it to `dest`) |
+| `support-x25519mlkem768` | bool | | Default `true`. Offer an X25519MLKEM768 key share ahead of X25519. **Required by Xray REALITY servers ≥ 26.9.8** (they divert a hello without it to `dest`). Set `false` for a server that rejects the hybrid share; an older server that understands the group still selects X25519. A non-boolean value is off. |
+| `mldsa65-verify` | string | | ML-DSA-65 public key (1952 bytes, base64url or standard base64), the share-link `pqv`. When set, the server must sign each handshake and a missing or mismatched signature fails it. Absent, the HMAC check is unchanged. |
 
 ```yaml
 - name: vless-reality
@@ -281,10 +311,11 @@ authentication error rather than silently connecting to the wrong target.
 
 ### Transport options
 
-These sub-blocks apply to VLESS (and, where noted, VMess) when `network` selects them:
+These sub-blocks apply to VLESS (and, where noted, VMess or Trojan) when `network` selects them:
 
-- **`ws-opts`** — `path` (default `/`), `headers` map (`Host` defaults to server addr),
-  `max-early-data`, `early-data-header-name`.
+- **`ws-opts`** — `path` (default `/`), `headers` map (`Host` defaults to server addr
+  for VLESS/VMess, and to the effective SNI for Trojan), `max-early-data`,
+  `early-data-header-name`.
 - **`grpc-opts`** — `grpc-service-name` (default `GunService`).
 - **`h2-opts`** — `path` (default `/`), `host` list (authorities, must be non-empty).
 - **`http-upgrade-opts`** — `path` (default `/`), `host`, extra `headers`.
@@ -309,8 +340,8 @@ Encrypted Client Hello, available with the BoringSSL backend (`boring-tls` featu
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `enable` | bool | `false` | Turn ECH on |
-| `config` | string | — | Base64 ECH config; auto-fetched from DNS HTTPS/SVCB records if omitted |
+| `enable` | bool | `false` | Turn ECH on. When true, a missing or unusable config fails that node's dial instead of sending the real SNI |
+| `config` | string | — | Base64 ECH config; fetched from DNS HTTPS/SVCB records when omitted. A failed lookup leaves the node loaded and fails its dials |
 
 ---
 
@@ -404,6 +435,54 @@ with a load-time warning naming them.
 
 ---
 
+## Cloudflare WARP MASQUE — `masque`
+
+Cloudflare WARP `cf-connect-ip` outbound over QUIC/HTTP/3 DATAGRAM
+(requires the `masque` feature; in `full`, not `minimal`). The key pair
+is WARP registration material: a P-256 client `private-key` and the
+server leaf SPKI `public-key` pin. The P-256 key signs the client
+certificate. The QUIC session uses BoringSSL's default hybrid group.
+WARP WireGuard cannot take a custom pre-shared key, so masque is the
+WARP outbound whose session key is hybrid.
+
+| Field | Type | Required | Default | Notes |
+| --- | --- | --- | --- | --- |
+| `server` | string | ✓ | — | WARP endpoint host or IP |
+| `port` | u16 | ✓ | — | Endpoint UDP port |
+| `private-key` | base64 | ✓ | — | DER SEC1 or unencrypted PKCS#8 P-256 key |
+| `public-key` | base64 | ✓ | — | DER P-256 SubjectPublicKeyInfo pin |
+| `ip` | string | ✓* | — | IPv4 tunnel address/CIDR |
+| `ipv6` | string | ✓* | — | IPv6 tunnel address/CIDR |
+| `mtu` | int | | `1280` | Inner MTU, 576–9000 (≥1280 with IPv6) |
+| `udp` | bool | | `false` | Enable UDP over the tunnel |
+| `sni` | string | | `consumer-masque.cloudflareclient.com` | TLS SNI only |
+| `handshake-timeout` | int | | `10` | Seconds for the whole lazy session bootstrap |
+| `congestion-controller` | string | | quiche default | `bbr`/`bbr_meta_v2`, `cubic`, or `new_reno` |
+
+\* At least one of `ip` and `ipv6` is required. `network` must be
+`quic`; `h2` and `h3-l4proxy` are known but unimplemented.
+`remote-dns-resolve: true`, per-node `dns`, custom `uri`, non-empty
+`bbr-profile`, certificate-verification overrides and nonzero `cwnd`
+are explicit errors rather than silently ignored options.
+
+```yaml
+- name: warp
+  type: masque
+  server: engage.cloudflareclient.com
+  port: 443
+  private-key: "•••"   # WARP registration client key
+  public-key: "•••"    # server leaf SPKI pin
+  ip: 172.16.0.2/32
+  ipv6: 2606:4700:110:8a1c:abcd:ef01:2345:6789/128
+  udp: true
+```
+
+Endpoint bootstrapping uses the proxy-server DNS view; inner destination
+names use the live tunnel DNS resolver. The full operational contract is
+in [`docs/masque.md`](https://github.com/meow-rs/meow-rs/blob/main/docs/masque.md).
+
+---
+
 ## HTTP — `http`
 
 HTTP CONNECT outbound, optionally over TLS with basic auth.
@@ -471,9 +550,18 @@ is no connection to carry it.
 
 Across the TLS-capable protocols meow-rs supports:
 
-- **BoringSSL** is the TLS backend for every protocol.
+- **BoringSSL** is the TLS backend for every protocol. A completed BoringSSL
+  or REALITY handshake logs the negotiated group at `debug` (`kex`), for
+  example `X25519MLKEM768`. QUIC stacks in this process use the same
+  BoringSSL defaults, but quiche does not expose the group on the connection.
 - **uTLS fingerprinting** via `client-fingerprint` — Chrome, Firefox, Safari, iOS,
-  Android, Edge — to evade TLS fingerprint detection.
+  Android, Edge — to evade TLS fingerprint detection. `chrome` and `firefox`
+  offer `X25519MLKEM768` first, then the classical groups. So do unversioned
+  `safari`, `ios` and `edge`. `chrome120`, `firefox120`, `safari16`, `ios14`
+  and `edge85` keep the older lists that start at X25519. `android` stays the
+  OkHttp parrot (P-256, then X25519). `random` draws chrome, safari, ios and
+  firefox, so every draw offers the hybrid group. shadow-tls v2 still removes
+  that group after the profile is chosen.
 - **REALITY** for VLESS (see above). Its ClientHello follows `client-fingerprint`
   too: `chrome` (Chrome 120), `firefox` (Firefox 120), `safari` (Safari 16),
   `ios` (iOS 14), `edge` (Edge 85) or `random` set the cipher list, extension
