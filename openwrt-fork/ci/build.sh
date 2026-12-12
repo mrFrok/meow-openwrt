@@ -78,8 +78,12 @@ if ! { [ -d "$TCROOT/host/lib" ] && ls -d "$TCROOT"/toolchain-* >/dev/null 2>&1;
 	done
 	echo "$SDK_SHA  $dl" | sha256sum -c - || { rm -f "$dl"; exit 1; }
 	# Release SDK compilers run through their own loader in host/lib.
+	# The SDK's host apk-tools ships next to its loader; packaging uses it
+	# instead of downloading Alpine's apk-tools (whose current-build-only
+	# CDN path 404s when Alpine rolls a release mid-run).
 	tar --zstd -xf "$dl" -C "$TCROOT" --strip-components=2 --wildcards \
-		'*/staging_dir/toolchain-*' '*/staging_dir/host/lib/*'
+		'*/staging_dir/toolchain-*' '*/staging_dir/host/lib/*' \
+		'*/staging_dir/host/bin/apk' '*/staging_dir/host/bin/.apk.bin'
 	rm -f "$dl"
 fi
 TC=$(ls -d "$TCROOT"/toolchain-* | head -1)

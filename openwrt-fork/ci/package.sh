@@ -8,14 +8,15 @@
 # installs on any OpenWrt release of that arch.
 #   version: X.Y.Z-N (ipk "X.Y.Z-N", apk "X.Y.Z-rN"), or X.Y.Z_gitN-N
 # env: APK=<apk binary> (default: apk on PATH); without it only the ipk is made.
-#      MEOW_UPX=1 (or UPX_BIN=<upx>) packs the binary with UPX and emits the
-#      *-upx package variant; the plain package stays the default. For an
+#      MEOW_UPX=1 packs the binary with UPX (UPX_BIN=<upx> to pick the
+#      binary) and emits the *-upx package variant; the plain package stays
+#      the default. For an
 #      overlay install this cuts the installed file ~3x (mips tiny 10.2 ->
 #      3.6 MB) at the cost of ~0.1 s startup and a packed ELF on disk.
 set -euo pipefail
 BIN=${1:?binary}; PROFILE=${2:?profile}; OARCH=${3:?arch}; VER=${4:?version}; OUT=${5:?outdir}
 PACKED=0
-if [ "${MEOW_UPX:-0}" = 1 ] || [ -n "${UPX_BIN:-}" ]; then PACKED=1; fi
+[ "${MEOW_UPX:-0}" = 1 ] && PACKED=1
 case $PROFILE in
 tiny)
     NAME=meow-tiny; WHAT="tiny profile"

@@ -53,7 +53,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/.cache/meow-owrt-tc
-          key: owrt-tc-${{ matrix.arch }}-${{ steps.sdk.outputs.sha }}
+          key: owrt-tc-${{ matrix.arch }}-${{ steps.sdk.outputs.sha }}-hostapk1
 
       # Registry, git deps and the target dir (BoringSSL's cmake build and
       # build-std's std are the slow parts; the final LTO link always reruns).
@@ -70,14 +70,21 @@ jobs:
 
       - name: apk-tools
         run: |
-          bash openwrt/install-apk-tools.sh "$HOME/apk-tools"
-          echo "APK=$HOME/apk-tools/apk" >> "$GITHUB_ENV"
+          # The SDK toolchain cache carries OpenWrt's own host apk-tools;
+          # use it instead of the Alpine CDN (rolled packages 404).
+          apk=$(find "$HOME/.cache/meow-owrt-tc" -type f -path '*/host/bin/apk' | head -n1)
+          if [ -z "$apk" ]; then
+            echo "SDK host apk missing; the toolchain cache predates host/bin extraction" >&2
+            exit 1
+          fi
+          "$apk" --version
+          echo "APK=$apk" >> "$GITHUB_ENV"
 
       - name: UPX (tiny *-upx packages)
         if: matrix.profile == 'tiny'
         run: |
           bash openwrt/install-upx.sh "$HOME/upx"
-          echo "UPX=$HOME/upx/upx" >> "$GITHUB_ENV"
+          echo "UPX_BIN=$HOME/upx/upx" >> "$GITHUB_ENV"
 
       - name: Package
         run: |
@@ -102,9 +109,9 @@ jobs:
           # layout, ~3x smaller file on the overlay. Plain packages stay
           # alongside for debugging.
           if [ "${{ matrix.profile }}" = tiny ]; then
-            "$UPX" -9 -q -o "dist/meow-tiny-upx-${{ matrix.arch }}" "$bin"
+            "$UPX_BIN" -9 -q -o "dist/meow-tiny-upx-${{ matrix.arch }}" "$bin"
             for l in $labels; do
-              MEOW_UPX=1 UPX_BIN="$UPX" bash openwrt-fork/ci/package.sh "$bin" tiny "$l" "$v" dist
+              MEOW_UPX=1 UPX_BIN="$UPX_BIN" bash openwrt-fork/ci/package.sh "$bin" tiny "$l" "$v" dist
             done
           fi
           ls -la dist
