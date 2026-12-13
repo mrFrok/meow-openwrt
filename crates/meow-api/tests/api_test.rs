@@ -28,6 +28,36 @@ async fn process_globals_lane() -> tokio::sync::MutexGuard<'static, ()> {
     PROCESS_GLOBALS_LANE.lock().await
 }
 
+fn install_capture_fallback() {
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::Interest;
+    use tracing::{Event, Metadata, Subscriber};
+
+    struct Fallback;
+
+    impl Subscriber for Fallback {
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+            Interest::sometimes()
+        }
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, _: &Event<'_>) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(Fallback);
+    });
+}
+
 fn test_log_tx() -> broadcast::Sender<meow_api::log_stream::LogMessage> {
     broadcast::channel(16).0
 }
@@ -723,6 +753,7 @@ fn put_configs_vless_mimic_equivalence_and_restart_warning() {
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
         .finish();
+    install_capture_fallback();
     tracing::subscriber::with_default(subscriber, || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -8770,28 +8801,32 @@ async fn put_configs_group_cycle_rejected() {
     );
 }
 
-/// A port bindable over BOTH UDP and TCP — what `DnsServer::bind` needs.
+/// Reserve UDP on a port also bindable over TCP, as `DnsServer::bind` needs.
 /// Windows can exclude a port per protocol (Hyper-V/WINNAT), so either
 /// protocol's allocator can walk into the other's exclusion band;
 /// alternate which one picks the :0 port so both allocators sample
 /// independent counter positions.
-fn dual_proto_port() -> u16 {
+fn bind_udp_on_dual_proto_port() -> std::net::UdpSocket {
     for attempt in 0..16u32 {
         if attempt % 2 == 0 {
             let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let candidate = sock.local_addr().unwrap().port();
-            if std::net::UdpSocket::bind(("127.0.0.1", candidate)).is_ok() {
-                return candidate;
+            if let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", candidate)) {
+                return udp;
             }
         } else {
             let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let candidate = sock.local_addr().unwrap().port();
             if std::net::TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
-                return candidate;
+                return sock;
             }
         }
     }
     panic!("no port bindable over both UDP and TCP after 16 alternating attempts");
+}
+
+fn dual_proto_port() -> u16 {
+    bind_udp_on_dual_proto_port().local_addr().unwrap().port()
 }
 
 /// Issue #514 review: a `dns.listen` change whose new socket FAILS to bind
@@ -8835,8 +8870,9 @@ async fn put_configs_dns_rebind_failure_keeps_old_listener() {
     );
 
     let prior_resolver = state.tunnel.resolver();
-    // Occupy a second port so the next PUT's bind fails with EADDRINUSE.
-    let blocker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    // Keep UDP occupied for the failed PUT, but check TCP too so the retry
+    // can bind both protocols once we drop the blocker.
+    let blocker = bind_udp_on_dual_proto_port();
     let port_b = blocker.local_addr().unwrap().port();
     let yaml_b = format!(
         "mode: rule\ndns:\n  enable: true\n  listen: 127.0.0.1:{port_b}\n  nameserver:\n    - 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
@@ -11190,6 +11226,107 @@ async fn patch_configs_rejects_malformed_keepalive_values() {
     meow_common::set_outbound_tcp_keepalive(meow_common::OutboundTcpKeepalive::default());
 }
 
+/// A forced DNS rebuild failure can leave the document describing
+/// redir-host while the running listener still routes both fake-IP pools.
+/// Neither PATCH nor a PUT reusing the same DNS inputs may tear it down.
+#[tokio::test]
+async fn patch_configs_tun_exclusions_check_retained_resolver() {
+    let _globals_lane = process_globals_lane().await;
+    let mut raw = test_raw_config();
+    raw.tun = Some(serde_saphyr::from_str("enable: true\nauto-route: fake-ip").unwrap());
+    raw.dns = Some(
+        serde_saphyr::from_str(
+            "enable: true\nenhanced-mode: fake-ip\nfake-ip-range6: fdfe:2::1/64\nnameserver: [127.0.0.1]",
+        )
+        .unwrap(),
+    );
+    let dns =
+        meow_config::parse_dns_from_raw(&raw, None, &Default::default(), None, None, None, None)
+            .await
+            .unwrap();
+    let state = test_state(raw);
+    state
+        .tunnel
+        .set_resolver(Arc::clone(&dns.resolver), dns.enabled);
+    let (handle, stopped) = fake_tun_handle();
+    state.tunnel.set_tun_handle(handle).await;
+    tokio::task::yield_now().await;
+
+    let yaml = "mode: rule
+rules: ['MATCH,DIRECT']
+dns:
+  enable: true
+  enhanced-mode: redir-host
+  nameserver: [sdns://abc]
+tun:
+  enable: true
+  auto-route: fake-ip
+";
+    assert_eq!(
+        put_config_yaml(&state, yaml, true).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        state
+            .raw_config
+            .read()
+            .dns
+            .as_ref()
+            .unwrap()
+            .enhanced_mode
+            .as_deref(),
+        Some("redir-host")
+    );
+    assert!(Arc::ptr_eq(&state.tunnel.resolver(), &dns.resolver));
+    let before = state.raw_config.read().tun.clone();
+    for cidr in ["198.18.1.0/24", "fdfe:2::1/128"] {
+        let patch = serde_json::json!({"tun": {"route-exclude-address": [cidr]}});
+        let response = patch_configs(&state, patch).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "PATCH {cidr}");
+        assert!(body_string(response)
+            .await
+            .contains("route-exclude-address"));
+        let put = format!("{yaml}  route-exclude-address: ['{cidr}']\n");
+        let response = put_config_yaml_response(&state, &put, false).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "PUT {cidr}");
+        assert!(body_string(response)
+            .await
+            .contains("route-exclude-address"));
+        assert!(!stopped.load(Ordering::SeqCst));
+        assert!(state.tunnel.has_tun());
+        assert_eq!(state.raw_config.read().tun, before);
+        assert!(Arc::ptr_eq(&state.tunnel.resolver(), &dns.resolver));
+    }
+}
+
+#[tokio::test]
+async fn patch_configs_tun_checks_exclusions_before_commit() {
+    let _globals_lane = process_globals_lane().await;
+    let mut raw = test_raw_config();
+    raw.dns = Some(
+        serde_saphyr::from_str(
+            "enable: true\nenhanced-mode: fake-ip\nfake-ip-range6: fdfe:2::1/64",
+        )
+        .unwrap(),
+    );
+    raw.tun = Some(serde_saphyr::from_str("enable: false\nauto-route: fake-ip").unwrap());
+    let state = test_state(raw);
+
+    let key = "route-exclude-address";
+    for (cidr, status) in [
+        ("192.0.2.0/24", StatusCode::NO_CONTENT),
+        ("198.18.1.0/24", StatusCode::BAD_REQUEST),
+        ("fdfe:2::1/128", StatusCode::BAD_REQUEST),
+    ] {
+        let resp = patch_configs(&state, serde_json::json!({"tun": {(key): [cidr]}})).await;
+        assert_eq!(resp.status(), status, "{cidr}");
+        assert_eq!(
+            get_configs_json(&state).await["tun"][key],
+            serde_json::json!(["192.0.2.0/24"])
+        );
+    }
+}
+
 /// Keys are merged over the committed section: a key the patch omits, or
 /// sends as `null`, keeps its value.
 #[tokio::test]
@@ -13258,6 +13395,7 @@ fn put_configs_warns_on_unknown_keys() {
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
         .finish();
+    install_capture_fallback();
     let status = tracing::subscriber::with_default(subscriber, || {
         let state = test_state_default();
         let payload = base64::engine::general_purpose::STANDARD

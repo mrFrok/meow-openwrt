@@ -31,11 +31,11 @@ ss-v2ray-plugin = ["ss"]
 # meow-openwrt: `type: wireguard` (+ AmneziaWG) on the kernel module; Linux
 # only. The userspace `wireguard` feature above stays upstream's.
 wireguard-kernel = []
-shadow-tls = ["ss", "meow-transport/shadow-tls"]
-restls = ["ss", "meow-transport/restls"]
+shadow-tls = ["ss", "dep:hex", "meow-transport/shadow-tls"]
+restls = ["ss", "dep:hex", "meow-transport/restls"]
 jls = ["ss", "meow-transport/jls"]
-gost-plugin = ["ss", "mux"]
-trojan = []
+gost-plugin = ["ss", "mux", "dep:hex"]
+trojan = ["dep:hex"]
 vless = []
 vmess = ["dep:md-5", "dep:hmac", "dep:aes", "meow-transport/crypto", "dep:crc32fast"]
 vless-vision = ["vless"]
@@ -62,7 +62,7 @@ snell = ["dep:argon2", "meow-transport/crypto", "dep:blake2", "meow-transport/si
 # Opt-in anytls outbound (uses the vendored `meow-anytls` crate, lib name
 # `anytls_rs`). The client's TLS is supplied by meow-transport's BoringSSL
 # TlsLayer through anytls-rs's `TlsConnect` hook, so no second TLS stack.
-anytls = ["dep:meow-anytls"]
+anytls = ["dep:meow-anytls", "dep:hex"]
 # Hysteria2 outbound implemented in-tree on top of quiche (BoringSSL-native
 # QUIC + HTTP/3), so it links no rustls and no second crypto library. On
 # big-endian targets (no BoringSSL) it runs on quinn + rustls instead
@@ -76,6 +76,7 @@ hysteria2 = [
     "dep:tokio-util",
     "dep:quinn",
     "dep:octets",
+    "dep:hex",
     "meow-transport/tls",
     "meow-transport/datagram",
 ]
@@ -141,8 +142,11 @@ meow-dns = { workspace = true }
 meow-transport = { workspace = true, features = ["tls", "ws"] }
 tokio = { workspace = true }
 tokio-util = { workspace = true, optional = true }
+# Fork paths (interface-bound direct sockets, hy2 GSO/GRO) use socket2
+# directly; upstream pruned the dependency from this crate.
+socket2 = { workspace = true }
 yamux = { workspace = true, optional = true }
-h2 = { version = "0.4", optional = true }
+h2 = { workspace = true, optional = true }
 meow-anytls = { workspace = true, optional = true }
 # hysteria2 on big-endian targets (build.rs): quinn + rustls, and `octets`
 # for the auth exchange's QPACK Huffman strings (also used on little-endian).
@@ -165,7 +169,7 @@ blake2 = { workspace = true, optional = true }
 shadowsocks = { workspace = true, optional = true }
 argon2 = { workspace = true, optional = true }
 sha2 = { workspace = true }
-hex = { workspace = true }
+hex = { workspace = true, optional = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
@@ -174,8 +178,7 @@ base64 = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }
 serde_json = { workspace = true }
-socket2 = { workspace = true }
-libc = "0.2"
+libc = { workspace = true }
 smol_str = { workspace = true }
 smallvec = { workspace = true }
 http = { workspace = true }
@@ -191,7 +194,7 @@ ctr = { workspace = true, optional = true }
 # Pinned exactly: `psl` republishes the embedded public-suffix list on a
 # near-daily cadence, so a caret range would auto-resolve to releases only
 # hours old. Bump deliberately.
-psl = { version = "=2.1.232", optional = true }
+psl = { workspace = true, optional = true }
 
 # BoringSSL does not build on big-endian targets (meow-openwrt stage 7).
 [target.'cfg(target_endian = "little")'.dependencies]
@@ -211,8 +214,8 @@ meow-anytls = { workspace = true, features = ["server"] }
 meow-trie = { workspace = true }
 # `reality`: the REALITY leg of `xray_server_docker_integration`.
 meow-transport = { workspace = true, features = ["xhttp", "reality"] }
-rcgen = "0.13"
-http = "1"
+rcgen = { workspace = true }
+http = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 sha2 = { workspace = true }

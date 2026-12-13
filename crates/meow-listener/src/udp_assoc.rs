@@ -19,7 +19,7 @@ use smol_str::SmolStr;
 use tokio::sync::mpsc;
 use tracing::{debug, info};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "listener-vless"))]
 pub(crate) use crate::udp_guard::CONN_QUEUE_BYTES;
 pub(crate) use crate::udp_guard::{ConnGuard, MeterCharge, QueuedPacket};
 
@@ -199,7 +199,7 @@ pub(crate) async fn establish_udp_flow(
     );
     let conn: Arc<dyn ProxyPacketConn> = Arc::from(
         inner
-            .dial_udp(proxy.as_ref(), metadata)
+            .dial_udp_routed(proxy.as_ref(), metadata, &rule_name, &rule_payload)
             .await
             .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
     );
