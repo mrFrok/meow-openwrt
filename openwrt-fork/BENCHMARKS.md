@@ -67,6 +67,27 @@ for all three. tunbench SECS=8, mihomo server (`SRVBIN=/tmp/mihomo-srv`); memory
 
 Speeds are the same across profiles; `full` costs +3.7 MB on flash and ~3 MB anon (logbook/traffic-ledger SQLite).
 
+## 0.31.2 (2026-12-13): merge sizes
+
+Built with the release `build.sh` on the same SDK pins (PGO: `aarch64.profdata`
+only, so lightweight/full are PGO on aarch64 and plain elsewhere). Static
+stripped binaries, decimal MB:
+
+| profile | aarch64 | armv7 | mipsel | mips | 0.31.1 → 0.31.2 (aarch64 / mips) |
+|---|---:|---:|---:|---:|---:|
+| tiny | 7.70 | 8.97 | 10.84 | 10.31 | +0.0% / +0.7% |
+| lightweight | 8.82 | 9.67 | 11.63 | 11.10 | +0.8% / +0.6% |
+| full | 12.58 | 14.53 | 18.13 | 16.16 | +1.0% / +1.3% |
+
+`meow-tiny-upx` (UPX 5.0.2): aarch64 7.70 → 3.69 MB, armv7 8.97 → 3.72,
+mipsel 10.84 → 3.84, mips 10.31 → 3.58. The +0.6–1.5% growth over 0.31.1
+matches the new UDP-flow accounting and SOCKS5/TProxy data-plane code; the
+28-package dependency prune offset most of it.
+
+Host bench and BPI-R4 memory were not re-run for 0.31.2 (the relay, DNS and
+TPROXY changes are covered by the test suite and CI); the 0.31.1 figures
+below remain the last end-to-end measurements.
+
 ## 0.31.1 (2026-12-12): merge sizes, host bench and BPI-R4 memory
 
 Built with the release `build.sh` on the same SDK pins (PGO: only the
