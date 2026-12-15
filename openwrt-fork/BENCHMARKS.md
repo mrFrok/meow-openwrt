@@ -67,6 +67,22 @@ for all three. tunbench SECS=8, mihomo server (`SRVBIN=/tmp/mihomo-srv`); memory
 
 Speeds are the same across profiles; `full` costs +3.7 MB on flash and ~3 MB anon (logbook/traffic-ledger SQLite).
 
+## 0.31.3 (2026-12-15): merge sizes
+
+Incremental rebuild with the release `build.sh` on the same SDK pins and PGO
+layout (aarch64 only). Static stripped binaries, decimal MB:
+
+| profile | aarch64 | armv7 | mipsel | mips | 0.31.2 → 0.31.3 (aarch64 / mips) |
+|---|---:|---:|---:|---:|---:|
+| tiny | 7.77 | 9.00 | 10.84 | 10.37 | +0.9% / +0.6% |
+| lightweight | 8.82 | 9.71 | 11.69 | 11.16 | +0.0% / +0.6% |
+| full | 12.58 | 14.57 | 18.20 | 16.22 | +0.0% / +0.4% |
+
+`meow-tiny-upx` (UPX 5.0.2): aarch64 7.77 → 3.71 MB, armv7 9.00 → 3.73,
+mipsel 10.84 → 3.85, mips 10.37 → 3.60. The config-save three-way merge and
+lwIP TUN fixes cost under 1% on tiny and nothing measurable on aarch64
+lightweight/full. Host bench and memory were not rerun (hot paths unchanged).
+
 ## 0.31.2 (2026-12-13): merge sizes
 
 Built with the release `build.sh` on the same SDK pins (PGO: `aarch64.profdata`

@@ -17,15 +17,15 @@ One package per profile. They conflict with each other, so install one.
 
 | Package | What it carries | aarch64 | armv7 | mipsel | mips |
 |---|---|---|---|---|---|
-| `meow-tiny` | Trojan, VLESS (Vision, Reality), Hysteria2, mux, DoH/DoT, mixed, TProxy and TUN inbounds | 7.7 MB | 9.0 MB | 10.8 MB | 10.3 MB |
-| `meow` | tiny plus Shadowsocks, AnyTLS, VMess, ShadowTLS | 8.8 MB | 9.7 MB | 11.6 MB | 11.1 MB |
-| `meow-full` | everything meow-rs ships, logbook and traffic ledger included | 12.6 MB | 14.5 MB | 18.1 MB | 16.2 MB |
+| `meow-tiny` | Trojan, VLESS (Vision, Reality), Hysteria2, mux, DoH/DoT, mixed, TProxy and TUN inbounds | 7.8 MB | 9.0 MB | 10.8 MB | 10.4 MB |
+| `meow` | tiny plus Shadowsocks, AnyTLS, VMess, ShadowTLS | 8.8 MB | 9.7 MB | 11.7 MB | 11.2 MB |
+| `meow-full` | everything meow-rs ships, logbook and traffic ledger included | 12.6 MB | 14.6 MB | 18.2 MB | 16.2 MB |
 | `meow-tiny-upx` | `meow-tiny`, UPX-packed (optional, see below) | 3.7 MB | 3.7 MB | 3.8 MB | 3.6 MB |
 
 The Cortex-A9 builds (`arm_cortex-a9*`) are within 0.1 MB of armv7.
-Sizes are 0.31.2, stripped static binaries (decimal MB). Packages are
+Sizes are 0.31.3, stripped static binaries (decimal MB). Packages are
 installed to the overlay, so the filesystem matters: `meow-tiny` on mips
-takes 10.3 MB raw, 5.0 MB on JFFS2 (zlib) and 7.4 MB on UBIFS (zlib);
+takes 10.4 MB raw, 5.0 MB on JFFS2 (zlib) and 7.4 MB on UBIFS (zlib);
 `meow-tiny-upx` takes 3.6 MB raw, 3.6 MB on JFFS2 and 5.3 MB on UBIFS.
 
 **UPX variant.** `meow-tiny-upx` is the same binary packed with UPX 5.0.2:
