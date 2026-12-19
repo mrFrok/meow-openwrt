@@ -20,18 +20,39 @@
 //!    (`<= 2 ms`) rendezvous so parked workers wake and collect their own
 //!    heaps.
 
+use meow_common::atomic::{AtomicU, Uint};
 use meow_tunnel::Statistics;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
 const COUNT_BITS: u32 = 16;
-const COUNT_MASK: u64 = (1 << COUNT_BITS) - 1;
-const EPOCH_MASK: u64 = (1 << (64 - COUNT_BITS)) - 1;
+const COUNT_MASK: Uint = (1 << COUNT_BITS) - 1;
+const EPOCH_MASK: Uint = (1 << (Uint::BITS - COUNT_BITS)) - 1;
 
-static NEXT_RECLAIMER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_RECLAIMER_ID: AtomicU = AtomicU::new(1);
+
+#[cfg(target_has_atomic = "64")]
+fn to_uint(value: u64) -> Uint {
+    value
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+fn to_uint(value: u64) -> Uint {
+    value as Uint
+}
+
+#[cfg(target_has_atomic = "64")]
+fn to_u64(value: Uint) -> u64 {
+    value
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+fn to_u64(value: Uint) -> u64 {
+    u64::from(value)
+}
 
 thread_local! {
     /// `(reclaimer_id, epoch)` last collected on this OS thread. Each Tokio
@@ -149,10 +170,12 @@ impl ScavengerState {
 
 struct ReclaimInner {
     id: u64,
-    /// Upper 48 bits hold the target epoch; lower 16 bits hold the distinct
+    /// Upper bits hold the target epoch; lower 16 bits hold the distinct
     /// worker count collected for that epoch. Packing both into one atomic
     /// prevents a late worker from incrementing a newer epoch's count.
-    epoch_and_count: AtomicU64,
+    /// `meow_common::atomic::AtomicU` is 32-bit on MIPS32 (epoch wraps at
+    /// 65535 sweeps; count still covers 65535 workers).
+    epoch_and_count: AtomicU,
     /// Coordinates the brief rendezvous that keeps already-collected probe
     /// tasks occupying their workers long enough for Tokio to unpark every
     /// sleeping sibling worker (bounded by `HOLD_TIMEOUT` so it can never block
@@ -165,13 +188,13 @@ struct ReclaimInner {
 
 impl ReclaimInner {
     fn target_epoch(&self) -> u64 {
-        self.epoch_and_count.load(Ordering::Relaxed) >> COUNT_BITS
+        to_u64(self.epoch_and_count.load(Ordering::Relaxed) >> COUNT_BITS)
     }
 
     fn collected_for(&self, target: u64) -> usize {
         let packed = self.epoch_and_count.load(Ordering::Acquire);
-        if (packed >> COUNT_BITS) == target {
-            (packed & COUNT_MASK) as usize
+        if to_u64(packed >> COUNT_BITS) == target {
+            usize::try_from(to_u64(packed & COUNT_MASK)).unwrap_or(usize::MAX)
         } else {
             0
         }
@@ -180,21 +203,23 @@ impl ReclaimInner {
     fn increment_collected(&self, target: u64) -> usize {
         let mut cur = self.epoch_and_count.load(Ordering::Relaxed);
         loop {
-            if (cur >> COUNT_BITS) != target {
+            if to_u64(cur >> COUNT_BITS) != target {
                 return 0;
             }
             let count = cur & COUNT_MASK;
             if count == COUNT_MASK {
-                return count as usize;
+                return usize::try_from(to_u64(count)).unwrap_or(usize::MAX);
             }
-            let next = (target << COUNT_BITS) | (count + 1);
+            let next = (to_uint(target) << COUNT_BITS) | (count + 1);
             match self.epoch_and_count.compare_exchange_weak(
                 cur,
                 next,
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return (count + 1) as usize,
+                Ok(_) => {
+                    return usize::try_from(to_u64(count + 1)).unwrap_or(usize::MAX);
+                }
                 Err(actual) => cur = actual,
             }
         }
@@ -286,11 +311,11 @@ impl Drop for ScavengerGuard {
 
 impl MemoryReclaimer {
     pub fn new(on_worker: fn(), after_workers: Option<fn()>) -> Self {
-        let id = NEXT_RECLAIMER_ID.fetch_add(1, Ordering::Relaxed);
+        let id = to_u64(NEXT_RECLAIMER_ID.fetch_add(1, Ordering::Relaxed));
         Self {
             inner: Arc::new(ReclaimInner {
                 id,
-                epoch_and_count: AtomicU64::new(0),
+                epoch_and_count: AtomicU::new(0),
                 rendezvous_lock: Mutex::new(()),
                 rendezvous_cv: Condvar::new(),
                 on_worker,
@@ -328,6 +353,7 @@ impl MemoryReclaimer {
         self.inner
             .epoch_and_count
             .store(target << COUNT_BITS, Ordering::Release);
+        let target = to_u64(target);
         self.inner.notify_rendezvous();
 
         const MAX_WAVES: usize = 2;
