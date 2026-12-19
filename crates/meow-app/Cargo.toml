@@ -22,7 +22,7 @@ default = ["full"]
 # no-op kept for existing `--features boring-tls` invocations.
 boring-tls = []
 # Auto-download a third-party dashboard from `external-ui-url` (issue #223).
-# Off by default — adds the `zip` dependency (ADR-0007 binary-size caps).
+# In `full`; excluded from `minimal` (ADR-0007 binary-size caps).
 # Force-disabled at compile time on iOS/Android even if enabled.
 external-ui-download = ["meow-config/external-ui-download"]
 # Persistent logbook (ADR-0014): bundles SQLite. In `full`; excluded from
@@ -35,8 +35,9 @@ traffic-ledger = ["meow-common/traffic-ledger"]
 # Heap profiling via dhat crate — swaps global allocator; never enable in production.
 dhat-heap = ["dhat"]
 # mimalloc global allocator — opt-in on every target. meow-openwrt: upstream
-# forces it on musl; here it stays a choice (a memory/CPU trade-off measured
-# in openwrt-fork/PLAN.md). Mutually exclusive with dhat-heap by cfg in main.rs.
+# forces it on musl/gnu Linux; here it stays a choice (a memory/CPU trade-off
+# measured in openwrt-fork/PLAN.md: 34-50 MB idle RSS vs musl's ~5 MB).
+# Mutually exclusive with dhat-heap by cfg in main.rs.
 alloc-mimalloc = ["dep:mimalloc"]
 # The fork's earlier name for the same feature (ci/build.sh EXTRA_FEATURES).
 mimalloc = ["alloc-mimalloc"]
@@ -221,19 +222,17 @@ dhat = { workspace = true, optional = true }
 same-file = { workspace = true }
 
 # mimalloc semantics (see main.rs for the matching code gate): opt-in via
-# --features alloc-mimalloc on linux/android.
+# --features alloc-mimalloc on linux/android. `no_thp` disables MADV_HUGEPAGE
+# so 2 MiB transparent huge pages do not pin sparse live objects (#1156, #1171).
 # v2 line pinned deliberately: libmimalloc-sys 0.1.49+ vendors mimalloc v3,
 # whose 3.3.x has a multi-threaded heap-corruption SIGSEGV upstream
-# (microsoft/mimalloc#1287) — wrong gamble for a long-running tokio daemon.
-# The v2 feature selects the vendored v2 source; a sys crate that drops the
-# flag fails to resolve loudly rather than silently shipping v3, while the
-# Cargo.lock pin on libmimalloc-sys is the actual version guarantee.
+# (microsoft/mimalloc#1287).
 # No `override` feature: on musl static links it collides with musl's own
 # malloc symbol (microsoft/mimalloc#243); C deps like BoringSSL keep musl
 # malloc, only the Rust heap moves to mimalloc.
 # meow-openwrt: optional on musl as well (see the `alloc-mimalloc` feature).
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-mimalloc = { version = "0.1", optional = true, features = ["v2"] }
+mimalloc = { version = "0.1", optional = true, features = ["v2", "no_thp"] }
 
 [target.'cfg(windows)'.dependencies]
 tracing-appender = "0.2.5"
