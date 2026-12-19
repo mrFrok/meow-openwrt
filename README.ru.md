@@ -17,15 +17,15 @@ meow-openwrt — неофициальный форк [meow-rs](https://github.co
 
 | Пакет | Что внутри | aarch64 | armv7 | mipsel | mips |
 |---|---|---|---|---|---|
-| `meow-tiny` | Trojan, VLESS (Vision, Reality), Hysteria2, mux, DoH/DoT, входы mixed, TProxy и TUN | 7,8 МБ | 9,0 МБ | 10,8 МБ | 10,4 МБ |
-| `meow` | tiny плюс Shadowsocks, AnyTLS, VMess, ShadowTLS | 8,8 МБ | 9,7 МБ | 11,7 МБ | 11,2 МБ |
-| `meow-full` | всё, что есть в meow-rs, вместе с logbook и traffic ledger | 12,6 МБ | 14,6 МБ | 18,2 МБ | 16,2 МБ |
-| `meow-tiny-upx` | `meow-tiny`, сжатый UPX (опционально, см. ниже) | 3,7 МБ | 3,7 МБ | 3,8 МБ | 3,6 МБ |
+| `meow-tiny` | Trojan, VLESS (Vision, Reality), Hysteria2, mux, DoH/DoT, входы mixed, TProxy и TUN | 7,8 МБ | 9,2 МБ | 11,0 МБ | 10,5 МБ |
+| `meow` | tiny плюс Shadowsocks, AnyTLS, VMess, ShadowTLS | 9,0 МБ | 9,9 МБ | 11,9 МБ | 11,3 МБ |
+| `meow-full` | всё, что есть в meow-rs, вместе с logbook и traffic ledger | 12,7 МБ | 14,7 МБ | 18,4 МБ | 16,5 МБ |
+| `meow-tiny-upx` | `meow-tiny`, сжатый UPX (опционально, см. ниже) | 3,8 МБ | 3,8 МБ | 3,9 МБ | 3,6 МБ |
 
 Сборки для Cortex-A9 (`arm_cortex-a9*`) отличаются от armv7 меньше чем на
-0,1 МБ. Размеры — 0.31.3, статический бинарник после strip (десятичные МБ).
+0,1 МБ. Размеры — 0.32.0, статический бинарник после strip (десятичные МБ).
 Пакет ставится в overlay, поэтому важен тип ФС: `meow-tiny` на mips занимает
-10,4 МБ «как есть», 5,0 МБ на JFFS2 (zlib) и 7,4 МБ на UBIFS (zlib);
+10,5 МБ «как есть», 5,0 МБ на JFFS2 (zlib) и 7,4 МБ на UBIFS (zlib);
 `meow-tiny-upx` — 3,6 МБ везде (5,3 МБ на UBIFS).
 
 **Вариант UPX.** `meow-tiny-upx` — тот же бинарник, упакованный UPX 5.0.2:

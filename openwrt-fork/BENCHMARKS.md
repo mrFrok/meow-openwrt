@@ -67,6 +67,28 @@ for all three. tunbench SECS=8, mihomo server (`SRVBIN=/tmp/mihomo-srv`); memory
 
 Speeds are the same across profiles; `full` costs +3.7 MB on flash and ~3 MB anon (logbook/traffic-ledger SQLite).
 
+## 0.32.0 (2026-12-19): merge sizes
+
+Incremental rebuild with the release `build.sh` on the same SDK pins and PGO
+layout (aarch64 only). Static stripped binaries, decimal MB:
+
+| profile | aarch64 | armv7 | mipsel | mips | 0.31.3 → 0.32.0 (aarch64 / mips) |
+|---|---:|---:|---:|---:|---:|
+| tiny | 7.83 | 9.17 | 11.04 | 10.51 | +0.8% / +1.3% |
+| lightweight | 8.95 | 9.88 | 11.89 | 11.29 | +1.5% / +1.2% |
+| full | 12.71 | 14.71 | 18.39 | 16.48 | +1.0% / +1.6% |
+
+`meow-tiny-upx` (UPX 5.0.2): aarch64 7.83 → 3.75 MB, armv7 9.17 → 3.78,
+mipsel 11.04 → 3.90, mips 10.51 → 3.65. The upstream 0.32 data-plane work
+(lock-free relay split, bulk TLS/SS/AnyTLS paths) and the inline
+proxy-provider / API changes cost 0.8–1.6% across profiles.
+
+`mimalloc` stays opt-in in the fork: `aarch64/tiny` with
+`EXTRA_FEATURES=alloc-mimalloc` is 7 911 376 vs 7 831 992 bytes (+1.0%); in a
+qemu-aarch64 idle check its `RssAnon` was 46 052 KB vs 27 364 KB for musl
+(+18.3 MiB; qemu overhead included in both), and with the `low_memory` env
+preset 39 556 KB (+11.9 MiB). Host bench and BPI-R4 memory were not rerun.
+
 ## 0.31.3 (2026-12-15): merge sizes
 
 Incremental rebuild with the release `build.sh` on the same SDK pins and PGO

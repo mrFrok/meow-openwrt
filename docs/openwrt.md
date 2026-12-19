@@ -126,6 +126,13 @@ crashes.
 
 ## Low-memory routers
 
+> **meow-openwrt:** the router profiles are built **without** `mimalloc`
+> (`alloc-mimalloc` is opt-in) because on 64–128 MiB routers it measured
+> ~18 MiB higher idle `RssAnon` than musl malloc in our aarch64/tiny check.
+> The `low_memory` preset and the `MIMALLOC_*` env knobs below therefore only
+> affect a build made with `EXTRA_FEATURES=alloc-mimalloc`; `TOKIO_WORKER_THREADS`
+> works in every build.
+
 The static musl binaries use `mimalloc` v2 (`no_thp`) for the Rust heap so
 periodic churn (health probes, provider refreshes) does not ratchet memory
 upward over long uptimes (issues #911, #912). Transparent huge pages are
