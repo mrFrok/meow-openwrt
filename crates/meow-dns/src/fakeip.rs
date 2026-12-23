@@ -303,13 +303,17 @@ impl FileStore {
             .iter()
             .map(|(h, ip)| (*ip, SmolStr::from(h.as_str())))
             .collect();
-        let mut ordered: Vec<(String, IpAddr)> = snapshot
-            .entries
-            .iter()
-            .map(|(h, ip)| (h.clone(), *ip))
-            .collect();
-        ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let order: VecDeque<(String, IpAddr)> = ordered.into_iter().collect();
+        let order: VecDeque<(String, IpAddr)> = if cap.is_some() {
+            let mut ordered: Vec<(String, IpAddr)> = snapshot
+                .entries
+                .iter()
+                .map(|(h, ip)| (h.clone(), *ip))
+                .collect();
+            ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            ordered.into_iter().collect()
+        } else {
+            VecDeque::new()
+        };
 
         let state = Arc::new(Mutex::new(snapshot));
         let dirty = Arc::new(AtomicBool::new(truncated));
@@ -505,13 +509,22 @@ impl Store for FileStore {
     }
     fn put(&self, host: &str, ip: IpAddr) {
         self.reverse.lock().insert(ip, SmolStr::from(host));
-        let evicted = {
+        let (evicted, stale_reverse) = {
             let mut order = self.order.lock();
             let mut s = self.state.lock();
-            s.entries.insert(host.to_string(), ip);
-            let mut evicted = Vec::new();
+            let previous = s.entries.insert(host.to_string(), ip);
+            let mut stale_reverse = None;
             if let Some(cap) = self.cap {
-                order.push_back((host.to_string(), ip));
+                match previous {
+                    Some(old_ip) if old_ip != ip => {
+                        order.retain(|(h, mapped)| !(h == host && *mapped == old_ip));
+                        order.push_back((host.to_string(), ip));
+                        stale_reverse = Some(old_ip);
+                    }
+                    Some(_) => {}
+                    None => order.push_back((host.to_string(), ip)),
+                }
+                let mut evicted = Vec::new();
                 while s.entries.len() > cap {
                     let Some((old_host, old_ip)) = order.pop_front() else {
                         break;
@@ -521,15 +534,26 @@ impl Store for FileStore {
                         evicted.push((old_host, old_ip));
                     }
                 }
+                (evicted, stale_reverse)
+            } else {
+                (Vec::new(), stale_reverse)
             }
-            evicted
         };
-        if !evicted.is_empty() {
+        if !evicted.is_empty() || stale_reverse.is_some() {
             let mut reverse = self.reverse.lock();
             for (old_host, old_ip) in evicted {
                 if reverse
                     .get(&old_ip)
                     .is_some_and(|mapped| mapped.as_str() == old_host)
+                {
+                    reverse.remove(&old_ip);
+                }
+            }
+            if let Some(old_ip) = stale_reverse {
+                if old_ip != ip
+                    && reverse
+                        .get(&old_ip)
+                        .is_some_and(|mapped| mapped.as_str() == host)
                 {
                     reverse.remove(&old_ip);
                 }
@@ -540,19 +564,23 @@ impl Store for FileStore {
     fn del_by_ip(&self, ip: IpAddr) {
         let host = self.reverse.lock().remove(&ip);
         if let Some(host) = host {
-            let mut s = self.state.lock();
-            // Compare-and-delete — see `MemoryStore::del_by_ip`. Only mark
-            // dirty when `entries` (the persisted map) actually changes —
-            // `reverse` is a non-persisted in-memory rebuild aid, so a stale
-            // hit there must not trigger a debounced rewrite of an
-            // unchanged snapshot.
-            let removed = if s.entries.get(host.as_str()) == Some(&ip) {
-                s.entries.remove(host.as_str());
-                true
-            } else {
-                false
+            let removed = {
+                let mut order = self.order.lock();
+                let mut s = self.state.lock();
+                // Compare-and-delete — see `MemoryStore::del_by_ip`. Only mark
+                // dirty when `entries` (the persisted map) actually changes —
+                // `reverse` is a non-persisted in-memory rebuild aid, so a stale
+                // hit there must not trigger a debounced rewrite of an
+                // unchanged snapshot.
+                let removed = if s.entries.get(host.as_str()) == Some(&ip) {
+                    s.entries.remove(host.as_str());
+                    order.retain(|(h, mapped)| !(h == host.as_str() && *mapped == ip));
+                    true
+                } else {
+                    false
+                };
+                removed
             };
-            drop(s);
             if removed {
                 self.mark_dirty();
             }
@@ -1178,6 +1206,31 @@ mod tests {
         let empty = FileStore::open_capped(&path, 1).unwrap();
         assert!(empty.state.lock().entries.is_empty());
         drop(empty);
+        // Pool-wrap pattern: every allocation deletes one mapping then adds
+        // one, so the entry count never exceeds the cap. The FIFO order
+        // must stay bounded too and host remaps must not leak reverse/order
+        // entries.
+        let bounded = FileStore::open_capped(&path, 3).unwrap();
+        for n in 0..200u16 {
+            let old_ip = IpAddr::V4(Ipv4Addr::new(10, 1, (n >> 8) as u8, n as u8));
+            if n >= 4 {
+                bounded.del_by_ip(old_ip);
+            }
+            let new_ip = IpAddr::V4(Ipv4Addr::new(10, 2, (n >> 8) as u8, n as u8));
+            bounded.put(&format!("h{}.example", n % 6), new_ip);
+            assert!(bounded.order.lock().len() <= 3, "order leaked at {n}");
+            assert!(bounded.state.lock().entries.len() <= 3);
+        }
+        bounded.put("h0.example", IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1)));
+        assert_eq!(
+            bounded.order.lock().len(),
+            bounded.state.lock().entries.len()
+        );
+        assert_eq!(
+            bounded.get_by_host("h0.example"),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1)))
+        );
+        drop(bounded);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir_all(&tmp);
     }
