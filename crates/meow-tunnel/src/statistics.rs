@@ -19,7 +19,7 @@
 use crate::app_lookup;
 use crate::udp::NatBinding;
 use dashmap::DashMap;
-use meow_common::atomic::{AtomicI, Int};
+use meow_common::atomic::{AtomicU, Uint};
 use meow_common::conn_notes::ConnNotes;
 pub use meow_common::traffic::ProxyTraffic;
 use meow_common::traffic::ProxyTrafficSource;
@@ -73,8 +73,8 @@ impl Default for RuleMatchCounters {
 /// (ADR-0008 §3 scopes the zero-alloc rule to per-iteration counts).
 #[derive(Debug, Default)]
 pub struct ConnCounters {
-    pub upload: AtomicI,
-    pub download: AtomicI,
+    pub upload: AtomicU,
+    pub download: AtomicU,
     // Stored in the existing Arc so cancellation adds no setup allocation.
     closed: AtomicBool,
     close_notify: tokio::sync::Notify,
@@ -109,8 +109,8 @@ struct LedgerTag {
     owed: AtomicBool,
     /// The [`traffic_ledger::epoch`] the flow last settled under.
     epoch: AtomicU32,
-    settled_upload: AtomicI,
-    settled_download: AtomicI,
+    settled_upload: AtomicU,
+    settled_download: AtomicU,
 }
 
 /// What [`LedgerTag::new`] cannot settle inline for a flow's app: the
@@ -216,8 +216,8 @@ impl LedgerTag {
             udp,
             owed: AtomicBool::new(!udp),
             epoch: AtomicU32::new(traffic_ledger::epoch()),
-            settled_upload: AtomicI::new(0),
-            settled_download: AtomicI::new(0),
+            settled_upload: AtomicU::new(0),
+            settled_download: AtomicU::new(0),
         };
         Some((tag, lookup))
     }
@@ -226,7 +226,7 @@ impl LedgerTag {
 /// What `count` gained since `settled`, marking it settled, and whether
 /// this is the settle that took its first bytes. Racing settlers each take
 /// a disjoint part; one alone takes the first bytes.
-fn unsettled(count: &AtomicI, settled: &AtomicI) -> (u64, bool) {
+fn unsettled(count: &AtomicU, settled: &AtomicU) -> (u64, bool) {
     let now = count.load(Ordering::Relaxed);
     let before = settled.fetch_max(now, Ordering::Relaxed);
     (
@@ -251,8 +251,8 @@ impl ConnCounters {
         let (ledger, lookup) = LedgerTag::new(metadata, udp, route, policy)
             .map_or((None, None), |(tag, lookup)| (Some(tag), lookup));
         let counters = Arc::new(Self {
-            upload: AtomicI::new(0),
-            download: AtomicI::new(0),
+            upload: AtomicU::new(0),
+            download: AtomicU::new(0),
             closed: AtomicBool::new(false),
             close_notify: tokio::sync::Notify::new(),
             poll_wakers: parking_lot::Mutex::new(None),
@@ -399,11 +399,11 @@ impl ConnCounters {
         }
     }
 
-    pub fn upload_bytes(&self) -> Int {
+    pub fn upload_bytes(&self) -> Uint {
         self.upload.load(Ordering::Relaxed)
     }
 
-    pub fn download_bytes(&self) -> Int {
+    pub fn download_bytes(&self) -> Uint {
         self.download.load(Ordering::Relaxed)
     }
 
@@ -468,10 +468,10 @@ pub struct ConnectionInfo {
 /// and no interleaving can publish an impossible pair (issue #340).
 #[derive(Default, Clone, Copy)]
 struct TrafficSnapshot {
-    upload_rate: Int,
-    download_rate: Int,
-    upload_total: Int,
-    download_total: Int,
+    upload_rate: Uint,
+    download_rate: Uint,
+    upload_total: Uint,
+    download_total: Uint,
 }
 
 pub struct Statistics {
@@ -480,8 +480,8 @@ pub struct Statistics {
     /// sampler derives per-interval rates as deltas of consecutive
     /// observations and never writes these counters, so no relay increment
     /// can land on the wrong side of a `swap(0)`-style reset (issue #357).
-    upload_total: AtomicI,
-    download_total: AtomicI,
+    upload_total: AtomicU,
+    download_total: AtomicU,
     traffic: Mutex<TrafficSnapshot>,
     /// Keyed by `Uuid` (16 B Copy) — formerly `String`, which heap-allocated a
     /// 36-byte hyphenated representation per insert.  REST handlers parse the
@@ -568,8 +568,8 @@ impl Serialize for NotesField {
 impl Statistics {
     pub fn new() -> Self {
         Self {
-            upload_total: AtomicI::new(0),
-            download_total: AtomicI::new(0),
+            upload_total: AtomicU::new(0),
+            download_total: AtomicU::new(0),
             traffic: Mutex::new(TrafficSnapshot::default()),
             connections: DashMap::new(),
             headless_connections: OnceLock::new(),
@@ -595,11 +595,11 @@ impl Statistics {
         Arc::clone(&self.process_policy.lock())
     }
 
-    pub fn add_upload(&self, n: Int) {
+    pub fn add_upload(&self, n: Uint) {
         self.upload_total.fetch_add(n, Ordering::Relaxed);
     }
 
-    pub fn add_download(&self, n: Int) {
+    pub fn add_download(&self, n: Uint) {
         self.download_total.fetch_add(n, Ordering::Relaxed);
     }
 
@@ -607,20 +607,20 @@ impl Statistics {
     /// proxy, the totals), no map lookup.
     /// Callers obtain the `ConnCounters` once at connection setup via
     /// [`Self::connection_counters`] (or `ConnectionGuard::counters`).
-    pub fn record_upload(&self, counters: &ConnCounters, n: Int) {
+    pub fn record_upload(&self, counters: &ConnCounters, n: Uint) {
         counters.upload.fetch_add(n, Ordering::Relaxed);
         self.record_packet_upload(counters.proxy.as_deref(), n);
     }
 
     /// See [`Self::record_upload`].
-    pub fn record_download(&self, counters: &ConnCounters, n: Int) {
+    pub fn record_download(&self, counters: &ConnCounters, n: Uint) {
         counters.download.fetch_add(n, Ordering::Relaxed);
         self.record_packet_download(counters.proxy.as_deref(), n);
     }
 
     /// Count `n` bytes sent through `proxy` by a flow without connection
     /// counters (UDP): the totals and the proxy's, when it has them.
-    pub fn record_packet_upload(&self, proxy: Option<&ProxyTraffic>, n: Int) {
+    pub fn record_packet_upload(&self, proxy: Option<&ProxyTraffic>, n: Uint) {
         if let Some(proxy) = proxy {
             proxy.add_upload(n);
         }
@@ -628,7 +628,7 @@ impl Statistics {
     }
 
     /// See [`Self::record_packet_upload`].
-    pub fn record_packet_download(&self, proxy: Option<&ProxyTraffic>, n: Int) {
+    pub fn record_packet_download(&self, proxy: Option<&ProxyTraffic>, n: Uint) {
         if let Some(proxy) = proxy {
             proxy.add_download(n);
         }
@@ -754,7 +754,7 @@ impl Statistics {
 
     /// Every proxy that carried a flow, with its `(upload, download)` bytes
     /// so far, by name. Live connections count as far as they have got.
-    pub fn proxy_traffic(&self) -> BTreeMap<Arc<str>, (Int, Int)> {
+    pub fn proxy_traffic(&self) -> BTreeMap<Arc<str>, (Uint, Uint)> {
         self.proxy_traffic
             .iter()
             .map(|entry| {
@@ -789,8 +789,8 @@ impl Statistics {
         let mut snap = self.traffic.lock();
         let upload = self.upload_total.load(Ordering::Relaxed);
         let download = self.download_total.load(Ordering::Relaxed);
-        snap.upload_rate = upload - snap.upload_total;
-        snap.download_rate = download - snap.download_total;
+        snap.upload_rate = upload.wrapping_sub(snap.upload_total);
+        snap.download_rate = download.wrapping_sub(snap.download_total);
         snap.upload_total = upload;
         snap.download_total = download;
     }
@@ -798,7 +798,7 @@ impl Statistics {
     /// `(upload_rate, download_rate, upload_total, download_total)` as of the
     /// last `sample_traffic` tick. Totals lag the live counters by up to one
     /// tick, in exchange for being consistent with the rates.
-    pub fn traffic_snapshot(&self) -> (Int, Int, Int, Int) {
+    pub fn traffic_snapshot(&self) -> (Uint, Uint, Uint, Uint) {
         let snap = *self.traffic.lock();
         (
             snap.upload_rate,
@@ -984,7 +984,7 @@ impl Statistics {
     /// hot-path counters. Each counter is a single monotonic atomic — no
     /// lock, no split between sampled and unsampled parts — so the values are
     /// exact and monotonic per direction.
-    pub fn snapshot(&self) -> (Int, Int) {
+    pub fn snapshot(&self) -> (Uint, Uint) {
         (
             self.upload_total.load(Ordering::Relaxed),
             self.download_total.load(Ordering::Relaxed),
@@ -1212,8 +1212,8 @@ mod ledger_tests {
         .unwrap();
         tag.app = OnceLock::new();
         Arc::new(ConnCounters {
-            upload: AtomicI::new(0),
-            download: AtomicI::new(0),
+            upload: AtomicU::new(0),
+            download: AtomicU::new(0),
             closed: AtomicBool::new(true),
             close_notify: tokio::sync::Notify::new(),
             poll_wakers: parking_lot::Mutex::new(None),

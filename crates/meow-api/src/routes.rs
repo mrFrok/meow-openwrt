@@ -1176,12 +1176,8 @@ async fn connections_json(state: &AppState) -> String {
         clippy::unnecessary_cast,
         reason = "no-op on 64-bit; widens i32 on targets without 64-bit atomics"
     )]
-    let upload = up as i64;
-    #[allow(
-        clippy::unnecessary_cast,
-        reason = "no-op on 64-bit; widens i32 on targets without 64-bit atomics"
-    )]
-    let download = down as i64;
+    let upload = i64::try_from(up).unwrap_or(i64::MAX);
+    let download = i64::try_from(down).unwrap_or(i64::MAX);
     serde_json::to_string(&ConnectionsResponse {
         upload_total: upload,
         download_total: download,
@@ -1973,15 +1969,12 @@ struct TrafficResponse {
 
 fn traffic_json(state: &AppState) -> String {
     let (up, down, up_total, down_total) = state.tunnel.statistics().traffic_snapshot();
-    #[allow(
-        clippy::useless_conversion,
-        reason = "identity on 64-bit; widens i32 on targets without 64-bit atomics"
-    )]
+    let clamp = |v: meow_common::atomic::Uint| i64::try_from(v).unwrap_or(i64::MAX);
     serde_json::to_string(&TrafficResponse {
-        up: up.into(),
-        down: down.into(),
-        up_total: up_total.into(),
-        down_total: down_total.into(),
+        up: clamp(up),
+        down: clamp(down),
+        up_total: clamp(up_total),
+        down_total: clamp(down_total),
     })
     .unwrap_or_default()
 }
@@ -2063,15 +2056,15 @@ async fn get_traffic(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StatisticsResponse {
-    upload_total: meow_common::atomic::Int,
-    download_total: meow_common::atomic::Int,
+    upload_total: meow_common::atomic::Uint,
+    download_total: meow_common::atomic::Uint,
     proxies: BTreeMap<Arc<str>, ProxyTotals>,
 }
 
 #[derive(Serialize)]
 struct ProxyTotals {
-    upload: meow_common::atomic::Int,
-    download: meow_common::atomic::Int,
+    upload: meow_common::atomic::Uint,
+    download: meow_common::atomic::Uint,
 }
 
 /// `GET /statistics` (meow extension, no mihomo equivalent): the byte totals

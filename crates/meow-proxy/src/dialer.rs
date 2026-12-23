@@ -20,7 +20,7 @@ use std::task::{Context, Poll};
 use parking_lot::RwLock;
 
 use async_trait::async_trait;
-use meow_common::atomic::Int;
+use meow_common::atomic::Uint;
 use meow_common::conn_note;
 use meow_common::traffic::{ProxyTraffic, ProxyTrafficSource};
 use meow_common::{
@@ -2412,7 +2412,7 @@ impl tokio::io::AsyncRead for CountedHopConn {
         let poll = std::pin::Pin::new(&mut this.conn).poll_read(cx, buf);
         if let std::task::Poll::Ready(Ok(())) = poll {
             this.traffic
-                .add_download((buf.filled().len() - before) as Int);
+                .add_download((buf.filled().len() - before) as Uint);
         }
         poll
     }
@@ -2427,7 +2427,7 @@ impl tokio::io::AsyncWrite for CountedHopConn {
         let this = self.get_mut();
         let poll = std::pin::Pin::new(&mut this.conn).poll_write(cx, buf);
         if let std::task::Poll::Ready(Ok(n)) = poll {
-            this.traffic.add_upload(n as Int);
+            this.traffic.add_upload(n as Uint);
         }
         poll
     }
@@ -2440,7 +2440,7 @@ impl tokio::io::AsyncWrite for CountedHopConn {
         let this = self.get_mut();
         let poll = std::pin::Pin::new(&mut this.conn).poll_write_vectored(cx, bufs);
         if let std::task::Poll::Ready(Ok(n)) = poll {
-            this.traffic.add_upload(n as Int);
+            this.traffic.add_upload(n as Uint);
         }
         poll
     }
@@ -2488,7 +2488,7 @@ impl meow_common::WriteBytes for CountedHopConn {
                 .map_or(0, |b| b.len().saturating_sub(headroom));
             let sent = before.saturating_sub(after);
             if sent > 0 {
-                this.traffic.add_upload(sent as Int);
+                this.traffic.add_upload(sent as Uint);
             }
         }
         poll
@@ -2556,7 +2556,7 @@ impl tokio::io::AsyncRead for CountedHopReadHalf {
         let poll = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
         if let std::task::Poll::Ready(Ok(())) = poll {
             this.traffic
-                .add_download((buf.filled().len() - before) as Int);
+                .add_download((buf.filled().len() - before) as Uint);
         }
         poll
     }
@@ -2592,7 +2592,7 @@ impl tokio::io::AsyncWrite for CountedHopWriteHalf {
         let this = self.get_mut();
         let poll = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
         if let std::task::Poll::Ready(Ok(n)) = poll {
-            this.traffic.add_upload(n as Int);
+            this.traffic.add_upload(n as Uint);
         }
         poll
     }
@@ -2605,7 +2605,7 @@ impl tokio::io::AsyncWrite for CountedHopWriteHalf {
         let this = self.get_mut();
         let poll = std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
         if let std::task::Poll::Ready(Ok(n)) = poll {
-            this.traffic.add_upload(n as Int);
+            this.traffic.add_upload(n as Uint);
         }
         poll
     }
@@ -2653,7 +2653,7 @@ impl meow_common::WriteBytes for CountedHopWriteHalf {
                 .map_or(0, |b| b.len().saturating_sub(headroom));
             let sent = before.saturating_sub(after);
             if sent > 0 {
-                this.traffic.add_upload(sent as Int);
+                this.traffic.add_upload(sent as Uint);
             }
         }
         poll
@@ -2715,7 +2715,7 @@ impl CountedHopPacketConn {
 impl ProxyPacketConn for CountedHopPacketConn {
     async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
         let (n, from) = self.conn.read_packet(buf).await?;
-        self.traffic.add_download(n as Int);
+        self.traffic.add_download(n as Uint);
         Ok((n, from))
     }
 
@@ -2725,13 +2725,13 @@ impl ProxyPacketConn for CountedHopPacketConn {
     ) -> meow_common::Result<(Vec<u8>, SocketAddr)> {
         let (data, from) = self.conn.read_packet_owned(scratch).await?;
         let n = data.len();
-        self.traffic.add_download(n as Int);
+        self.traffic.add_download(n as Uint);
         Ok((data, from))
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> meow_common::Result<usize> {
         let n = self.conn.write_packet(buf, addr).await?;
-        self.traffic.add_upload(n as Int);
+        self.traffic.add_upload(n as Uint);
         Ok(n)
     }
 
@@ -2776,7 +2776,7 @@ impl PollPacketConn for CountedHopPacketConn {
             .expect("poll capability is gated on the inner conn's");
         match fast.poll_read_packet(cx, buf) {
             Poll::Ready(Ok((n, from))) => {
-                self.traffic.add_download(n as Int);
+                self.traffic.add_download(n as Uint);
                 Poll::Ready(Ok((n, from)))
             }
             other => other,
@@ -2795,7 +2795,7 @@ impl PollPacketConn for CountedHopPacketConn {
             .expect("poll capability is gated on the inner conn's");
         match fast.poll_write_packet(cx, buf, addr) {
             Poll::Ready(Ok(n)) => {
-                self.traffic.add_upload(n as Int);
+                self.traffic.add_upload(n as Uint);
                 Poll::Ready(Ok(n))
             }
             other => other,
@@ -5172,7 +5172,7 @@ mod tests {
     impl TestTraffic {
         /// `(upload, download)` counted for `proxy`, `None` when it never
         /// carried a flow.
-        fn of(&self, proxy: &str) -> Option<(Int, Int)> {
+        fn of(&self, proxy: &str) -> Option<(Uint, Uint)> {
             let map = self.0.lock().unwrap();
             map.get(proxy)
                 .map(|t| (t.upload_bytes(), t.download_bytes()))
@@ -5470,13 +5470,13 @@ mod tests {
 
         let mut stream = dialer.dial("ss.example.com", 8443, false).await.unwrap();
         exchange(&mut stream).await;
-        assert_eq!(traffic.of("HK-01"), Some((4, GREETING.len() as Int)));
+        assert_eq!(traffic.of("HK-01"), Some((4, GREETING.len() as Uint)));
         assert_eq!(traffic.of("fast"), None, "a group carries nothing itself");
 
         let addr: SocketAddr = "[2001:db8::1]:8443".parse().unwrap();
         let mut stream = dialer.dial_addr(addr, false).await.unwrap();
         exchange(&mut stream).await;
-        assert_eq!(traffic.of("HK-01"), Some((8, 2 * GREETING.len() as Int)));
+        assert_eq!(traffic.of("HK-01"), Some((8, 2 * GREETING.len() as Uint)));
     }
 
     /// Probes and fetches chained through the front (`internal`) count
@@ -5490,7 +5490,7 @@ mod tests {
 
         let mut stream = dialer.dial("ss.example.com", 8443, true).await.unwrap();
         exchange(&mut stream).await;
-        assert_eq!(traffic.of("HK-01"), Some((4, GREETING.len() as Int)));
+        assert_eq!(traffic.of("HK-01"), Some((4, GREETING.len() as Uint)));
     }
 
     /// A UDP association through the front (chained SS/Snell UDP, kcptun
@@ -5511,7 +5511,7 @@ mod tests {
         let mut buf = [0u8; 64];
         let (n, _) = conn.read_packet(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], GREETING);
-        assert_eq!(traffic.of("HK-01"), Some((5, GREETING.len() as Int)));
+        assert_eq!(traffic.of("HK-01"), Some((5, GREETING.len() as Uint)));
     }
 
     /// Ordinary chained UDP has no MASQUE preparation lease, yet its
@@ -5849,12 +5849,12 @@ mod tests {
         );
         assert_eq!(
             traffic.of("B"),
-            Some((2, n as Int)),
+            Some((2, n as Uint)),
             "B carries exactly the plaintext bytes crossing its association"
         );
         assert_eq!(
             traffic.of("C"),
-            Some((up_cipher as Int, down_cipher as Int)),
+            Some((up_cipher as Uint, down_cipher as Uint)),
             "C carries exactly the ciphertext bytes B delegated to it"
         );
     }
@@ -5941,7 +5941,7 @@ mod tests {
         let mut buf = [0u8; 64];
         let (n, _) = conn.read_packet(&mut buf).await.unwrap();
 
-        assert_eq!(traffic.of("C"), Some((6, n as Int)));
+        assert_eq!(traffic.of("C"), Some((6, n as Uint)));
         for name in [
             "transparent-direct",
             "tail-direct",
@@ -6228,7 +6228,7 @@ mod tests {
         };
         let mut conn = dpa.dial_tcp(&target).await.unwrap();
         exchange(&mut conn).await;
-        assert_eq!(traffic.of("HK-01"), Some((4, GREETING.len() as Int)));
+        assert_eq!(traffic.of("HK-01"), Some((4, GREETING.len() as Uint)));
         assert_eq!(
             traffic.of("daniel"),
             None,

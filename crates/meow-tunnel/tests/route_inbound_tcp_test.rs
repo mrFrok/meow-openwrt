@@ -193,7 +193,7 @@ async fn route_inbound_tcp_prefix_counts_as_upload() {
     // the prefix length (the echo server's response is counted as download).
     let (total_upload, _total_download) = stats.snapshot();
     assert!(
-        total_upload >= prefix.len() as meow_common::atomic::Int,
+        total_upload >= prefix.len() as meow_common::atomic::Uint,
         "upload counter ({total_upload}) should include prefix length ({}), \
          plus any relay upload",
         prefix.len()

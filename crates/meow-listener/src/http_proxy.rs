@@ -372,7 +372,7 @@ async fn handle_http_inner(
                         // by the relay below (mihomo counts it as well).
                         inner
                             .stats
-                            .record_upload(&up, rewritten.len() as meow_common::atomic::Int);
+                            .record_upload(&up, rewritten.len() as meow_common::atomic::Uint);
                         let dn = Arc::clone(_guard.counters());
                         // Relay scratch buffers live on this plain-HTTP path's stack —
                         // zero per-relay heap allocation (ADR-0008). Declared here
@@ -404,12 +404,12 @@ async fn handle_http_inner(
                                 |n| {
                                     inner
                                         .stats
-                                        .record_upload(&up, n as meow_common::atomic::Int);
+                                        .record_upload(&up, n as meow_common::atomic::Uint);
                                 },
                                 |n| {
                                     inner
                                         .stats
-                                        .record_download(&dn, n as meow_common::atomic::Int);
+                                        .record_download(&dn, n as meow_common::atomic::Uint);
                                 },
                             )
                             .with_idle_timeout(inner.tcp_idle_timeout())

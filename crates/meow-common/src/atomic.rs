@@ -1,8 +1,9 @@
 //! Platform-adaptive atomic type aliases.
 //!
 //! On targets with 64-bit atomics (x86_64, i686 Windows, aarch64, etc.)
-//! these resolve to `AtomicU64`/`AtomicI64`. On targets lacking them
-//! (e.g. MIPS32) they fall back to `AtomicU32`/`AtomicI32`.
+//! these resolve to `AtomicU64`/`u64`. On targets lacking them (e.g.
+//! MIPS32) they fall back to `AtomicU32`/`u32`. All aliases are unsigned:
+//! byte counters must never wrap negative at 2 GiB.
 //!
 //! Trade-offs on 32-bit fallback targets:
 //! - Traffic/byte counters wrap at 4 GiB (`u32::MAX`). REST/metrics totals
@@ -17,19 +18,9 @@ pub type AtomicU = std::sync::atomic::AtomicU64;
 pub type AtomicU = std::sync::atomic::AtomicU32;
 
 #[cfg(target_has_atomic = "64")]
-pub type AtomicI = std::sync::atomic::AtomicI64;
-#[cfg(not(target_has_atomic = "64"))]
-pub type AtomicI = std::sync::atomic::AtomicI32;
-
-#[cfg(target_has_atomic = "64")]
 pub type Uint = u64;
 #[cfg(not(target_has_atomic = "64"))]
 pub type Uint = u32;
-
-#[cfg(target_has_atomic = "64")]
-pub type Int = i64;
-#[cfg(not(target_has_atomic = "64"))]
-pub type Int = i32;
 
 /// Atomically increments `counter` and returns the NEW value widened to the
 /// wire's `u64` domain — `None` once the space is exhausted, leaving the
@@ -67,6 +58,15 @@ pub fn checked_increment(counter: &AtomicU) -> Option<u64> {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn byte_counters_are_unsigned() {
+        // A signed 32-bit fallback wrapped negative at 2 GiB on mips32.
+        assert!(Uint::try_from(-1_i32).is_err());
+        let counter = AtomicU::new(0);
+        counter.fetch_add(Uint::MAX / 2 + 1, Ordering::Relaxed);
+        assert!(counter.load(Ordering::Relaxed) > Uint::MAX / 2);
+    }
 
     #[test]
     fn checked_increment_pre_increments() {

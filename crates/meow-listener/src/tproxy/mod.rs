@@ -953,12 +953,12 @@ async fn handle_tproxy_flow(
                             |n| {
                                 inner
                                     .stats
-                                    .record_upload(&up, n as meow_common::atomic::Int);
+                                    .record_upload(&up, n as meow_common::atomic::Uint);
                             },
                             |n| {
                                 inner
                                     .stats
-                                    .record_download(&dn, n as meow_common::atomic::Int);
+                                    .record_download(&dn, n as meow_common::atomic::Uint);
                             },
                         )
                         .with_idle_timeout(inner.tcp_idle_timeout())

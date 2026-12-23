@@ -685,7 +685,7 @@ async fn route_inbound_tcp_scoped<C>(
                         }
                         inner.stats.record_upload(
                             guard.counters(),
-                            prefix.len() as meow_common::atomic::Int,
+                            prefix.len() as meow_common::atomic::Uint,
                         );
                     }
                     let relay_res = match conn {
@@ -700,10 +700,10 @@ async fn route_inbound_tcp_scoped<C>(
                                 &mut buf_up,
                                 &mut buf_dn,
                                 move |n| {
-                                    stats_up.record_upload(&up, n as meow_common::atomic::Int);
+                                    stats_up.record_upload(&up, n as meow_common::atomic::Uint);
                                 },
                                 move |n| {
-                                    stats_dn.record_download(&dn, n as meow_common::atomic::Int);
+                                    stats_dn.record_download(&dn, n as meow_common::atomic::Uint);
                                 },
                                 inner.tcp_idle_timeout(),
                                 pending_remote_flush,
@@ -721,10 +721,10 @@ async fn route_inbound_tcp_scoped<C>(
                                 &mut buf_up,
                                 &mut buf_dn,
                                 move |n| {
-                                    stats_up.record_upload(&up, n as meow_common::atomic::Int);
+                                    stats_up.record_upload(&up, n as meow_common::atomic::Uint);
                                 },
                                 move |n| {
-                                    stats_dn.record_download(&dn, n as meow_common::atomic::Int);
+                                    stats_dn.record_download(&dn, n as meow_common::atomic::Uint);
                                 },
                                 inner.tcp_idle_timeout(),
                                 pending_remote_flush,
@@ -746,14 +746,15 @@ async fn route_inbound_tcp_scoped<C>(
                                 .with_pending_a_to_b_flush(pending_remote_flush)
                                 .with_callbacks(
                                     |n| {
-                                        inner
-                                            .stats
-                                            .record_upload(counters, n as meow_common::atomic::Int);
+                                        inner.stats.record_upload(
+                                            counters,
+                                            n as meow_common::atomic::Uint,
+                                        );
                                     },
                                     |n| {
                                         inner.stats.record_download(
                                             counters,
-                                            n as meow_common::atomic::Int,
+                                            n as meow_common::atomic::Uint,
                                         );
                                     },
                                 )

@@ -1,3 +1,4 @@
+use meow_common::atomic::Uint;
 use meow_common::Metadata;
 use meow_tunnel::Statistics;
 use smallvec::smallvec;
@@ -83,8 +84,8 @@ fn test_traffic_totals_derived_from_rates() {
     // `total_n - total_{n-1} == rate_n` exactly and a snapshot can never show
     // a rate that outruns its total.
     let stats = Statistics::new();
-    let mut expected_total = 0;
-    for chunk in [7i64, 1024, 0, 3] {
+    let mut expected_total: Uint = 0;
+    for chunk in [7 as Uint, 1024, 0, 3] {
         stats.add_upload(chunk);
         stats.sample_traffic();
         expected_total += chunk;
@@ -100,7 +101,7 @@ fn test_traffic_snapshot_invariants_under_concurrency() {
     // published pairs are always mutually consistent — totals monotonic and
     // each tick's total delta equal to that tick's rate.
     const WRITERS: usize = 4;
-    const ADDS_PER_WRITER: i64 = 50_000;
+    const ADDS_PER_WRITER: Uint = 50_000;
 
     let stats = Arc::new(Statistics::new());
     let writers: Vec<_> = (0..WRITERS)
@@ -118,7 +119,7 @@ fn test_traffic_snapshot_invariants_under_concurrency() {
     let sampler = {
         let stats = Arc::clone(&stats);
         std::thread::spawn(move || {
-            let (mut last_up, mut last_down) = (0i64, 0i64);
+            let (mut last_up, mut last_down) = (0 as Uint, 0 as Uint);
             for _ in 0..1000 {
                 stats.sample_traffic();
                 let (up_rate, down_rate, up_total, down_total) = stats.traffic_snapshot();
@@ -142,7 +143,7 @@ fn test_traffic_snapshot_invariants_under_concurrency() {
     // Once everything is quiescent, one more tick drains the remainder and
     // every view agrees on the exact byte counts.
     stats.sample_traffic();
-    let expected_up = WRITERS as i64 * ADDS_PER_WRITER;
+    let expected_up = WRITERS as Uint * ADDS_PER_WRITER;
     let (_, _, up_total, down_total) = stats.traffic_snapshot();
     assert_eq!(up_total, expected_up);
     assert_eq!(down_total, expected_up * 2);

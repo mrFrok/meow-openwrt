@@ -1,7 +1,7 @@
 use crate::statistics::{ConnCounters, Statistics};
 use crate::tunnel::{MatchedRule, ResolvedTarget, TunnelInner, UsingProxy};
 use dashmap::DashMap;
-use meow_common::atomic::{AtomicU, Int};
+use meow_common::atomic::{AtomicU, Uint};
 use meow_common::{
     with_dial_timeout, AdapterType, MeowError, Metadata, ProxyAdapter, ProxyPacketConn,
 };
@@ -155,7 +155,7 @@ impl CountedPacketConn {
 impl ProxyPacketConn for CountedPacketConn {
     async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
         let (n, from) = self.until_closed(self.conn.read_packet(buf)).await?;
-        self.stats.record_download(&self.counters, n as Int);
+        self.stats.record_download(&self.counters, n as Uint);
         Ok((n, from))
     }
 
@@ -165,13 +165,13 @@ impl ProxyPacketConn for CountedPacketConn {
     ) -> meow_common::Result<(Vec<u8>, SocketAddr)> {
         let (data, from) = self.conn.read_packet_owned(scratch).await?;
         let n = data.len();
-        self.stats.record_download(&self.counters, n as Int);
+        self.stats.record_download(&self.counters, n as Uint);
         Ok((data, from))
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> meow_common::Result<usize> {
         let n = self.until_closed(self.conn.write_packet(buf, addr)).await?;
-        self.stats.record_upload(&self.counters, n as Int);
+        self.stats.record_upload(&self.counters, n as Uint);
         Ok(n)
     }
 
@@ -226,7 +226,7 @@ impl meow_common::PollPacketConn for CountedPacketConn {
         match fast.poll_read_packet(cx, buf) {
             std::task::Poll::Ready(res) => {
                 if let Ok((n, _)) = &res {
-                    self.stats.record_download(&self.counters, *n as Int);
+                    self.stats.record_download(&self.counters, *n as Uint);
                 }
                 std::task::Poll::Ready(res)
             }
@@ -258,7 +258,7 @@ impl meow_common::PollPacketConn for CountedPacketConn {
         match fast.poll_write_packet(cx, buf, addr) {
             std::task::Poll::Ready(res) => {
                 if let Ok(n) = &res {
-                    self.stats.record_upload(&self.counters, *n as Int);
+                    self.stats.record_upload(&self.counters, *n as Uint);
                 }
                 std::task::Poll::Ready(res)
             }

@@ -4,7 +4,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use crate::atomic::{AtomicI, Int};
+use crate::atomic::{AtomicU, Uint};
 
 /// Bytes relayed through one proxy since the tunnel started: the TCP
 /// connections whose chain starts at it (`chains[0]`, the leaf that dials),
@@ -13,24 +13,24 @@ use crate::atomic::{AtomicI, Int};
 /// never looks a proxy up per chunk.
 #[derive(Debug, Default)]
 pub struct ProxyTraffic {
-    upload: AtomicI,
-    download: AtomicI,
+    upload: AtomicU,
+    download: AtomicU,
 }
 
 impl ProxyTraffic {
-    pub fn add_upload(&self, n: Int) {
+    pub fn add_upload(&self, n: Uint) {
         self.upload.fetch_add(n, Ordering::Relaxed);
     }
 
-    pub fn add_download(&self, n: Int) {
+    pub fn add_download(&self, n: Uint) {
         self.download.fetch_add(n, Ordering::Relaxed);
     }
 
-    pub fn upload_bytes(&self) -> Int {
+    pub fn upload_bytes(&self) -> Uint {
         self.upload.load(Ordering::Relaxed)
     }
 
-    pub fn download_bytes(&self) -> Int {
+    pub fn download_bytes(&self) -> Uint {
         self.download.load(Ordering::Relaxed)
     }
 }
