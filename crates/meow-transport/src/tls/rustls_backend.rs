@@ -484,7 +484,7 @@ impl RustlsInner {
                 "alpn: protocol id {bad:?} must be 1–255 bytes (RFC 7301 §3.1)"
             )));
         }
-        if config.ech.is_some() {
+        if config.ech.is_some() || config.ech_required {
             return Err(TransportError::Config(
                 "ech-opts: ECH is not supported by this build's TLS backend (rustls, \
                  big-endian target)"
@@ -604,6 +604,11 @@ mod tests {
         let mut c = TlsConfig::new("example.com");
         c.ech = Some(super::super::EchOpts::Config(vec![0]));
         assert!(RustlsInner::validate(&c).is_err());
+        // Required-ECH without a resolved config must fail at construction
+        // rather than sending a plaintext ClientHello.
+        let mut required = TlsConfig::new("example.com");
+        required.ech_required = true;
+        assert!(RustlsInner::validate(&required).is_err());
     }
 
     #[test]
