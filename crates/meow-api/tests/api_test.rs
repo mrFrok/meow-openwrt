@@ -15456,6 +15456,84 @@ rules:
     assert!(after_payload_save.listeners.is_none());
 }
 
+/// mihomo/ClashWrt compatibility: PUT /configs accepts raw YAML in
+/// `payload` (as well as meow-rs's base64 spelling), prefers a non-empty
+/// payload over `path`, and reloads the backing file for
+/// `{"path":"","payload":""}`.
+#[tokio::test]
+async fn put_configs_raw_yaml_payload_and_empty_path_reload() {
+    let _globals_lane = process_globals_lane().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.yaml");
+    let cfg_path_str = cfg_path.to_str().unwrap().to_string();
+    std::fs::write(&cfg_path, "mode: rule\nrules:\n  - MATCH,DIRECT\n").unwrap();
+    let (boot_raw, _) = meow_config::load_raw_config_with_hash(&cfg_path_str)
+        .await
+        .unwrap();
+    let state = test_state_with_backing(boot_raw, Some(cfg_path_str.clone()));
+    let app = create_router(Arc::clone(&state));
+
+    // Raw YAML payload (no base64) commits.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/configs")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"payload": "mode: global\nrules:\n  - MATCH,DIRECT\n"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(state.raw_config.read().mode.as_deref(), Some("global"));
+
+    // Payload wins over a non-empty path (mihomo order).
+    std::fs::write(&cfg_path, "mode: direct\nrules:\n  - MATCH,DIRECT\n").unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/configs")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "path": cfg_path_str,
+                        "payload": "mode: rule\nrules:\n  - MATCH,DIRECT\n"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(state.raw_config.read().mode.as_deref(), Some("rule"));
+
+    // ClashWrt's hot reload sends empty path+payload: reload the backing file.
+    std::fs::write(&cfg_path, "mode: global\nrules:\n  - MATCH,DIRECT\n").unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/configs?force=true")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"path": "", "payload": ""}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(state.raw_config.read().mode.as_deref(), Some("global"));
+}
+
 #[tokio::test]
 async fn inline_proxy_provider_api_and_put_configs_reload() {
     let _globals_lane = process_globals_lane().await;

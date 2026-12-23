@@ -2,8 +2,10 @@ use super::*;
 
 // ── Config reload (M1.G-10) ──────────────────────────────────────────
 // upstream: hub/server.go::patchConfig
-// Class B per ADR-0002: payload must be base64 — a deliberate divergence
-// from upstream, which consistently takes raw YAML bytes in `payload`;
+// `payload` accepts mihomo's raw YAML string and meow-rs's historical
+// base64 encoding; a non-empty payload takes precedence over `path`, and
+// an empty (or absent) path reloads the daemon's backing config file —
+// matching mihomo and ClashWrt's `{"path":"","payload":""}` hot reload.
 // YAML parse errors always return 400 even with force=true; NOT upstream
 // silent broken-config apply.
 
@@ -1066,6 +1068,46 @@ pub(super) fn read_regular_config_file(
         .map_err(|_| "config file is not valid UTF-8".to_string())
 }
 
+/// Decode a `PUT /configs` `payload`: base64 YAML (meow-rs's historical
+/// API) or raw YAML (mihomo's). Raw YAML configs are mappings, so they can
+/// never be valid base64 (the alphabet has no `:`/space/newline); trying
+/// base64 first keeps every existing base64 client working while adding
+/// mihomo compatibility. Size is checked before copying the payload.
+fn parse_config_payload(payload: &str) -> Result<RawConfig, String> {
+    use base64::Engine as _;
+    // Base64 expands 3 bytes to 4; reject an oversized encoded input
+    // before allocating its decode buffer.
+    let max_b64_len = MAX_API_CONFIG_BYTES.saturating_add(2) / 3 * 4;
+    let bytes = if payload.len() as u64 <= max_b64_len {
+        base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .ok()
+    } else {
+        None
+    };
+    let raw_bytes: &[u8] = match bytes {
+        Some(ref decoded) => {
+            if decoded.len() as u64 > MAX_API_CONFIG_BYTES {
+                return Err(format!(
+                    "payload exceeds maximum size of {MAX_API_CONFIG_BYTES} bytes"
+                ));
+            }
+            decoded.as_slice()
+        }
+        None => {
+            if payload.len() as u64 > MAX_API_CONFIG_BYTES {
+                return Err(format!(
+                    "payload exceeds maximum size of {MAX_API_CONFIG_BYTES} bytes"
+                ));
+            }
+            payload.as_bytes()
+        }
+    };
+    let slice = raw_bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw_bytes);
+    let yaml = std::str::from_utf8(slice).map_err(|_| "payload is not valid UTF-8".to_string())?;
+    meow_config::parse_raw_yaml(yaml).map_err(|e| format!("config parse error: {e}"))
+}
+
 /// Reject configs submitted over the REST API that request external SIP003
 /// executables — matching the untrusted-input gate already enforced for
 /// `proxy-providers` and `subscriptions`. Built-in in-process plugins stay
@@ -1101,54 +1143,37 @@ pub(super) async fn put_configs(
     let force = params.get("force").is_some_and(|v| v == "true");
 
     // Read (with containment, O_NONBLOCK, regular-file check, and size cap)
-    // and parse YAML off the async worker threads.
+    // and parse YAML off the async worker threads. Payload-first matches
+    // mihomo; an empty path (with no payload) reloads the backing file.
     let current_config_path = state.config_path.clone();
-    let parsed = match (body.path, body.payload) {
-        (Some(p), _) => {
-            tokio::task::spawn_blocking(move || {
-                let resolved = resolve_api_config_path(&p, current_config_path.as_deref())?;
-                let (yaml, sha256) = read_regular_config_file(&resolved)?;
-                let same_backing = current_config_path
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .and_then(|cur| std::fs::canonicalize(cur).ok())
-                    .is_some_and(|canon_cur| canon_cur == resolved);
-                let raw = meow_config::parse_raw_yaml(&yaml)
-                    .map_err(|e| format!("config parse error: {e}"))?;
-                Ok((raw, same_backing.then_some(sha256)))
-            })
-            .await
+    let requested_path = body
+        .path
+        .filter(|p| !p.is_empty())
+        .or_else(|| current_config_path.clone().filter(|p| !p.is_empty()));
+    let payload = body.payload.filter(|p| !p.is_empty());
+    if payload.is_none() && requested_path.is_none() {
+        return reload_rejected(
+            StatusCode::BAD_REQUEST,
+            "request body must contain 'path' or 'payload'",
+        );
+    }
+    let parsed = tokio::task::spawn_blocking(move || {
+        if let Some(payload) = payload {
+            return parse_config_payload(&payload).map(|raw| (raw, None));
         }
-        (_, Some(b64)) => {
-            tokio::task::spawn_blocking(move || {
-                use base64::engine::general_purpose::STANDARD;
-                use base64::Engine as _;
-                let bytes = STANDARD
-                    .decode(&b64)
-                    .map_err(|_| "payload is not valid base64".to_string())?;
-                if bytes.len() as u64 > MAX_API_CONFIG_BYTES {
-                    return Err(format!(
-                        "payload exceeds maximum size of {MAX_API_CONFIG_BYTES} bytes"
-                    ));
-                }
-                let slice = bytes
-                    .strip_prefix(b"\xEF\xBB\xBF")
-                    .unwrap_or(bytes.as_slice());
-                let yaml = std::str::from_utf8(slice)
-                    .map_err(|_| "payload is not valid UTF-8".to_string())?;
-                let raw = meow_config::parse_raw_yaml(yaml)
-                    .map_err(|e| format!("config parse error: {e}"))?;
-                Ok((raw, None))
-            })
-            .await
-        }
-        _ => {
-            return reload_rejected(
-                StatusCode::BAD_REQUEST,
-                "request body must contain 'path' or 'payload'",
-            )
-        }
-    };
+        let requested = requested_path.expect("checked above");
+        let resolved = resolve_api_config_path(&requested, current_config_path.as_deref())?;
+        let (yaml, sha256) = read_regular_config_file(&resolved)?;
+        let same_backing = current_config_path
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|cur| std::fs::canonicalize(cur).ok())
+            .is_some_and(|canon_cur| canon_cur == resolved);
+        let raw =
+            meow_config::parse_raw_yaml(&yaml).map_err(|e| format!("config parse error: {e}"))?;
+        Ok((raw, same_backing.then_some(sha256)))
+    })
+    .await;
 
     // YAML syntax check — always 400 even with force=true (per spec).
     // `parse_raw_yaml` applies the nesting-depth guard and merge-key
@@ -2320,4 +2345,28 @@ pub(super) fn reload_succeeded(
         .field("groups", groups)
         .field("rules", rules)
         .field("connectionsClosed", dropped)
+}
+
+#[cfg(test)]
+mod payload_tests {
+    use super::*;
+
+    #[test]
+    fn payload_accepts_raw_yaml_and_base64() {
+        let yaml = "mode: global\nrules:\n  - MATCH,DIRECT\n";
+        let raw = parse_config_payload(yaml).expect("raw YAML payload");
+        assert_eq!(
+            raw.rules.as_deref(),
+            Some(&["MATCH,DIRECT".to_string()][..])
+        );
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(yaml);
+        let decoded = parse_config_payload(&encoded).expect("legacy base64 payload");
+        assert_eq!(
+            decoded.rules.as_deref(),
+            Some(&["MATCH,DIRECT".to_string()][..])
+        );
+        assert!(parse_config_payload("mode: [unterminated").is_err());
+        assert!(parse_config_payload("{}").is_ok());
+    }
 }
