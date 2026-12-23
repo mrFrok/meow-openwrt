@@ -414,9 +414,11 @@ impl MemoryReclaimer {
                     return;
                 };
                 let (up, down) = stats.snapshot();
-                let total_bytes = u64::try_from(up)
-                    .unwrap_or(0)
-                    .saturating_add(u64::try_from(down).unwrap_or(0));
+                #[allow(
+                    clippy::useless_conversion,
+                    reason = "identity on 64-bit; u32→u64 widening on mips32"
+                )]
+                let total_bytes = u64::from(up).saturating_add(u64::from(down));
                 let active_conns = stats.active_connection_count();
                 drop(stats);
 
