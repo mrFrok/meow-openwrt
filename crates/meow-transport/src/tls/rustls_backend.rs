@@ -294,7 +294,7 @@ impl ServerCertVerifier for MeowVerifier {
 // ─── client config ────────────────────────────────────────────────────────────
 
 /// The `TlsConfig` fields that shape a shared `ClientConfig`.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ConfigKey {
     skip_cert_verify: bool,
     include_system_roots: bool,
@@ -411,6 +411,10 @@ fn shared_config(
     include_system_roots: bool,
 ) -> Result<Arc<rustls::ClientConfig>> {
     static CACHE: OnceLock<Mutex<HashMap<ConfigKey, Arc<rustls::ClientConfig>>>> = OnceLock::new();
+    /// Bound the client-config cache: each entry clones a root store, and
+    /// provider churn with unique pins/verify names/ALPN must not retain
+    /// configs forever.
+    const CACHE_CAP: usize = 64;
     if !config.additional_roots.is_empty() || config.client_cert.is_some() {
         return Ok(Arc::new(build_config(config, include_system_roots)?));
     }
@@ -436,6 +440,17 @@ fn shared_config(
     let mut map = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() >= CACHE_CAP && !map.contains_key(&key) {
+        if let Some(evict) = map
+            .iter()
+            .find(|(_, v)| Arc::strong_count(v) == 1)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&evict);
+        } else {
+            map.clear();
+        }
+    }
     Ok(Arc::clone(map.entry(key).or_insert(built)))
 }
 

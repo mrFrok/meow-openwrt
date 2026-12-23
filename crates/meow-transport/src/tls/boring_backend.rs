@@ -499,7 +499,7 @@ fn add_native_roots(builder: &mut boring::x509::store::X509StoreBuilder) {
 /// out of the key. The native-root bit is enough because that snapshot is
 /// immutable for the process lifetime; it is **not** enough for arbitrary
 /// `additional_roots` (those bypass the cache).
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ConnectorKey {
     fingerprint: Option<String>,
     curves: Option<String>,
@@ -562,6 +562,10 @@ static VERIFY_OVERRIDE: LazyLock<boring::ex_data::Index<boring::ssl::Ssl, bool>>
 /// every layer with the same key shares one C-level context.
 static CONNECTOR_CACHE: OnceLock<Mutex<HashMap<ConnectorKey, Arc<SharedConnector>>>> =
     OnceLock::new();
+/// Bound the process-wide SSL_CTX cache (provider refresh churn with unique
+/// ALPN/fingerprint/curve combinations would otherwise retain ~160 KB per
+/// distinct shape forever). Active connectors stay alive via their Arc.
+const CONNECTOR_CACHE_CAP: usize = 64;
 
 /// Return a shared [`SharedConnector`] for `config`, building (and caching)
 /// it on first use.
@@ -605,6 +609,20 @@ fn shared_connector(
     // or loses harmlessly.
     let built = Arc::new(BoringInner::build_connector(config, include_system_roots)?);
     let mut map = cache.lock().expect("boring connector cache poisoned");
+    if map.len() >= CONNECTOR_CACHE_CAP && !map.contains_key(&key) {
+        if let Some(evict) = map
+            .iter()
+            .find(|(_, v)| Arc::strong_count(v) == 1)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&evict);
+        } else {
+            // Every cached connector is still held by a live layer; drop
+            // the cache references (active Arcs keep them alive) to bound
+            // this map.
+            map.clear();
+        }
+    }
     Ok(Arc::clone(map.entry(key).or_insert(built)))
 }
 
