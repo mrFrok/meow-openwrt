@@ -181,6 +181,14 @@ struct MeowVerifier {
 }
 
 impl MeowVerifier {
+    /// Verify certificates and handshake signatures unless the caller asked
+    /// to skip verification. A configured pin always takes precedence over
+    /// `skip-cert-verify` (as on the BoringSSL backend), and the handshake
+    /// signature must still be checked when a pin is present.
+    fn skip_verification(&self) -> bool {
+        self.skip && self.pin.is_none()
+    }
+
     fn check_pin(
         &self,
         pin: &[u8; 32],
@@ -223,7 +231,7 @@ impl ServerCertVerifier for MeowVerifier {
         ocsp: &[u8],
         now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        if self.skip {
+        if self.skip_verification() {
             return Ok(ServerCertVerified::assertion());
         }
         let name = self.verify_name.as_ref().unwrap_or(server_name);
@@ -251,7 +259,7 @@ impl ServerCertVerifier for MeowVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        if self.skip {
+        if self.skip_verification() {
             return Ok(HandshakeSignatureValid::assertion());
         }
         self.webpki.verify_tls12_signature(message, cert, dss)
@@ -263,7 +271,7 @@ impl ServerCertVerifier for MeowVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        if self.skip {
+        if self.skip_verification() {
             return Ok(HandshakeSignatureValid::assertion());
         }
         self.webpki.verify_tls13_signature(message, cert, dss)
