@@ -303,7 +303,8 @@ impl Driver {
         self.udp_sessions.clear();
     }
 
-    /// Send FIN for streams the app shut down; forget finished ones.
+    /// Send FIN for streams the app shut down; forget finished ones and
+    /// closed/cancelled UDP associations.
     fn sweep(&mut self) {
         self.streams.retain(|_, s| {
             if !s.fin_sent && s.shutdown.load(Ordering::Acquire) {
@@ -311,6 +312,14 @@ impl Driver {
                 let _ = s.tx.send(StreamMsg::Fin);
             }
             !s.tx.is_closed()
+        });
+        self.udp_sessions.retain(|_, entry| {
+            if entry.tx.is_closed() || entry.close.is_closed() {
+                entry.close.mark_driver_done();
+                false
+            } else {
+                true
+            }
         });
     }
 
@@ -375,7 +384,17 @@ impl Driver {
                         close: close.clone(),
                     },
                 );
-                let _ = reply.send(Ok(UdpRegistration::new(session_id, rx, close)));
+                if reply
+                    .send(Ok(UdpRegistration::new(session_id, rx, close)))
+                    .is_err()
+                {
+                    // The caller was cancelled before taking the
+                    // registration: drop the map entry now (the dropped
+                    // registration closed `close`).
+                    if let Some(entry) = self.udp_sessions.remove(&session_id) {
+                        entry.close.mark_driver_done();
+                    }
+                }
             }
             Cmd::UnregisterUdp { session_id } => {
                 if let Some(entry) = self.udp_sessions.remove(&session_id) {
@@ -402,14 +421,25 @@ impl Driver {
     fn on_datagram(&mut self, d: &[u8]) {
         match proto::decode_udp_message(d) {
             Ok(msg) => {
-                if let Some(entry) = self.udp_sessions.get(&msg.session_id) {
-                    if let Err(TrySendError::Full(_)) = entry.tx.try_send(msg) {
+                let session_id = msg.session_id;
+                let outcome = self
+                    .udp_sessions
+                    .get(&session_id)
+                    .map(|entry| entry.tx.try_send(msg));
+                match outcome {
+                    Some(Ok(())) | None => {}
+                    Some(Err(TrySendError::Full(_))) => {
                         self.udp_dropped += 1;
                         if self.udp_dropped.is_power_of_two() {
                             tracing::info!(
                                 dropped = self.udp_dropped,
                                 "hysteria2: UDP session queue full, datagrams dropped"
                             );
+                        }
+                    }
+                    Some(Err(TrySendError::Closed(_))) => {
+                        if let Some(entry) = self.udp_sessions.remove(&session_id) {
+                            entry.close.mark_driver_done();
                         }
                     }
                 }
@@ -512,7 +542,7 @@ async fn stream_task(
         let _ = send.reset(0u32.into());
     };
 
-    let reader = async {
+    let reader = async move {
         let fail = |connected: &mut Option<oneshot::Sender<Result<()>>>,
                     kind: io::ErrorKind,
                     err: Error| {
@@ -580,7 +610,17 @@ async fn stream_task(
             }
         }
     };
-    tokio::join!(writer, reader);
+    // End the sibling direction when either half finishes: an app drop
+    // must cancel a reader parked on a peer that never closes its stream.
+    let mut reader = tokio::spawn(reader);
+    tokio::pin!(writer);
+    tokio::select! {
+        () = &mut writer => {
+            reader.abort();
+        }
+        _ = &mut reader => {}
+    }
+    let _ = reader.await;
 }
 
 // ─── UDP socket with obfuscation and port hopping ─────────────────────────────
