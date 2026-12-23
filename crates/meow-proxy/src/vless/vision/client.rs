@@ -514,6 +514,8 @@ mod tests {
             header_pending: None,
             header_needs_flush: false,
             header_write_pending: false,
+            header_waiters: smallvec::SmallVec::new(),
+            pending_coalesced: None,
         };
         (VisionConn::new(vless, UUID), server)
     }
@@ -833,6 +835,8 @@ mod tests {
             header_pending: None,
             header_needs_flush: false,
             header_write_pending: false,
+            header_waiters: smallvec::SmallVec::new(),
+            pending_coalesced: None,
         };
         let mut conn = VisionConn::new(vless, UUID);
 
