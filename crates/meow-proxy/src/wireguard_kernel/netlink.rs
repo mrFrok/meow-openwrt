@@ -127,12 +127,9 @@ impl Msg {
         if self.too_large {
             return self;
         }
-        let len = match u16::try_from(4 + data.len()) {
-            Ok(len) => len,
-            Err(_) => {
-                self.too_large = true;
-                return self;
-            }
+        let Ok(len) = u16::try_from(4 + data.len()) else {
+            self.too_large = true;
+            return self;
         };
         let padded = (usize::from(len) + 3) & !3;
         if self.buf.len().saturating_add(padded) > MAX_MSG_BYTES {

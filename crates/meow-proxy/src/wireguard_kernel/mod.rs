@@ -37,11 +37,11 @@ const MARK_RULE_PRIORITY: u32 = 9101;
 pub const WG_MARK: u32 = 0x2025;
 const RT_TABLE_MAIN: u32 = 254;
 
-/// Links meow created and still owns
-/// (name → (ifindex, table, v4, v6, mark)): removed with their rules at
-/// exit by [`cleanup_all`].
-static LIVE: StdMutex<BTreeMap<String, (u32, u32, bool, bool, u32)>> =
-    StdMutex::new(BTreeMap::new());
+/// `(ifindex, table, has_v4, has_v6, mark)` of a live kernel WG link.
+type LiveEntry = (u32, u32, bool, bool, u32);
+/// Links meow created and still owns (name → entry): removed with their
+/// rules at exit by [`cleanup_all`].
+static LIVE: StdMutex<BTreeMap<String, LiveEntry>> = StdMutex::new(BTreeMap::new());
 /// Reference counts for the global `fwmark <mark> lookup main` rule, keyed
 /// by `(mark, ipv6)`: every kernel WireGuard link needs the rule (even a
 /// user-configured nonzero routing-mark), but it may only be removed when
@@ -334,7 +334,7 @@ fn relax_rp_filter(ifname: &str) {
 
 /// Delete every link meow created; for shutdown.
 pub fn cleanup_all() {
-    let links: Vec<(String, (u32, u32, bool, bool, u32))> = LIVE
+    let links: Vec<(String, LiveEntry)> = LIVE
         .lock()
         .map(|l| l.iter().map(|(k, v)| (k.clone(), *v)).collect())
         .unwrap_or_default();
