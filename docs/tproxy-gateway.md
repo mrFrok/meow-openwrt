@@ -4,6 +4,13 @@ Last updated: 2026-06-25. Tracks `meow` 0.15.x.
 Owner: ops. Audience: operators turning a Linux box (router, Raspberry Pi,
 mini-PC) into a LAN gateway that transparently proxies other devices' traffic.
 
+> **meow-openwrt fork note:** the top-level `tproxy-port` and `redir-port`
+> keys follow mihomo semantics — they only create inbounds for firewall rules
+> you manage yourself (no managed firewall is installed). To use the managed
+> output-chain table described below, declare a `listeners:` entry with
+> `type: tproxy` (its default is `firewall: true`). OpenWrt front-ends such as
+> ClashWrt generate the external rules themselves.
+
 This guide builds a **gateway**: a Linux host that other devices on the LAN use
 as their default route, so their traffic is intercepted and routed by meow's
 rules without any per-device proxy configuration.
