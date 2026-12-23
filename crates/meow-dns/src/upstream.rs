@@ -420,9 +420,15 @@ impl NameServerEntry {
         let url_head: &str = if is_encrypted_form && query_proxy.is_none() {
             if let Some(idx) = head.find('#') {
                 let frag = head[idx + 1..].trim();
-                // An IPv6 literal (including a scoped one) contains ':' and
-                // is the default IP SNI, not a dotless proxy name.
-                if !frag.is_empty() && !frag.contains('.') && !frag.contains(':') {
+                // An IPv6 literal (including a scoped one) is the default IP
+                // SNI, not a dotless proxy name; a colon-bearing proxy name
+                // (e.g. `HK:01`) still resolves as a proxy.
+                let bare_ip = frag
+                    .split_once('%')
+                    .map_or(frag, |(ip, _)| ip)
+                    .trim_matches(|c| c == '[' || c == ']');
+                let is_ipv6 = bare_ip.parse::<std::net::Ipv6Addr>().is_ok();
+                if !frag.is_empty() && !frag.contains('.') && !is_ipv6 {
                     fragment_proxy = Some(frag.to_string());
                     &head[..idx]
                 } else {
@@ -1020,6 +1026,13 @@ mod tests {
         };
         assert_eq!(v6.to_string(), "tcp://[2001:db8::1]:53");
         assert_eq!(NameServerUrl::parse(&v6.to_string()).unwrap(), v6);
+    }
+
+    #[test]
+    fn colon_proxy_name_fragment_stays_proxy() {
+        let entry = NameServerEntry::parse("https://dns.google/dns-query#HK:01").unwrap();
+        assert_eq!(entry.proxy.as_deref(), Some("HK:01"));
+        assert!(matches!(entry.url, NameServerUrl::Https { .. }));
     }
 
     #[cfg(feature = "encrypted")]
