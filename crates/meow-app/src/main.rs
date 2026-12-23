@@ -2336,6 +2336,11 @@ async fn run(
     let by = shutdown.wait().await?;
     info!("Shutting down ({by})...");
     ntp_supervisor.shutdown().await;
+    // Persist pending debounced fake-IP mappings before returning: the global
+    // host-resolver hook holds an Arc at this resolver, so the FileStore's
+    // Drop flush would not run before process exit.
+    tunnel.resolver().persist_fake_ip();
+    meow_common::clear_host_resolver();
     meow_common::logbook::engine_stopped(meow_common::logbook::Stop::Requested(by));
     meow_common::traffic_ledger::uninstall();
     drop(controller_file);

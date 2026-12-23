@@ -54,6 +54,10 @@ pub trait Store: Send + Sync {
     fn del_by_ip(&self, ip: IpAddr);
     fn exists(&self, ip: IpAddr) -> bool;
     fn flush(&self);
+    /// Synchronously persist any pending dirty state for a persistent store.
+    /// Called on clean process shutdown before the runtime stops, where a
+    /// static resolver reference can keep the store alive past `Drop`.
+    fn persist_now(&self) {}
     /// Persistence sentinels — used by `Pool::store_state` /
     /// `Pool::restore_state` to survive process restart. No-op for the
     /// in-memory store.
@@ -393,6 +397,16 @@ impl FileStore {
         self.dirty.store(true, Ordering::Release);
         self.notify.notify_one();
     }
+
+    /// Persist dirty state now, serializing with the debounce task's write so
+    /// the last rename always carries the newest snapshot.
+    fn persist_pending(&self) {
+        let _write = self.persist_lock.lock();
+        if self.dirty.swap(false, Ordering::AcqRel) {
+            let snap = serialise(&self.state.lock());
+            persist_to_file(&self.path, &snap);
+        }
+    }
 }
 
 impl Drop for FileStore {
@@ -400,13 +414,7 @@ impl Drop for FileStore {
         // Acquire `persist_lock` before checking/clearing `dirty` so an
         // in-flight background flush finishes before we inspect `dirty` and
         // aborting the task below can never drop an unpersisted snapshot.
-        {
-            let _write = self.persist_lock.lock();
-            if self.dirty.swap(false, Ordering::AcqRel) {
-                let snap = serialise(&self.state.lock());
-                persist_to_file(&self.path, &snap);
-            }
-        }
+        self.persist_pending();
         // Abort the background flush task. It parks forever on
         // `notify.notified()` (nothing signals it after the store drops) and
         // holds `Arc` clones of `state`/`dirty`/`notify`, so without this it
@@ -589,6 +597,9 @@ impl Store for FileStore {
     fn exists(&self, ip: IpAddr) -> bool {
         self.reverse.lock().contains_key(&ip)
     }
+    fn persist_now(&self) {
+        self.persist_pending();
+    }
     fn flush(&self) {
         self.reverse.lock().clear();
         self.order.lock().clear();
@@ -757,6 +768,11 @@ impl Pool {
     /// two persistent pools on *different* files hold different state.
     pub fn store_path(&self) -> Option<&Path> {
         self.store.persistent_path()
+    }
+
+    /// Synchronously flush pending persistent state (no-op for memory stores).
+    pub fn persist_now(&self) {
+        self.store.persist_now();
     }
 
     /// Clear every allocation. Subsequent `lookup` calls start fresh from `first`.
@@ -1580,6 +1596,30 @@ mod tests {
             assert_ne!(other, ip);
             assert_eq!(other, IpAddr::from_str("198.18.0.5").unwrap());
         }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn file_store_persist_now_flushes_while_store_is_alive() {
+        let tmp = tempdir();
+        let path = tmp.join("fakeip-v4.json");
+        let net = IpNet::from_str("198.18.0.0/16").unwrap();
+        let store = Arc::new(FileStore::open(&path).unwrap());
+        let pool = Pool::new(net, store.clone()).unwrap();
+        let ip = pool.lookup("shutdown.test");
+        assert!(
+            !path.exists(),
+            "lookup must only mark dirty, not write synchronously"
+        );
+        pool.persist_now();
+        let snap: PersistedSnapshot = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(snap.entries.get("shutdown.test"), Some(&ip));
+        assert_eq!(snap.offset, Some(ip));
+        // Keeping the store alive mirrors the global resolver hook holding an
+        // Arc past shutdown; Drop must not need to run for the flush to land.
+        drop(pool);
+        assert!(path.exists());
+        drop(store);
         let _ = fs::remove_file(&path);
     }
 

@@ -3210,6 +3210,18 @@ impl Resolver {
         Ok(())
     }
 
+    /// Synchronously persist any pending debounced fake-IP mappings. Called
+    /// on clean shutdown because the global host-resolver hook can keep this
+    /// resolver (and its `FileStore`) alive past normal drop.
+    pub fn persist_fake_ip(&self) {
+        if let Some(p) = &self.fakeip_v4 {
+            p.persist_now();
+        }
+        if let Some(p) = &self.fakeip_v6 {
+            p.persist_now();
+        }
+    }
+
     /// Fake-IP A/AAAA response TTL (used by the UDP DNS server).
     pub fn fake_ip_ttl(&self) -> Duration {
         self.fakeip_ttl
