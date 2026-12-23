@@ -114,8 +114,8 @@ listener-mixed = ["meow-listener/listener-mixed"]
 # firewall; the only transparent-proxy mode available on Windows.
 listener-tun = ["meow-listener/listener-tun", "meow-api/listener-tun"]
 # lwIP memory from libc malloc on demand instead of ~3.2 MB of static
-# pools in .bss (meow-lwip `libc-malloc`). Off in every bundle; for
-# memory-tight Linux devices.
+# pools in .bss (meow-lwip `libc-malloc`). In the OpenWrt router bundles
+# (`tiny`, `lightweight`, `full`, `full-be`); off in `minimal`.
 lwip-libc-malloc = ["meow-listener/lwip-libc-malloc"]
 # The `external-controller-tls` HTTPS endpoint — BoringSSL acceptor,
 # handshake driver and axum's `http2` server (issue #974). In `full`;
@@ -184,6 +184,8 @@ full-be = [
     "traffic-ledger",
     "public-suffix",
     "regex-perf",
+    "lwip-libc-malloc",
+    "log-max-info",
 ]
 
 [[bin]]
