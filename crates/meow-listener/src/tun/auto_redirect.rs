@@ -605,7 +605,16 @@ chain forward {{
 }}
 "
     );
-    let existing = std::fs::read_to_string(FW4_INCLUDE).ok();
+    let existing = match read_existing_include(std::path::Path::new(FW4_INCLUDE)) {
+        Ok(existing) => existing,
+        Err(e) => {
+            warn!(
+                "tun auto-redirect: cannot read {FW4_INCLUDE}: {e}; \
+                 refusing to overwrite it"
+            );
+            return false;
+        }
+    };
     if !fw4_include_writable(existing.as_deref(), &rules) {
         warn!(
             "tun auto-redirect: {FW4_INCLUDE} exists and is not managed by meow; \
@@ -637,6 +646,16 @@ fn fw4_include_legacy(s: &str) -> bool {
 /// generated content, or exact current rules) and may be removed.
 fn fw4_include_managed(s: &str) -> bool {
     s.starts_with(FW4_MARKER) || fw4_include_legacy(s)
+}
+
+/// Read the include if present; only `NotFound` is treated as absent so an
+/// unreadable/non-UTF-8 foreign file is never clobbered.
+fn read_existing_include(path: &std::path::Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Only an absent file, our current generated content, or a file carrying
@@ -695,6 +714,15 @@ mod tests {
         assert!(fw4_include_writable(Some(legacy), &ours));
         assert!(fw4_include_managed(legacy));
         assert!(!fw4_include_managed("chain input {}\n"));
+        // A non-UTF-8 file surfaces as an error (not `None`/absent), so the
+        // caller refuses to overwrite it.
+        let tmp =
+            std::env::temp_dir().join(format!("meow-fw4-include-test-{}.nft", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        assert!(matches!(read_existing_include(&tmp), Ok(None)));
+        std::fs::write(&tmp, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(read_existing_include(&tmp).is_err());
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
