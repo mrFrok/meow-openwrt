@@ -767,8 +767,6 @@ fn run_application_inner(
         // provider fetch on (the deployer's rules exempt it). meow-openwrt:
         // auto-redirect implies its own bypass mark when none is set.
         meow_common::set_routing_mark(meow_config::effective_routing_mark(&raw));
-        // provider fetch on (the deployer's rules exempt it).
-        meow_common::set_routing_mark(raw.routing_mark);
         // External firewall rules may depend on the same exemption as the
         // managed tproxy tables. Hold the pin across build, reload and shutdown.
         #[cfg(target_os = "linux")]
