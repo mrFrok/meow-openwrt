@@ -106,9 +106,9 @@ calls. No real listeners spawned. Use `#[tokio::test]`.
 | A7 | `put_configs_force_true_parse_error_still_400` | `?force=true`, malformed YAML syntax. Assert 400. Assert reload NOT called. <br/> Upstream: `patchConfig` — force flag applied to both parse and semantic errors (force can push a parse-broken config). <br/> NOT 204 — Class B per ADR-0002 §force semantics: we never apply parse-broken config even under force. |
 | A8 | `put_configs_no_auth_returns_401` | No `Authorization` header, `secret` configured. Assert 401. Assert reload NOT called. |
 | A9 | `put_configs_wrong_secret_returns_401` | Wrong Bearer token. Assert 401. |
-| A10 | `put_configs_body_neither_path_nor_payload_returns_400` | `{}` body. Assert 400 with message containing `"path"` and `"payload"`. |
-| A11 | `put_configs_body_both_path_and_payload_uses_path` **[guard-rail]** | Body with both `path` and `payload`. Assert 400 or that exactly one is used (per engineer's implementation choice — document which in PR). Guards against ambiguous-body silent behavior. |
-| A12 | `put_configs_payload_not_valid_base64_returns_400` | `{"payload": "not!!base64%%"}`. Assert 400 with message indicating decode failure. NOT panic. <br/> Upstream: Go `base64.StdEncoding.DecodeString` — returns error. We match but surface it as 400. |
+| A10 | `put_configs_body_neither_path_nor_payload_returns_400` | `{}` body with no backing config path. Assert 400 with message containing `"path"` and `"payload"`; with a backing path, an empty/absent path reloads it instead (current behavior). |
+| A11 | `put_configs_body_both_path_and_payload_uses_payload` **[guard-rail]** | Body with both `path` and `payload`: a non-empty `payload` wins over `path` (matching mihomo). Guards against ambiguous-body silent behavior. |
+| A12 | `put_configs_payload_not_valid_base64_returns_400` | `{"payload": "not!!base64%%"}`. Base64 is tried first and fails, then the raw payload is parsed as YAML and rejected (400 config parse error). NOT panic. <br/> Current raw-payload support supersedes the original decode-error assertion. |
 | A13 | `put_configs_path_nonexistent_file_returns_400` | `{"path": "/tmp/does_not_exist_abc123.yaml"}`. Assert 400 with file-not-found message. NOT 500. NOT panic. |
 | A14 | `put_configs_no_auth_configured_admits_without_token` **[guard-rail]** | `secret` not configured (empty). `PUT /configs` with no auth header. Assert 204 (no auth required). Guards that auth gate is absent when no secret set, matching behavior of all other endpoints. |
 
@@ -170,7 +170,7 @@ controlled connection count.
 | G1 | `payload_standard_base64_alphabet` | YAML encoded with standard alphabet (`+`, `/`, `=` padding). Assert decoded correctly. |
 | G2 | `payload_url_safe_base64_rejected` **[guard-rail]** | YAML encoded with URL-safe alphabet (`-`, `_`). Assert 400 with decode-error message. We use standard alphabet only (matching MetaCubeXD / Yacd). Engineer must NOT silently accept URL-safe. |
 | G3 | `payload_with_line_breaks_rejected` **[guard-rail]** | Base64 string with `\n` line breaks (MIME-style). Assert 400. Standard encoding, no line breaks per spec. |
-| G4 | `payload_empty_base64_returns_400` | `{"payload": ""}`. Assert 400. Empty payload decodes to empty string, not valid YAML config. |
+| G4 | `payload_empty_base64_returns_400` | `{"payload": ""}` with no backing config path. Assert 400; with a backing path the empty payload is treated as absent and reloads that file. |
 
 ---
 
@@ -204,10 +204,9 @@ Add to `.github/workflows/test.yml`:
 
 ## Open questions for engineer
 
-1. **Both `path` and `payload` in body (§A11).** The spec doesn't specify
-   precedence. Recommend: return 400 for ambiguous body to force clients to
-   send exactly one. If the engineer instead picks `path`-first, document it
-   explicitly and update §A11 assertion.
+1. **Both `path` and `payload` in body (§A11).** Resolved: a non-empty
+   `payload` wins over `path`, matching mihomo; see the current-behavior note
+   above.
 2. **Drain timeout configurability.** Spec fixes at 5s, not configurable in M1.
    If engineer wants to make it configurable, it must be a `RawConfig` field
    with a default of 5s — do not hard-code without a named constant.

@@ -47,7 +47,7 @@ on older iptables firmware too.
 OpenWrt 25.12 and newer:
 
 ```sh
-apk add --allow-untrusted ./meow-tiny_0.33.3-1_aarch64_generic.apk
+apk add --allow-untrusted ./meow-tiny-0.33.3-r1_aarch64_generic.apk
 ```
 
 OpenWrt 22.03 to 24.10:

@@ -335,8 +335,8 @@ line breaks. This matches what dashboard tools encode (MetaCubeXD, Yacd).
 - `put_configs_force_parse_error_returns_400` — `?force=true` + malformed YAML
   → 400. Force flag does NOT override YAML parse failures. NOT 204.
 - `put_configs_no_auth_returns_401` — no Bearer token → 401.
-- `put_configs_empty_body_returns_400` — neither path nor payload → 400 with
-  message.
+- `put_configs_empty_body_returns_400` — neither path nor payload and no
+  backing config path → 400 with message (with a backing path it reloads it).
 - `get_configs_returns_current_config` — 200 with JSON; `port` field matches
   configured value.
 

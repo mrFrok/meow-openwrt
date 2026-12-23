@@ -1,8 +1,9 @@
 # OpenWrt packaging
 
-meow-openwrt builds `meow-tiny`, `meow` and `meow-full` from
-`openwrt/package/meow` in `.github/workflows/openwrt.yml` (or manually with
-`openwrt-fork/ci/build.sh` and `openwrt-fork/ci/package.sh`). Those packages
+meow-openwrt builds `meow-tiny`, `meow` and `meow-full` in
+`.github/workflows/openwrt.yml` through `openwrt-fork/ci/build.sh` and
+`openwrt-fork/ci/package.sh`; `openwrt/package/meow` is the equivalent SDK
+Makefile build. Those packages
 install `/usr/bin/meow` only. The `meow/files`, `luci-app-meow` and helper
 scripts here are inherited upstream packaging pieces and are not part of the
 published router packages; see [`../docs/openwrt.md`](../docs/openwrt.md) and

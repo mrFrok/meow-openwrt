@@ -529,10 +529,10 @@ proxies:
 
 | Field / behaviour | Go mihomo | meow-rs |
 |-------------------|-----------|-------------|
-| `amnezia-wg-option` | AmneziaWG obfuscation fields | Hard parse error — Phase-1 is standard WireGuard only (Phase-3 planned). |
-| `dialer-proxy` on the node | Field accepted by the outbound schema | Supported — the endpoint's UDP transport rides the front's UDP association (UDP-capable fronts only; a TCP-only front fails the bind at dial time — closed, never a silent direct egress). |
+| `amnezia-wg-option` | AmneziaWG obfuscation fields | Hard parse error in the userspace client — Phase-1 is standard WireGuard only; the OpenWrt kernel client supports it. |
+| `dialer-proxy` on the node | Field accepted by the outbound schema | Supported in the userspace client — the endpoint's UDP transport rides the front's UDP association (UDP-capable fronts only; a TCP-only front fails the bind at dial time). The OpenWrt kernel client rejects `dialer-proxy` at config parse. |
 | `dns` | Per-node tunnel DNS list | Supported inside the node's smoltcp stack when `remote-dns-resolve: true` (UDP, TCP, DoT, DoH, DoQ/DoH3); rejects `#PROXY`/`?proxy=`, `system`, `rcode://`, unreachable IP upstreams, and hostname upstreams without an IP-literal bootstrap sibling. Warns when set alongside `remote-dns-resolve: false`. |
-| `ip-stack: system` | Kernel WG stack | Warn-once, then runs smoltcp anyway — no kernel WG mode in Phase-1. |
+| `ip-stack: system` | Kernel WG stack | Userspace client warns once and runs smoltcp anyway; the OpenWrt kernel client uses a kernel link. |
 | `mtu` | No bound enforced (default `1408`) | Enforced range 640–9000, default `1420` — the smoltcp inner MTU (`mtu − 64` WG overhead) must stay ≥ 576. |
 | `udp` / `remote-dns-resolve` | Default `false` | Default `true` — UDP relay and destination hostname resolution (`dns` in-tunnel when set, local resolver when `dns` is empty) are on unless disabled. |
 | `type: wireguard` without the feature | n/a | Parse error naming the `wireguard` feature — same contract as `anytls`. |

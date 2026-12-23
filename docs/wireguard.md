@@ -102,7 +102,7 @@ A `proxies:` entry with `type: wireguard` takes these fields:
 | `dns` | string or list of nameservers | `[]` | valid nameserver URLs reachable inside the tunnel | per-node in-tunnel DNS resolvers (UDP, TCP, DoT, DoH, DoQ/DoH3) |
 | `dialer-proxy` | proxy name | none | front must provide a UDP association | the endpoint's UDP transport rides the front hop (e.g. `direct` with routing-mark, `ss`, `socks5`); a UDP-less front fails at dial time |
 | `amnezia-wg-option` | — | — | **hard error** | AmneziaWG is not in this build (Phase-3) |
-| `ip-stack` | `"gvisor"` / `"system"` | none | accepted; `system` warns once, both map to smoltcp | no kernel WG mode in Phase-1 |
+| `ip-stack` | `"gvisor"` / `"system"` | none | accepted; `system` warns once, both map to smoltcp | upstream userspace client only; the OpenWrt kernel client uses a kernel link |
 
 Field notes:
 
@@ -305,7 +305,7 @@ Differences from the userspace client above:
   is a hard parse error in the userspace build (`'amnezia-wg-option' is
   not supported in this build`); the OpenWrt kernel client supports the
   module's AmneziaWG fields (see above).
-- **`dialer-proxy` needs a UDP-capable front** — the WG endpoint's UDP
+- **`dialer-proxy` needs a UDP-capable front (userspace client only)** — the WG endpoint's UDP
   transport rides the front hop's UDP association (`direct` with
   routing-mark, `ss`, `socks5`, a group whose live member supports
   UDP). A TCP-only front (e.g. `trojan`, `vless` without UDP) fails the
@@ -318,11 +318,10 @@ Differences from the userspace client above:
   as any dial. It cannot sit at a later relay hop: it exposes no stream
   transport for `connect_over` to run the next hop's handshake over, so
   the trait default `NotSupported` fires at dial.
-- **`ip-stack` is accepted but always smoltcp.** `gvisor` maps to the
-  built-in smoltcp stack; `system` logs a warn-once and uses smoltcp
-  too — there is no kernel WireGuard mode in Phase-1 (a kernel WG
-  device would be an OS-managed interface outside meow's adapter
-  model).
+- **`ip-stack` is accepted by the userspace client but always uses
+  smoltcp.** `gvisor` maps to the built-in smoltcp stack; `system` logs a
+  warn-once and uses smoltcp too. The separate OpenWrt kernel client
+  configures a real kernel WireGuard link (see above).
 - **One pump task per adapter.** Every flow through a node shares a
   single-actor event loop on the shared runtime (perf-7 moved it off
   the dedicated `std::thread`) — ample for a WARP-class exit, but one
