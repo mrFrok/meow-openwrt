@@ -163,7 +163,9 @@ impl ProxyPacketConn for CountedPacketConn {
         &self,
         scratch: &mut [u8],
     ) -> meow_common::Result<(Vec<u8>, SocketAddr)> {
-        let (data, from) = self.conn.read_packet_owned(scratch).await?;
+        let (data, from) = self
+            .until_closed(self.conn.read_packet_owned(scratch))
+            .await?;
         let n = data.len();
         self.stats.record_download(&self.counters, n as Uint);
         Ok((data, from))
@@ -2466,6 +2468,71 @@ mod tests {
         assert!(matches!(
             err,
             meow_common::MeowError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::ConnectionAborted
+        ));
+    }
+
+    #[tokio::test]
+    async fn counted_read_packet_owned_wakes_on_controller_close() {
+        struct PendingOwned;
+        #[async_trait::async_trait]
+        impl ProxyPacketConn for PendingOwned {
+            async fn read_packet(
+                &self,
+                _buf: &mut [u8],
+            ) -> meow_common::Result<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+            async fn read_packet_owned(
+                &self,
+                _scratch: &mut [u8],
+            ) -> meow_common::Result<(Vec<u8>, SocketAddr)> {
+                std::future::pending().await
+            }
+            async fn write_packet(
+                &self,
+                _buf: &[u8],
+                _addr: &SocketAddr,
+            ) -> meow_common::Result<usize> {
+                std::future::pending().await
+            }
+            fn local_addr(&self) -> meow_common::Result<SocketAddr> {
+                Ok("127.0.0.1:0".parse().unwrap())
+            }
+            fn close(&self) -> meow_common::Result<()> {
+                Ok(())
+            }
+        }
+        let stats = Arc::new(Statistics::new());
+        let meta = Metadata {
+            network: meow_common::Network::Udp,
+            dst_port: 443,
+            host: "example.com".into(),
+            ..Default::default()
+        };
+        let (id, counters) =
+            stats.begin_udp_flow("DIRECT", || None, &meta, ("MATCH", ""), std::iter::empty());
+        let id = id.expect("tracked UDP flow id");
+        let counted: Arc<dyn ProxyPacketConn> = Arc::new(CountedPacketConn::new(
+            Box::new(PendingOwned),
+            Arc::clone(&stats),
+            Some(id),
+            counters,
+        ));
+        let reader = tokio::spawn(async move {
+            let mut scratch = [0u8; 64];
+            counted.read_packet_owned(&mut scratch).await
+        });
+        tokio::task::yield_now().await;
+        stats.close_connection(id);
+        let err = tokio::time::timeout(Duration::from_secs(1), reader)
+            .await
+            .expect("parked read_packet_owned must wake on controller close")
+            .unwrap()
+            .expect_err("closed flow must return ConnectionAborted");
+        assert!(matches!(
+            err,
+            meow_common::MeowError::Io(ref io_err)
+                if io_err.kind() == std::io::ErrorKind::ConnectionAborted
         ));
     }
 
