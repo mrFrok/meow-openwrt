@@ -465,9 +465,29 @@ pub async fn fetch_subscription(
     let bytes = crate::internal_http::fetch(url, download_proxy, &[]).await?;
     let text = String::from_utf8(bytes)
         .map_err(|e| PayloadDefect(anyhow::anyhow!("subscription body is not UTF-8: {e}")))?;
-    parse_subscription_yaml(&text, strict)
-        .map_err(PayloadDefect)
-        .map_err(Into::into)
+    match parse_subscription_yaml(&text, strict) {
+        Ok(data) => Ok(data),
+        Err(yaml_err) => {
+            // Share-link subscriptions (plain or base64, as proxy-providers
+            // already accept) are a valid Clash subscription shape. Only
+            // fall through when the body really looks like a link list so a
+            // malformed YAML document keeps its original diagnostic.
+            if !crate::provider_payload::looks_like_share_link_list(&text) {
+                return Err(PayloadDefect(yaml_err).into());
+            }
+            let proxies =
+                crate::provider_payload::parse_share_links(&text).map_err(|link_err| {
+                    PayloadDefect(anyhow::anyhow!(
+                        "subscription share-link parse error: {link_err} (YAML: {yaml_err})"
+                    ))
+                })?;
+            Ok(SubscriptionData {
+                proxies,
+                proxy_groups: Vec::new(),
+                rules: Vec::new(),
+            })
+        }
+    }
 }
 
 /// Marks a subscription *payload* defect (UTF-8/YAML/shape, incl. strict
@@ -1279,6 +1299,21 @@ mod tests {
         let url = spawn_payload_server("proxies:\n  - {name: n1, type: direct}\n").await;
         let data = fetch_subscription(&url, false, None).await.unwrap();
         assert_eq!(data.proxies[0].get("name").unwrap(), "n1");
+    }
+
+    #[tokio::test]
+    async fn fetch_subscription_accepts_share_link_lists() {
+        for body in [
+            "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@example.com:8388#Test",
+            "c3M6Ly9ZV1Z6TFRFeU9DMW5ZMjA2Y0dGemMzZHZjbVE9QGV4YW1wbGUuY29tOjgzODgjVGVzdA==",
+        ] {
+            let url = spawn_payload_server(body).await;
+            let data = fetch_subscription(&url, true, None).await.unwrap();
+            assert_eq!(data.proxies.len(), 1);
+            assert_eq!(data.proxies[0]["type"], "ss");
+            assert_eq!(data.proxies[0]["name"], "Test");
+            assert_eq!(data.proxies[0]["server"], "example.com");
+        }
     }
 
     #[test]
