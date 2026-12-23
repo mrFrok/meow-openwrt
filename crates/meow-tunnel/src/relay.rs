@@ -635,6 +635,14 @@ type ActiveStampRepr = std::sync::atomic::AtomicU64;
 #[cfg(not(target_has_atomic = "64"))]
 type ActiveStampRepr = std::sync::atomic::AtomicU32;
 
+/// Whole-second stamp rounded UP: truncating could make a flow expire up
+/// to 999 ms early on 32-bit targets; rounding up only extends the idle
+/// deadline by <1 s.
+#[cfg_attr(target_has_atomic = "64", allow(dead_code))]
+fn stamp_seconds(ms: u64) -> u32 {
+    u32::try_from(ms.div_ceil(1000)).unwrap_or(u32::MAX)
+}
+
 impl ActiveStamp {
     fn new() -> Self {
         Self(ActiveStampRepr::new(0))
@@ -644,10 +652,8 @@ impl ActiveStamp {
         #[cfg(target_has_atomic = "64")]
         self.0.store(ms, std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(target_has_atomic = "64"))]
-        self.0.store(
-            u32::try_from(ms / 1000).unwrap_or(u32::MAX),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.0
+            .store(stamp_seconds(ms), std::sync::atomic::Ordering::Relaxed);
     }
 
     fn load_ms(&self) -> u64 {
@@ -4244,5 +4250,19 @@ mod tests {
             0,
             "must not upgrade to Phase-2 split once either direction has hit EOF"
         );
+    }
+}
+
+#[cfg(test)]
+mod active_stamp_tests {
+    use super::stamp_seconds;
+
+    #[test]
+    fn whole_second_stamp_rounds_up() {
+        assert_eq!(stamp_seconds(0), 0);
+        assert_eq!(stamp_seconds(1), 1);
+        assert_eq!(stamp_seconds(1000), 1);
+        assert_eq!(stamp_seconds(1001), 2);
+        assert_eq!(stamp_seconds(1999), 2);
     }
 }
