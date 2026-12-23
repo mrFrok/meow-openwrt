@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use hickory_proto::op::ResponseCode;
 
@@ -82,6 +82,10 @@ impl H3Policy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostOrIp {
     Ip(IpAddr),
+    /// A scoped IPv6 literal (link-local `fe80::1%eth0` / `%4`): the
+    /// interface scope id is kept so an upstream nameserver on a link-local
+    /// address stays reachable.
+    ScopedIp(Ipv6Addr, u32),
     Host(String),
 }
 
@@ -89,6 +93,7 @@ impl fmt::Display for HostOrIp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HostOrIp::Ip(ip) => write!(f, "{ip}"),
+            HostOrIp::ScopedIp(ip, scope) => write!(f, "{ip}%{scope}"),
             HostOrIp::Host(h) => write!(f, "{h}"),
         }
     }
@@ -493,7 +498,7 @@ impl NameServerUrl {
         };
         match addr {
             HostOrIp::Host(h) => Some(h.as_str()),
-            HostOrIp::Ip(_) => None,
+            HostOrIp::Ip(_) | HostOrIp::ScopedIp(..) => None,
         }
     }
 
@@ -743,15 +748,28 @@ fn parse_rcode(s: &str) -> Result<NameServerUrl, NameServerParseError> {
 /// Parse `host:port` or `[ipv6]:port` or bare `host`, returning `(HostOrIp, port)`.
 /// `default_port` is used when no port is present.
 fn parse_host_port(s: &str, default_port: u16) -> Result<(HostOrIp, u16), NameServerParseError> {
-    // IPv6 bracketed form: [::1]:853 or [::1]
+    // IPv6 bracketed form: [::1]:853, [fe80::1%eth0]:53 or [::1]
     if s.starts_with('[') {
         let close = s
             .find(']')
             .ok_or_else(|| NameServerParseError::InvalidHost(s.to_string()))?;
-        let ipv6_str = &s[1..close];
+        let host = &s[1..close];
+        let (ipv6_str, zone) = match host.split_once('%') {
+            Some((ip, zone)) => (ip, Some(zone)),
+            None => (host, None),
+        };
         let ip: IpAddr = ipv6_str
             .parse()
             .map_err(|_| NameServerParseError::InvalidHost(s.to_string()))?;
+        let addr = match (ip, zone) {
+            (IpAddr::V6(ip), Some(zone)) => HostOrIp::ScopedIp(
+                ip,
+                parse_scope(zone)
+                    .ok_or_else(|| NameServerParseError::InvalidHost(s.to_string()))?,
+            ),
+            (_, Some(_)) => return Err(NameServerParseError::InvalidHost(s.to_string())),
+            (ip, None) => HostOrIp::Ip(ip),
+        };
         let port = if close + 1 < s.len() {
             let port_str = s[close + 1..]
                 .strip_prefix(':')
@@ -760,11 +778,19 @@ fn parse_host_port(s: &str, default_port: u16) -> Result<(HostOrIp, u16), NameSe
         } else {
             default_port
         };
-        return Ok((HostOrIp::Ip(ip), port));
+        return Ok((addr, port));
     }
 
     if let Ok(ip) = s.parse::<IpAddr>() {
         return Ok((HostOrIp::Ip(ip), default_port));
+    }
+    if let Some((addr, zone)) = s.split_once('%') {
+        if let Ok(ip) = addr.parse::<Ipv6Addr>() {
+            if let Some(scope) = parse_scope(zone) {
+                return Ok((HostOrIp::ScopedIp(ip, scope), default_port));
+            }
+            return Err(NameServerParseError::InvalidHost(s.to_string()));
+        }
     }
 
     if let Some(idx) = s.rfind(':') {
@@ -789,6 +815,13 @@ fn parse_host_or_ip(s: &str) -> Result<HostOrIp, NameServerParseError> {
     if let Ok(ip) = s.parse::<IpAddr>() {
         return Ok(HostOrIp::Ip(ip));
     }
+    if let Some((addr, zone)) = s.split_once('%') {
+        if let Ok(ip) = addr.parse::<Ipv6Addr>() {
+            let scope = parse_scope(zone)
+                .ok_or_else(|| NameServerParseError::InvalidHost(s.to_string()))?;
+            return Ok(HostOrIp::ScopedIp(ip, scope));
+        }
+    }
     // Validate it looks like a hostname (not arbitrary junk). `?` and `&`
     // must never reach the hostname slot: a `?proxy=` tail that was not
     // stripped (e.g. `tls://h?x`, or `?x` on a scheme that does not take
@@ -797,6 +830,29 @@ fn parse_host_or_ip(s: &str) -> Result<HostOrIp, NameServerParseError> {
         return Err(NameServerParseError::InvalidHost(s.to_string()));
     }
     Ok(HostOrIp::Host(s.to_string()))
+}
+
+/// Resolve an IPv6 scope: a numeric scope id or (on Unix) an interface name.
+/// An empty, zero or unresolvable scope is rejected so a link-local address
+/// is never widened to an unscoped one.
+fn parse_scope(zone: &str) -> Option<u32> {
+    if zone.is_empty() {
+        return None;
+    }
+    if let Ok(n) = zone.parse::<u32>() {
+        return (n != 0).then_some(n);
+    }
+    #[cfg(unix)]
+    {
+        let name = std::ffi::CString::new(zone).ok()?;
+        // SAFETY: `name` is a valid NUL-terminated string.
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        (index != 0).then_some(index)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 fn parse_port(s: &str) -> Result<u16, NameServerParseError> {
@@ -901,6 +957,31 @@ mod tests {
                 };
                 assert_eq!(NameServerUrl::parse(&input).unwrap(), expected, "{input}");
             }
+        }
+    }
+
+    #[test]
+    fn parse_scoped_ipv6_keeps_scope_id() {
+        let ip: Ipv6Addr = "fe80::1".parse().unwrap();
+        for input in ["fe80::1%4", "udp://[fe80::1%4]:53", "udp://fe80::1%4"] {
+            assert_eq!(
+                NameServerUrl::parse(input).unwrap(),
+                NameServerUrl::Udp {
+                    addr: HostOrIp::ScopedIp(ip, 4),
+                    port: 53
+                },
+                "{input}"
+            );
+        }
+        assert_eq!(
+            NameServerUrl::parse("udp://[fe80::1%4]:5353").unwrap(),
+            NameServerUrl::Udp {
+                addr: HostOrIp::ScopedIp(ip, 4),
+                port: 5353
+            }
+        );
+        for bad in ["fe80::1%0", "udp://[192.0.2.1%4]:53", "fe80::1%"] {
+            assert!(NameServerUrl::parse(bad).is_err(), "{bad}");
         }
     }
 

@@ -1030,6 +1030,7 @@ fn encrypted_upstream_label(url: &NameServerUrl) -> Option<String> {
 fn authority_label(addr: &HostOrIp, port: u16, default_port: u16) -> String {
     let host = match addr {
         HostOrIp::Ip(IpAddr::V6(ip)) => format!("[{ip}]"),
+        HostOrIp::ScopedIp(ip, scope) => format!("[{ip}%{scope}]"),
         _ => addr.to_string(),
     };
     if port == default_port {
@@ -1658,8 +1659,11 @@ impl Resolver {
                     (HostOrIp::Host(host), true) => Some((Arc::from(host.as_str()), *port)),
                     _ => None,
                 };
-                let ip = match addr {
-                    HostOrIp::Ip(ip) => *ip,
+                let socket_addr = match addr {
+                    HostOrIp::Ip(ip) => SocketAddr::new(*ip, *port),
+                    HostOrIp::ScopedIp(ip, scope) => {
+                        SocketAddr::V6(std::net::SocketAddrV6::new(*ip, *port, 0, *scope))
+                    }
                     // A proxied hostname's dial target lives in
                     // `proxy_target` — `proxy_dial` consults it first and
                     // this socket addr is never dialed, so it always gets
@@ -1667,24 +1671,27 @@ impl Resolver {
                     // happens to carry a real IP for the same name (a
                     // non-proxied entry may share the hostname).
                     HostOrIp::Host(_) if proxy_target.is_some() => {
-                        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), *port)
                     }
-                    HostOrIp::Host(host) => resolved.get(host).copied().unwrap_or_else(|| {
-                        // Reaching this arm is a bug — non-proxied
-                        // hostnames were either resolved in the bootstrap
-                        // map or rejected upstream, and proxied ones took
-                        // the placeholder arm above. RFC 5737 TEST-NET-1:
-                        // strictly unroutable, so a bug that reaches a
-                        // *direct* dial fails fast rather than silently
-                        // contacting 0.0.0.0/localhost.
-                        debug_assert!(
-                            proxy.is_some(),
-                            "non-proxied nameserver hostname '{host}' escaped bootstrap"
-                        );
-                        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))
-                    }),
+                    HostOrIp::Host(host) => {
+                        let ip = resolved.get(host).copied().unwrap_or_else(|| {
+                            // Reaching this arm is a bug — non-proxied
+                            // hostnames were either resolved in the bootstrap
+                            // map or rejected upstream, and proxied ones took
+                            // the placeholder arm above. RFC 5737 TEST-NET-1:
+                            // strictly unroutable, so a bug that reaches a
+                            // *direct* dial fails fast rather than silently
+                            // contacting 0.0.0.0/localhost.
+                            debug_assert!(
+                                proxy.is_some(),
+                                "non-proxied nameserver hostname '{host}' escaped bootstrap"
+                            );
+                            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))
+                        });
+                        SocketAddr::new(ip, *port)
+                    }
                 };
-                (SocketAddr::new(ip, *port), proxy_target)
+                (socket_addr, proxy_target)
             }
             NameServerUrl::System => {
                 let client = DnsClient::system();

@@ -851,18 +851,18 @@ async fn install_fakeip(
     {
         Some(pool) => pool,
         None => {
+            let fakeip_cap = fakeip_memory_cap(&prefix, meow_common::sysmem::mem_total());
             let store: Arc<dyn Store> = match wanted_store_path {
                 Some(path) => {
-                    let p = FileStore::open_async(path.clone()).await.map_err(|e| {
-                        let disp = path.display();
-                        anyhow::anyhow!("cannot open fakeip store {disp}: {e}")
-                    })?;
+                    let p = FileStore::open_capped_async(path.clone(), fakeip_cap)
+                        .await
+                        .map_err(|e| {
+                            let disp = path.display();
+                            anyhow::anyhow!("cannot open fakeip store {disp}: {e}")
+                        })?;
                     Arc::new(p)
                 }
-                None => Arc::new(MemoryStore::new(fakeip_memory_cap(
-                    &prefix,
-                    meow_common::sysmem::mem_total(),
-                ))),
+                None => Arc::new(MemoryStore::new(fakeip_cap)),
             };
 
             let pool = Pool::new(prefix, store)
@@ -1007,18 +1007,33 @@ fn expand_system_nameservers_from<S: AsRef<str>>(
 }
 
 /// The `nameserver` lines of a resolv.conf, as `udp://` URLs (IPv6 in
-/// brackets, zone ids dropped).
+/// brackets, link-local zone ids preserved). An entry whose zone cannot be
+/// resolved is skipped instead of being widened to an unscoped address.
 fn resolv_nameservers(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|line| {
             let mut words = line.split_whitespace();
             (words.next()? == "nameserver").then_some(())?;
-            let addr = words.next()?.split('%').next()?;
-            let ip: std::net::IpAddr = addr.parse().ok()?;
-            Some(match ip {
-                std::net::IpAddr::V4(v4) => format!("udp://{v4}:53"),
-                std::net::IpAddr::V6(v6) => format!("udp://[{v6}]:53"),
-            })
+            let token = words.next()?;
+            let (addr, zone) = match token.split_once('%') {
+                Some((addr, zone)) => (addr, Some(zone)),
+                None => (token, None),
+            };
+            let url = match addr.parse::<std::net::IpAddr>().ok()? {
+                std::net::IpAddr::V4(v4) if zone.is_none() => format!("udp://{v4}:53"),
+                std::net::IpAddr::V4(_) => return None,
+                std::net::IpAddr::V6(v6) => match zone {
+                    Some(zone) => format!("udp://[{v6}%{zone}]:53"),
+                    None => format!("udp://[{v6}]:53"),
+                },
+            };
+            match meow_dns::NameServerUrl::parse(&url) {
+                Ok(_) => Some(url),
+                Err(e) => {
+                    tracing::warn!("nameserver '{token}': ignoring system resolver: {e}");
+                    None
+                }
+            }
         })
         .collect()
 }
@@ -6750,7 +6765,7 @@ fn fakeip_memory_cap(prefix: &ipnet::IpNet, mem_total: Option<u64>) -> usize {
     let cap = range.min(budget.max(4096));
     if cap < range {
         tracing::info!(
-            "fake-ip: keeping the {cap} most recent of {range} mappings in memory \
+            "fake-ip: keeping the {cap} most recent of {range} mappings \
              (MemTotal {} MiB)",
             mem >> 20
         );
@@ -6775,6 +6790,26 @@ mod fakeip_cap_tests {
         assert_eq!(fakeip_memory_cap(&p24, mib(64)), 256);
         let v6: ipnet::IpNet = "fdfe:dcba:9876::/64".parse().unwrap();
         assert_eq!(fakeip_memory_cap(&v6, None), 1 << 20);
+    }
+}
+
+#[cfg(test)]
+mod resolv_nameserver_tests {
+    use super::resolv_nameservers;
+
+    #[test]
+    fn resolv_conf_keeps_scoped_link_local_nameservers() {
+        let got = resolv_nameservers(
+            "nameserver 192.0.2.1\nnameserver fe80::1%4\nnameserver 2001:db8::1\n",
+        );
+        assert_eq!(
+            got,
+            [
+                "udp://192.0.2.1:53",
+                "udp://[fe80::1%4]:53",
+                "udp://[2001:db8::1]:53"
+            ]
+        );
     }
 }
 
