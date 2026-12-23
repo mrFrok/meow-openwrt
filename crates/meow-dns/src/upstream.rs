@@ -420,7 +420,9 @@ impl NameServerEntry {
         let url_head: &str = if is_encrypted_form && query_proxy.is_none() {
             if let Some(idx) = head.find('#') {
                 let frag = head[idx + 1..].trim();
-                if !frag.is_empty() && !frag.contains('.') {
+                // An IPv6 literal (including a scoped one) contains ':' and
+                // is the default IP SNI, not a dotless proxy name.
+                if !frag.is_empty() && !frag.contains('.') && !frag.contains(':') {
                     fragment_proxy = Some(frag.to_string());
                     &head[..idx]
                 } else {
@@ -1018,6 +1020,33 @@ mod tests {
         };
         assert_eq!(v6.to_string(), "tcp://[2001:db8::1]:53");
         assert_eq!(NameServerUrl::parse(&v6.to_string()).unwrap(), v6);
+    }
+
+    #[cfg(feature = "encrypted")]
+    #[test]
+    fn ipv6_display_round_trips_through_entry_parse() {
+        for raw in [
+            "tls://[2001:db8::1]:853",
+            "https://[2001:db8::1]:443/dns-query",
+        ] {
+            let entry = NameServerEntry::parse(raw).unwrap();
+            let displayed = entry.url.to_string();
+            let reparsed =
+                NameServerEntry::parse(&displayed).unwrap_or_else(|e| panic!("{displayed}: {e}"));
+            assert_eq!(reparsed.proxy, None, "{displayed}");
+            assert_eq!(reparsed.url, entry.url, "{displayed}");
+        }
+    }
+
+    #[cfg(feature = "quic-dns")]
+    #[test]
+    fn ipv6_quic_display_round_trips_through_entry_parse() {
+        let entry = NameServerEntry::parse("quic://[2001:db8::1]:853").unwrap();
+        let displayed = entry.url.to_string();
+        let reparsed =
+            NameServerEntry::parse(&displayed).unwrap_or_else(|e| panic!("{displayed}: {e}"));
+        assert_eq!(reparsed.proxy, None, "{displayed}");
+        assert_eq!(reparsed.url, entry.url, "{displayed}");
     }
 
     #[cfg(feature = "encrypted")]
