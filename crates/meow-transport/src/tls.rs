@@ -51,6 +51,33 @@ use tracing::warn;
 
 use crate::{Result, Stream, Transport, TransportError};
 
+/// Per-connection record of a completed certificate/signature verification
+/// on the rustls backend. `MeowVerifier` marks the tokio task-local; the
+/// handshake future carries it across polls and reports it on failure so
+/// shadow-tls v3's expected cover failure can distinguish a verified
+/// certificate from an early alert/EOF (which must fail closed).
+#[cfg(not(boring))]
+pub(crate) mod verify_track {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    tokio::task_local! {
+        static VERIFIED: Arc<AtomicBool>;
+    }
+
+    pub(super) async fn track<F: Future>(future: F) -> (F::Output, bool) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let scoped = Arc::clone(&flag);
+        let out = VERIFIED.scope(scoped, future).await;
+        (out, flag.load(Ordering::Acquire))
+    }
+
+    pub(super) fn mark_verified() {
+        let _ = VERIFIED.try_with(|flag| flag.store(true, Ordering::Release));
+    }
+}
+
 #[cfg(boring)]
 pub(crate) mod boring_backend;
 #[cfg(boring)]
@@ -561,12 +588,7 @@ pub fn handshake_cert_ok<S>(e: &HandshakeError<S>) -> bool {
     }
     #[cfg(not(boring))]
     {
-        !matches!(
-            e.error
-                .get_ref()
-                .and_then(|x| x.downcast_ref::<rustls::Error>()),
-            Some(rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented)
-        )
+        e.cert_verified
     }
 }
 

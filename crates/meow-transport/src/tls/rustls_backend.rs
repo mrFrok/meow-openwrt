@@ -31,6 +31,9 @@ pub type TlsStream<S> = tokio_rustls::client::TlsStream<S>;
 pub struct HandshakeError<S> {
     pub error: std::io::Error,
     pub stream: Option<S>,
+    /// The configured certificate and handshake signature checks completed
+    /// before this failure (used by shadow-tls v3's expected cover failure).
+    pub(crate) cert_verified: bool,
 }
 
 impl<S> HandshakeError<S> {
@@ -260,9 +263,12 @@ impl ServerCertVerifier for MeowVerifier {
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         if self.skip_verification() {
+            super::verify_track::mark_verified();
             return Ok(HandshakeSignatureValid::assertion());
         }
-        self.webpki.verify_tls12_signature(message, cert, dss)
+        let ok = self.webpki.verify_tls12_signature(message, cert, dss)?;
+        super::verify_track::mark_verified();
+        Ok(ok)
     }
 
     fn verify_tls13_signature(
@@ -272,9 +278,12 @@ impl ServerCertVerifier for MeowVerifier {
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         if self.skip_verification() {
+            super::verify_track::mark_verified();
             return Ok(HandshakeSignatureValid::assertion());
         }
-        self.webpki.verify_tls13_signature(message, cert, dss)
+        let ok = self.webpki.verify_tls13_signature(message, cert, dss)?;
+        super::verify_track::mark_verified();
+        Ok(ok)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -505,12 +514,13 @@ impl RustlsInner {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        match self
-            .connector
-            .connect(self.server_name.clone(), inner)
-            .into_fallible()
-            .await
-        {
+        let (result, cert_verified) = super::verify_track::track(
+            self.connector
+                .connect(self.server_name.clone(), inner)
+                .into_fallible(),
+        )
+        .await;
+        match result {
             Ok(mut s) => {
                 s.get_mut().1.set_buffer_limit(Some(SEND_BUFFER_LIMIT));
                 Ok(s)
@@ -518,6 +528,7 @@ impl RustlsInner {
             Err((error, stream)) => Err(ConnectTypedError::Handshake(HandshakeError {
                 error,
                 stream: Some(stream),
+                cert_verified,
             })),
         }
     }
@@ -531,6 +542,27 @@ pub fn selected_alpn<S>(s: &TlsStream<S>) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_handshake_requires_completed_cert_verification() {
+        let err = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::AlertReceived(rustls::AlertDescription::BadRecordMac),
+            )
+        };
+        let mut h = HandshakeError::<()> {
+            error: err(),
+            stream: None,
+            cert_verified: false,
+        };
+        assert!(
+            !crate::tls::handshake_cert_ok(&h),
+            "an early alert/EOF before certificate verification must fail closed"
+        );
+        h.cert_verified = true;
+        assert!(crate::tls::handshake_cert_ok(&h));
+    }
 
     #[test]
     fn versions_follow_bounds() {
