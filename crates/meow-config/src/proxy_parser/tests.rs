@@ -1124,6 +1124,41 @@ fn wireguard_kernel_defaults_validation_and_dns_isolation() {
     parse_proxy(&node).expect("WG node with dns hostname must parse");
 }
 
+#[cfg(all(feature = "wireguard-kernel", target_os = "linux"))]
+#[test]
+fn wireguard_kernel_rejects_oversized_netlink_payloads() {
+    let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let entries: String = (0..1025)
+        .map(|i| {
+            format!(
+                "    - 10.{}.{}.{}/32\n",
+                i / 65536,
+                (i / 256) % 256,
+                i % 256
+            )
+        })
+        .collect();
+    let cfg = proxy_config(&format!(
+        "name: wg\ntype: wireguard\nserver: 203.0.113.9\nport: 51820\n\
+         private-key: {key}\npublic-key: {key}\nip: 10.0.0.2\nallowed-ips:\n{entries}"
+    ));
+    let err = parse_wireguard_kernel("wg", &cfg)
+        .err()
+        .expect("over-cap allowed-ips must reject");
+    assert!(err.contains("1024"), "{err}");
+
+    let huge = format!(
+        "name: wg\ntype: wireguard\nserver: 203.0.113.9\nport: 51820\n\
+         private-key: {key}\npublic-key: {key}\nip: 10.0.0.2\n\
+         amnezia-wg-option:\n  i1: {}\n",
+        "x".repeat(5000)
+    );
+    let err = parse_wireguard_kernel("wg", &proxy_config(&huge))
+        .err()
+        .expect("oversized i1 must reject");
+    assert!(err.contains("4096"), "{err}");
+}
+
 #[cfg(feature = "vless")]
 #[test]
 fn xhttp_padding_bytes_bounded() {

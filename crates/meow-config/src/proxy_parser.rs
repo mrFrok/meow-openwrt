@@ -4421,20 +4421,16 @@ fn parse_wireguard_kernel(
                 }
                 Ok(Some(HRange { lo, hi }))
             };
-            let text = |k: &str| {
-                o.get(k)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|s| {
-                        if s.len() > 4096 {
-                            tracing::warn!(
-                                "wireguard[{name}]: amnezia-wg-option.{k} is longer than                                  4096 bytes; ignored by the 64 KiB netlink message limit"
-                            );
-                            None
-                        } else {
-                            Some(s.to_owned())
-                        }
-                    })
+            let text = |k: &str| -> std::result::Result<Option<String>, String> {
+                let Some(s) = o.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                    return Ok(None);
+                };
+                if s.len() > 4096 {
+                    return Err(format!(
+                        "wireguard[{name}]: amnezia-wg-option.{k} exceeds the 4096-byte netlink attribute limit"
+                    ));
+                }
+                Ok(Some(s.to_owned()))
             };
             let flag = |k: &str| {
                 o.get(k)
@@ -4445,7 +4441,7 @@ fn parse_wireguard_kernel(
                     tracing::warn!("wireguard[{name}]: amnezia-wg-option.{k} (AmneziaWG 1.5 only) is not in the kernel module; ignored");
                 }
             }
-            let header_protection_key = match text("header-protection-key") {
+            let header_protection_key = match text("header-protection-key")? {
                 None => None,
                 Some(v) => Some(
                     base64::engine::general_purpose::STANDARD
@@ -4485,7 +4481,13 @@ fn parse_wireguard_kernel(
                 jmax: u16k("jmax")?,
                 s: [u16k("s1")?, u16k("s2")?, u16k("s3")?, u16k("s4")?],
                 h: [range("h1")?, range("h2")?, range("h3")?, range("h4")?],
-                i: [text("i1"), text("i2"), text("i3"), text("i4"), text("i5")],
+                i: [
+                    text("i1")?,
+                    text("i2")?,
+                    text("i3")?,
+                    text("i4")?,
+                    text("i5")?,
+                ],
                 header_protection_key,
                 content_padding_addition: u32_or_range("content-padding-addition")?,
                 rekey_after_time: u32_or_range("rekey-after-time")?,
