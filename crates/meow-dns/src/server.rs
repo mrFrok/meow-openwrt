@@ -72,6 +72,15 @@ pub const MAX_IN_FLIGHT: usize = 512;
 #[cfg(test)]
 pub const MAX_IN_FLIGHT: usize = 8;
 
+/// Bound concurrent local-answer DNS-hook blocking jobs (nftables netlink
+/// adds). Cache/hosts answers normally bypass the upstream budget; without
+/// a separate cap a query flood with `dns.nftset` enabled would queue
+/// unbounded `spawn_blocking` work behind the slow hook.
+#[cfg(not(test))]
+const MAX_LOCAL_HOOK_IN_FLIGHT: usize = 64;
+#[cfg(test)]
+const MAX_LOCAL_HOOK_IN_FLIGHT: usize = 8;
+
 /// Bound idle/partial-frame connections separately from active DNS work.
 #[cfg(not(test))]
 const MAX_TCP_CONNECTIONS: usize = 128;
@@ -1448,6 +1457,7 @@ impl BoundDnsServer {
             dropped,
             tcp: _,
         } = self;
+        let hook_slots = Arc::new(tokio::sync::Semaphore::new(MAX_LOCAL_HOOK_IN_FLIGHT));
 
         let mut buf = vec![0u8; 4096];
         // A persistent recv failure must not spin the loop or flood the log;
@@ -1496,6 +1506,17 @@ impl BoundDnsServer {
                         // pool with the send chained after it — unrelated
                         // answers don't queue behind it.
                         Some(work) => {
+                            let Ok(hook_permit) = Arc::clone(&hook_slots).try_acquire_owned()
+                            else {
+                                let n =
+                                    dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                if n.is_power_of_two() {
+                                    warn!(
+                                        "DNS local hook saturated: {n} answers dropped ({MAX_LOCAL_HOOK_IN_FLIGHT} hook cap)"
+                                    );
+                                }
+                                continue;
+                            };
                             // Weak, like the query tasks: the loop stays
                             // the sole strong owner so an abort still
                             // releases the port. A dead socket means no
@@ -1503,6 +1524,7 @@ impl BoundDnsServer {
                             let sock = Arc::downgrade(&socket);
                             let dropped = Arc::clone(&dropped);
                             tokio::task::spawn_blocking(move || {
+                                let _hook_permit = hook_permit;
                                 work.run();
                                 if let Some(sock) = sock.upgrade() {
                                     send_local_answer(&sock, &response, &reply, &dropped);
