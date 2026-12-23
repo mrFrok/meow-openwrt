@@ -95,7 +95,7 @@ pub(super) async fn get_provider(
 ) -> Response {
     match state.proxy_providers.get(&name) {
         Some(entry) => Json(provider_to_info(&name, entry.value())).into_response(),
-        None => msg_err(StatusCode::NOT_FOUND, "resource not found"),
+        None => msg_err(StatusCode::NOT_FOUND, "Resource not found"),
     }
 }
 
@@ -105,7 +105,7 @@ pub(super) async fn refresh_provider(
 ) -> Response {
     let provider = match state.proxy_providers.get(&name) {
         Some(entry) => Arc::clone(entry.value()),
-        None => return msg_err(StatusCode::NOT_FOUND, "resource not found"),
+        None => return msg_err(StatusCode::NOT_FOUND, "Resource not found"),
     };
     match provider.refresh().await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -127,7 +127,7 @@ pub(super) async fn provider_healthcheck(
 ) -> Response {
     let provider = match state.proxy_providers.get(&name) {
         Some(entry) => Arc::clone(entry.value()),
-        None => return msg_err(StatusCode::NOT_FOUND, "resource not found"),
+        None => return msg_err(StatusCode::NOT_FOUND, "Resource not found"),
     };
 
     // mihomo's `execute` skips an empty testUrl ("Health Check has been
@@ -301,7 +301,7 @@ pub(super) async fn refresh_rule_provider(
         providers.get(&name).cloned()
     };
     let Some(p) = provider else {
-        return msg_err(StatusCode::NOT_FOUND, "resource not found");
+        return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
     // The provider re-parses in its own load-time ParserContext, so a
     // classical payload with GEOIP/GEOSITE entries survives the refresh

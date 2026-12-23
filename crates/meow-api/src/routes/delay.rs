@@ -79,7 +79,7 @@ pub(super) async fn get_proxy_delay(
     // upstream: hub/route/proxies.go::getProxyDelay — findProxyByName
     // middleware; provider members also resolve here (see `find_proxy`).
     let Some((proxy, _)) = find_proxy(&state, &route.proxies, &name) else {
-        return msg_err(StatusCode::NOT_FOUND, "resource not found");
+        return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
     // `route` stays alive across the probe — it owns this generation's
     // dialer registry, and a mid-probe route swap would fail a chained
@@ -108,14 +108,14 @@ pub(super) async fn get_group_delay(
 
     let route = state.tunnel.route_snapshot();
     let Some(group) = route.proxies.get(name.as_str()).cloned() else {
-        return msg_err(StatusCode::NOT_FOUND, "resource not found");
+        return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
     // upstream: findProxyByName rejects non-groups with 404 for this route.
     // Resolved through the group rather than the proxies map so `use:` /
     // `include-all` provider members — which are not registry keys — are
     // probed and reported too (issue #543 item 1).
     let Some(member_proxies) = group.member_proxies() else {
-        return msg_err(StatusCode::NOT_FOUND, "resource not found");
+        return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
 
     let timeout = match parse_delay_params(&params) {

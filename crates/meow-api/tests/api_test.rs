@@ -1543,7 +1543,7 @@ async fn provider_member_delay_resolves_through_proxies_route() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["message"], "resource not found");
+    assert_eq!(body["message"], "Resource not found");
 }
 
 /// Names the route table and the providers share resolve the way groups
@@ -6480,10 +6480,10 @@ async fn b_series_delay_error_table() {
             expected_body: None,
         },
         Case {
-            label: "b5 unknown proxy is 404 resource not found",
+            label: "b5 unknown proxy is 404 Resource not found",
             path: format!("/proxies/NOPE/delay?url={}&timeout=1000", url_q()),
             expected_status: StatusCode::NOT_FOUND,
-            expected_body: Some(br#"{"message":"resource not found"}"#),
+            expected_body: Some(br#"{"message":"Resource not found"}"#),
         },
     ];
 
@@ -6626,7 +6626,7 @@ async fn d2_d3_group_delay_404_table() {
             let bytes = resp.into_body().collect().await.unwrap().to_bytes();
             assert_eq!(
                 &bytes[..],
-                br#"{"message":"resource not found"}"#,
+                br#"{"message":"Resource not found"}"#,
                 "case {case_label}: unexpected error body"
             );
         }
