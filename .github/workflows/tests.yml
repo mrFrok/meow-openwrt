@@ -51,6 +51,21 @@ jobs:
       - name: docs
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
+      - name: router profile feature checks
+        run: |
+          cargo check -p meow-app --no-default-features --features tiny --bin meow
+          cargo check -p meow-app --no-default-features --features lightweight --bin meow
+          cargo check -p meow-app --no-default-features --features full --bin meow
+          MEOW_TLS_BACKEND=rustls cargo check -p meow-app --no-default-features --features full-be --bin meow
+
+      - name: rustls backend regression tests
+        env:
+          MEOW_TLS_BACKEND: rustls
+        run: |
+          cargo test -p meow-transport --features p256-share --lib p256_share_is_an_uncompressed_point
+          cargo test -p meow-transport --features tls,shadow-tls,ws --test shadow_tls_test v3_tls12_cover_cert_gate
+          cargo test -p meow-proxy --no-default-features --features gost-plugin dial_wss_wrong_pin_rejected_despite_skip_cert_verify
+
       - name: unit tests
         run: cargo test --workspace --lib
 
