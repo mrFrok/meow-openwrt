@@ -1327,9 +1327,16 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
         "wireguard" | "WireGuard" => {
             reject_unthreaded_dialer(name, "wireguard", dialer)?;
             let cfg = parse_wireguard_kernel(name, config)?;
-            let inner = parse_direct(name, config, ipv6, None, direct_policy)?;
+            // The node map carries WireGuard-only `dns:`/`remote-dns-resolve:`
+            // fields, not direct-adapter overrides; parsing it as a direct
+            // node would hard-fail hostname DNS entries or create an inert
+            // resolver. Build the plain DIRECT helper instead.
+            let no_direct_opts = HashMap::new();
+            let inner = parse_direct(name, &no_direct_opts, ipv6, None, direct_policy)?;
             let adapter = meow_proxy::wireguard_kernel::WireGuardAdapter::new(cfg, inner);
-            Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+            Ok(Arc::new(
+                WrappedProxy::new(Box::new(adapter)).with_node_dialer_opts(node_opts),
+            ))
         }
         // WireGuard accepts the mihomo spellings "wireguard" and
         // "WireGuard" (docs/wireguard.md field table). The fork's kernel
@@ -4305,7 +4312,11 @@ fn parse_wireguard_kernel(
     let public_key = key(&peer, "public-key")?
         .ok_or_else(|| format!("wireguard[{name}]: missing public-key"))?;
     let pre_shared_key = key(&peer, "pre-shared-key")?;
-    let addr = |k: &str| -> std::result::Result<Option<(IpAddr, u8)>, String> {
+    // A tunnel address is a host address (the prefix is meaningless on a
+    // point-to-point WG interface and a /24 would install a main-table
+    // connected route over the LAN). Userspace WG strips it; do the same
+    // here and assign /32 or /128.
+    let addr = |k: &str| -> std::result::Result<Option<IpAddr>, String> {
         let Some(v) = top.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()) else {
             return Ok(None);
         };
@@ -4315,25 +4326,19 @@ fn parse_wireguard_kernel(
             .parse()
             .map_err(|e| format!("wireguard[{name}]: {k}: {e}"))?;
         let full = if ip.is_ipv4() { 32 } else { 128 };
-        let prefix = if prefix.is_empty() {
-            full
-        } else {
-            prefix
-                .parse()
-                .ok()
-                .filter(|p| *p <= full)
-                .ok_or_else(|| format!("wireguard[{name}]: {k}: bad prefix"))?
-        };
-        Ok(Some((ip, prefix)))
+        if !prefix.is_empty() && prefix.parse::<u8>().ok().filter(|p| *p <= full).is_none() {
+            return Err(format!("wireguard[{name}]: {k}: bad prefix"));
+        }
+        Ok(Some(ip))
     };
     let ip = match addr("ip")? {
-        Some((IpAddr::V4(a), p)) => Some((a, p)),
-        Some(_) => return Err(format!("wireguard[{name}]: ip must be IPv4")),
+        Some(IpAddr::V4(a)) => Some((a, 32)),
+        Some(IpAddr::V6(_)) => return Err(format!("wireguard[{name}]: ip must be IPv4")),
         None => None,
     };
     let ipv6 = match addr("ipv6")? {
-        Some((IpAddr::V6(a), p)) => Some((a, p)),
-        Some(_) => return Err(format!("wireguard[{name}]: ipv6 must be IPv6")),
+        Some(IpAddr::V6(a)) => Some((a, 128)),
+        Some(IpAddr::V4(_)) => return Err(format!("wireguard[{name}]: ipv6 must be IPv6")),
         None => None,
     };
     if ip.is_none() && ipv6.is_none() {
@@ -4346,6 +4351,11 @@ fn parse_wireguard_kernel(
         .into_iter()
         .flatten()
     {
+        if allowed_ips.len() >= 1024 {
+            return Err(format!(
+                "wireguard[{name}]: allowed-ips exceeds the 1024-entry netlink limit"
+            ));
+        }
         let s = v
             .as_str()
             .ok_or_else(|| format!("wireguard[{name}]: allowed-ips entries must be strings"))?;
@@ -4415,7 +4425,16 @@ fn parse_wireguard_kernel(
                 o.get(k)
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
+                    .and_then(|s| {
+                        if s.len() > 4096 {
+                            tracing::warn!(
+                                "wireguard[{name}]: amnezia-wg-option.{k} is longer than                                  4096 bytes; ignored by the 64 KiB netlink message limit"
+                            );
+                            None
+                        } else {
+                            Some(s.to_owned())
+                        }
+                    })
             };
             let flag = |k: &str| {
                 o.get(k)
@@ -4479,19 +4498,40 @@ fn parse_wireguard_kernel(
             })
         }
     };
-    let mtu = top
-        .get("mtu")
-        .and_then(num)
-        .and_then(|m| u32::try_from(m).ok())
-        .filter(|m| *m >= 576)
-        .unwrap_or(1408);
-    let persistent_keepalive = top
+    let mtu = match top.get("mtu") {
+        None | Some(Value::Null) => 1420,
+        Some(v) => {
+            let n = num(v)
+                .ok_or_else(|| format!("wireguard[{name}]: mtu must be an unsigned integer"))?;
+            let m = u16::try_from(n)
+                .map_err(|_| format!("wireguard[{name}]: mtu {n} exceeds 65535"))?;
+            if !(640..=9000).contains(&m) {
+                return Err(format!(
+                    "wireguard[{name}]: mtu must be in 640..=9000 (got {m})"
+                ));
+            }
+            m
+        }
+    };
+    let persistent_keepalive = match top
         .get("persistent-keepalive")
         .or_else(|| peer.get("persistent-keepalive"))
-        .and_then(num)
-        .and_then(|k| u16::try_from(k).ok())
-        .unwrap_or(0);
-    let udp = top.get("udp").and_then(Value::as_bool).unwrap_or(false);
+    {
+        None | Some(Value::Null) => 0,
+        Some(v) => {
+            let n = num(v).ok_or_else(|| {
+                format!("wireguard[{name}]: persistent-keepalive must be an unsigned integer")
+            })?;
+            u16::try_from(n)
+                .map_err(|_| format!("wireguard[{name}]: persistent-keepalive {n} exceeds 65535"))?
+        }
+    };
+    let udp = match top.get("udp") {
+        None | Some(Value::Null) => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("wireguard[{name}]: udp must be a boolean"))?,
+    };
     Ok(WireGuardConfig {
         name: name.to_owned(),
         server,
@@ -4502,7 +4542,7 @@ fn parse_wireguard_kernel(
         public_key,
         pre_shared_key,
         allowed_ips,
-        mtu,
+        mtu: u32::from(mtu),
         persistent_keepalive,
         udp,
         amnezia,

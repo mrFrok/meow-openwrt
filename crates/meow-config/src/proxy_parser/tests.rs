@@ -1081,6 +1081,49 @@ fn wireguard_kernel_parses_mihomo_node_with_amnezia() {
     );
 }
 
+/// Kernel WireGuard defaults match the userspace/mihomo parser: `udp`
+/// defaults true, `mtu` 1420 within 640..=9000, CIDR prefixes are stripped
+/// to host addresses, and WireGuard-only `dns:` metadata does not reach
+/// the DIRECT helper or break config load.
+#[cfg(all(feature = "wireguard-kernel", target_os = "linux"))]
+#[test]
+fn wireguard_kernel_defaults_validation_and_dns_isolation() {
+    let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let base = |extra: &str| {
+        proxy_config(&format!(
+            "name: wg\ntype: wireguard\nserver: 203.0.113.9\nport: 51820\n\
+             private-key: {key}\npublic-key: {key}\nip: 10.0.0.2/24\n\
+             ipv6: fd00::2/64\n{extra}"
+        ))
+    };
+    let cfg = base("");
+    let parsed = parse_wireguard_kernel("wg", &cfg).expect("defaults parse");
+    assert!(parsed.udp, "udp defaults to true");
+    assert_eq!(parsed.mtu, 1420);
+    assert_eq!(parsed.ip, Some((std::net::Ipv4Addr::new(10, 0, 0, 2), 32)));
+    assert_eq!(
+        parsed.ipv6,
+        Some((std::net::Ipv6Addr::from(0xfd00u128 << 112 | 2), 128))
+    );
+
+    for (extra, needle) in [
+        ("mtu: 600", "640..=9000"),
+        ("mtu: 10000", "640..=9000"),
+        ("mtu: not-a-number", "mtu"),
+        ("udp: \"yes\"", "udp must be a boolean"),
+    ] {
+        let err = parse_wireguard_kernel("wg", &base(extra))
+            .err()
+            .expect("must reject");
+        assert!(err.contains(needle), "{extra}: {err}");
+    }
+
+    // `dns`, `remote-dns-resolve` and per-node dialer options are accepted
+    // (warned as ignored) without being interpreted by parse_direct.
+    let node = base("dns: [dns.example.test]\nremote-dns-resolve: true\nip-version: ipv4\n");
+    parse_proxy(&node).expect("WG node with dns hostname must parse");
+}
+
 #[cfg(feature = "vless")]
 #[test]
 fn xhttp_padding_bytes_bounded() {
