@@ -5,7 +5,9 @@
 # Three mutually exclusive packages, one per cargo bundle of meow-app:
 #   meow-tiny  (tiny)        stock 16 MB flash routers
 #   meow       (lightweight) tiny + anytls/vmess/shadow-tls
-#   meow-full  (full)        full protocol set + logbook/traffic-ledger
+#   meow-full  (full)        full feature bundle minus userspace WG/inbound,
+#                            TrustTunnel and external-ui-download; logbook,
+#                            traffic ledger, kernel WireGuard
 # Dev build from this checkout (symlink this dir into an SDK's package/):
 #   make package/meow/compile V=s
 # Size experiments: MEOW_FEATURES / MEOW_EXTRA_RUSTFLAGS / MEOW_BUILD_STD=0 ...
@@ -147,7 +149,7 @@ endef
 
 define Package/meow-full/description
 $(call Package/meow/description/Default)
-  Full meow-rs protocol set plus logbook and traffic ledger.\n  WireGuard outbounds use the kernel module.
+  Full feature bundle (upstream userspace WireGuard, listener-wireguard,\n  TrustTunnel and external-ui-download omitted), logbook and traffic\n  ledger. WireGuard outbounds use the kernel module.
 endef
 
 define Build/Prepare

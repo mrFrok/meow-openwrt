@@ -68,7 +68,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `proxies:` — Snell | ✓ | v3/v4/v5/v6, UDP-over-TCP, optional HTTP/TLS obfs (v3–v5), v6 `mode` (`default` / `unshaped` / `unsafe-raw`). |
 | `proxies:` — Hysteria2 | ✓ | QUIC TCP/UDP, Salamander obfs, port hopping; `down` bandwidth hint only (`up` is parsed but ignored — warns at load). |
 | `proxies:` — AnyTLS | ✓ | TCP + UDP (udp-over-tcp v2, opt in with `udp: true`). In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. |
-| `proxies:` — WireGuard | ✓ | Userspace WG client (vendored boringtun + smoltcp): standard WG, Cloudflare WARP `reserved`, and per-node in-tunnel `dns`. In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. `amnezia-wg-option` is a hard error; `dialer-proxy` is supported (UDP-capable fronts only — a TCP-only front fails the bind at dial time) — see [wireguard.md](wireguard.md). |
+| `proxies:` — WireGuard | ✓ | Userspace WG client (vendored boringtun + smoltcp): standard WG, Cloudflare WARP `reserved`, and per-node in-tunnel `dns`. In the upstream `full` bundle; the OpenWrt router packages omit it and use the kernel `wireguard-kernel` client (`amnezia-wg-option` supported; `reserved`, `dns` and `remote-dns-resolve` accepted but not used) — see [wireguard.md](wireguard.md#kernel-wireguard-meow-openwrt). `amnezia-wg-option` on the userspace client is a hard error. `dialer-proxy` is supported with UDP-capable fronts only. |
 | `proxies:` — MASQUE | ✓ | Cloudflare WARP `type: masque` outbound (HTTP/3 `cf-connect-ip`, QUIC DATAGRAM over smoltcp, P-256 client key + server SPKI pin, TCP + optional UDP). In `full`, excluded from `minimal` — see [masque.md](masque.md). |
 | `proxies:` — TrustTunnel | ~ | Opt-in HTTP/2 (`--features trusttunnel`) and HTTP/3 (`--features trusttunnel-h3`, `quic: true`) client outbound; excluded from `full` and `minimal` by default — see [specs/proxy-trusttunnel.md](specs/proxy-trusttunnel.md). |
 | `proxies:` — TUIC / SSH | ✗ | Not implemented. |
@@ -149,7 +149,7 @@ These fields parse without error but behave differently from Go mihomo:
 | `nameserver-policy` key with `rule-set:` prefix | Resolved via rule-provider | Same — resolved via rule-provider (domain/classical); `ipcidr` behavior and missing provider are hard errors | — |
 | `IN-TYPE` with unknown value (e.g. `IN-TYPE,QUIC`) | Silently no-match | Hard parse error | A |
 | `PUT /configs` in-flight connections | Graceful handover | Cold reload, connections dropped + logged | A |
-| `PUT /configs` payload with raw YAML (not base64) | Accepted in some versions | 400 with helpful message | B |
+| `PUT /configs` payload with raw YAML (not base64) | Accepted in some versions | Accepted as a UTF-8 YAML/JSON document (also JSON); separated from base64 payload and under the RAM-scaled body cap | — |
 | `GET /configs` response includes null Option fields | Full struct with nulls | Only non-null fields returned | B |
 | `geodata-mode`, `geodata-loader`, `geoip-matcher`, `geosite-matcher` (flat or nested) | Valid fields | Accepted and merged onto the `geodata:` machinery; the unsupported selectors warn-once (nested wins over flat), even under `strict: true` | B |
 | `tcp-concurrent` unset | Upstream default `false` (sequential dials) | meow-rs default `true` — the existing candidate race is preserved unless the operator opts out | B |
@@ -505,10 +505,11 @@ available. This preserves domain for SNI and logging on the destination server.
 
 ### WireGuard
 
-Supported behind the `wireguard` Cargo feature — part of the `full` bundle, so
-the published release binaries carry it; `minimal` builds leave it out
-(ADR-0007 binary-size caps). The client is a userspace stack: a vendored
-boringtun 0.7.1 noise layer (ring replaced by RustCrypto) over smoltcp. Full
+The upstream userspace client lives behind the `wireguard` Cargo feature —
+part of the upstream `full` bundle, left out of `minimal`. The OpenWrt
+packages (`meow-tiny`, `meow`, `meow-full`) leave userspace WireGuard and
+the `listener-wireguard` inbound out; they carry `wireguard-kernel`, which
+configures the kernel's `wireguard`/`amneziawg` link for each node. Full
 field reference, compatibility table and Phase-1 scope:
 [wireguard.md](wireguard.md).
 
@@ -987,7 +988,7 @@ meow-rs uses Cargo feature flags where Go mihomo uses build tags:
 | Full app bundle | `meow-app/full` | on |
 | Minimal app bundle | `meow-app/minimal` | off |
 | AnyTLS outbound | `meow-app/anytls` (in `full`, not in `minimal`) | on |
-| WireGuard outbound | `meow-proxy/wireguard` (in `full`, not in `minimal`) | on |
+| WireGuard outbound | `meow-proxy/wireguard` (upstream `full`, not `minimal`; OpenWrt packages use `meow-proxy/wireguard-kernel`) | upstream on; OpenWrt kernel on |
 | Cloudflare WARP MASQUE outbound | `meow-app/masque` (in `full`, not in `minimal`) | on |
 | Logbook (bundles SQLite) | `meow-app/logbook` (in `full`, not in `minimal`) | on |
 | Traffic ledger (SQLite + public-suffix list) | `meow-app/traffic-ledger` (in `full`, not in `minimal`) | on |

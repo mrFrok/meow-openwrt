@@ -3,6 +3,12 @@
 Status: Implemented (M2.E design record; live feature list is maintained in [`crates/meow-app/Cargo.toml`](../../crates/meow-app/Cargo.toml))
 Owner: engineer-b
 
+> **meow-openwrt:** the OpenWrt packages build the `tiny`, `lightweight`,
+> `full` and `full-be` bundles below, not the upstream `full`/`minimal`
+> pair. `full` here omits upstream userspace `wireguard`,
+> `listener-wireguard`, `trusttunnel*` and `external-ui-download`, and uses
+> `wireguard-kernel` for WireGuard nodes.
+>
 > **Note:** Feature-gating (`full` / `minimal` bundles and ADR-0007 CI size caps) has
 > shipped, and `hickory-server` was replaced by in-tree `meow-dns` over `hickory-proto`.
 > For the authoritative list of current protocol, DNS, listener, and storage features

@@ -618,7 +618,9 @@ sing-tun's), and policy rules 9200–9205:
   meow's own sockets carry `routing-mark` (`0x2024` when unset) and bypass;
 - on OpenWrt, when fw4 runs in the same netns, an
   `/etc/nftables.d/0-meow-auto-redirect.nft` include accepts traffic to and
-  from the device, and fw4 is reloaded.
+  from the device, and fw4 is reloaded. The file carries a meow ownership
+  marker: a foreign file at that path is never overwritten, and the include
+  is removed only when the last live auto-redirect instance stops.
 
 Everything is removed on shutdown; a stale table from a crash is replaced
 at the next start. With `inet6-address` IPv6 gets the same chains

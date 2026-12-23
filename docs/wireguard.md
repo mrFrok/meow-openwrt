@@ -21,6 +21,15 @@ includes it; `minimal` builds leave it out
 build without the feature a `type: wireguard` node fails to parse with
 an error naming the feature.
 
+> **meow-openwrt:** the OpenWrt packages (`meow-tiny`, `meow`, `meow-full`)
+> omit the upstream userspace `wireguard` client and the `listener-wireguard`
+> inbound. Instead every package carries the fork's `wireguard-kernel`
+> client for `type: wireguard` nodes; see
+> [Kernel WireGuard (meow-openwrt)](#kernel-wireguard-meow-openwrt) for the
+> differences (kernel crypto, no `reserved`, no per-node `dns`, endpoint
+> resolved at link setup). Everything below describes the upstream userspace
+> client and inbound unless that section says otherwise.
+
 ## How it works
 
 Each `wireguard` node owns three pieces, built lazily on the first dial
@@ -249,6 +258,42 @@ hop's UDP association rather than fighting the same-loop mechanism:
 `dial_udp_conn`, so the interface-binding guarantee above carries over
 to the chained path unchanged.
 
+## Kernel WireGuard (meow-openwrt)
+
+In the OpenWrt packages `type: wireguard` uses the kernel's `wireguard`
+module, or `amneziawg` when `amnezia-wg-option` is present. Install the
+module (`kmod-wireguard` or `kmod-amneziawg`); the first dial creates a link
+named `mwg<node-hash>`, configures it over generic netlink, adds the
+`ip`/`ipv6` addresses and `allowed-ips`, and routes the node's flows through
+that link. The kernel does the handshake and packet crypto, so the router
+binary carries almost no extra code and MIPS CPUs avoid userspace crypto.
+Links and their policy rules are removed on adapter drop and at exit.
+
+Differences from the userspace client above:
+
+- `server` is resolved when the link is set up (first dial and after the
+  link disappears). `refresh-server-ip-interval` is accepted and ignored;
+  a config reload or adapter reset re-resolves it.
+- `pre-shared-key`, `private-key`, `public-key`, `ip`, `ipv6`, `mtu`,
+  `udp: true` (UDP is the tunnel transport; `udp: false` makes the adapter
+  reject UDP flows), `persistent-keepalive`, `allowed-ips` and
+  `dialer-proxy`/routing integration apply. The outer endpoint packets
+  carry meow's routing mark so TUN/auto-redirect does not recapture them.
+- `reserved`, `dns`, `remote-dns-resolve`, `ip-stack`,
+  `refresh-server-ip-interval` and `workers` are accepted with warnings
+  where applicable and ignored: destination hostnames resolve through
+  meow's normal DNS pipeline (rule-set/fake-IP/sniffer included) before
+  dialing through the link.
+- `amnezia-wg-option` is supported (v1 through v3.1 fields where the
+  installed module's family version understands them); v1.5-only `j1`-`j3`
+  and `itime` are warned and ignored. Invalid ranges are rejected at
+  config parse.
+- The inbound `listeners: - type: wireguard` is not part of the OpenWrt
+  packages.
+- A link left over from a crash is deleted and recreated on the next setup;
+  `amneziawg`'s H1-H4 encoding follows the module's advertised family
+  version. `notify`/`cleanup_all` runs on daemon shutdown.
+
 ## Known limitations (Phase-1)
 
 - **No AmneziaWG.** `amnezia-wg-option` on a node is a hard parse error
@@ -289,8 +334,8 @@ The mirror image of the node: meow as the WireGuard *server* — a static
 multi-peer responder that decrypts inner IPv4/IPv6 traffic and feeds it
 through the same route engine a `tun:` inbound uses. Semantically it is
 "a TUN carried over WireGuard"; the shape follows sing-box's `wireguard`
-inbound. Feature: `listener-wireguard` (meow-app `full`, never
-`minimal`); a build without it reports `needs feature
+inbound. Feature: `listener-wireguard` (upstream `full` bundle; not in
+the OpenWrt router packages); a build without it reports `needs feature
 'listener-wireguard'` at config validation.
 
 ```yaml

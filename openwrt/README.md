@@ -1,8 +1,12 @@
 # OpenWrt packaging
 
-Packaging sources for the official OpenWrt `.ipk` and `.apk` release artifacts
-(issues [#284](https://github.com/meow-rs/meow-rs/issues/284) and
-[#466](https://github.com/meow-rs/meow-rs/issues/466)).
+meow-openwrt builds `meow-tiny`, `meow` and `meow-full` from
+`openwrt/package/meow` in `.github/workflows/openwrt.yml` (or manually with
+`openwrt-fork/ci/build.sh` and `openwrt-fork/ci/package.sh`). Those packages
+install `/usr/bin/meow` only. The `meow/files`, `luci-app-meow` and helper
+scripts here are inherited upstream packaging pieces and are not part of the
+published router packages; see [`../docs/openwrt.md`](../docs/openwrt.md) and
+[`../README.md`](../README.md).
 
 - `build-ipk.sh` — assembles opkg-format `.ipk` packages from a prebuilt
   static musl binary, without the OpenWrt SDK. Run with no arguments for

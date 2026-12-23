@@ -12,14 +12,13 @@ keywords = ["proxy", "clash", "mihomo", "vpn", "networking"]
 categories = ["network-programming", "command-line-utilities"]
 
 [features]
-# Default = everything a release binary ships: all protocols/listeners/DNS.
-# TLS is BoringSSL everywhere (proxies, health probes, DoT/DoH, provider
-# fetches; ECH/uTLS included) — boring-sys is a hard requirement of the
-# `full` and `minimal` bundles alike, so every build needs cmake + a C++
-# compiler. `hysteria2` runs quiche on the same BoringSSL; no rustls.
+# Workspace default = `full`. The OpenWrt router packages build named
+# profiles instead: `tiny`, `lightweight`, `full` or `full-be` (big-endian).
+# TLS is BoringSSL on little-endian targets and rustls on big-endian targets
+# or with MEOW_TLS_BACKEND=rustls (see meow-transport/build.rs). BoringSSL
+# builds need cmake + a C++ compiler.
 default = ["full"]
-# Compatibility alias: BoringSSL is the only TLS backend now, so this is a
-# no-op kept for existing `--features boring-tls` invocations.
+# Compatibility alias kept for existing `--features boring-tls` invocations.
 boring-tls = []
 # Auto-download a third-party dashboard from `external-ui-url` (issue #223).
 # In `full`; excluded from `minimal` (ADR-0007 binary-size caps).
@@ -166,6 +165,9 @@ tiny = [
 lightweight = ["tiny", "ss", "ss-obfs", "ss-v2ray-plugin", "anytls", "vmess", "shadow-tls"]
 # `full` adds the BoringSSL-only pieces on top of `full-be`; upstream 0.31's
 # VLESS inbound (REALITY acceptor) and MASQUE outbound join it here.
+# The OpenWrt router packages deliberately omit upstream userspace
+# `wireguard`, `listener-wireguard`, `trusttunnel*` and `external-ui-download`;
+# WireGuard nodes use `wireguard-kernel`.
 full = [
     "full-be", "restls", "jls", "dns-quic", "api-tls", "listener-anytls",
     "listener-vless", "masque",
