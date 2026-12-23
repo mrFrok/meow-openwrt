@@ -1863,6 +1863,9 @@ struct RedirectGuard {
     _routes: policy_route::PolicyRoutes,
     listeners: Vec<tokio::task::JoinHandle<()>>,
     sets: Option<tokio::task::JoinHandle<()>>,
+    /// The nftables table and policy rules bake in the bypass mark;
+    /// pin it so runtime `routing-mark` changes cannot desynchronise them.
+    _mark_pin: meow_common::RoutingMarkPin,
 }
 
 #[cfg(target_os = "linux")]
@@ -1898,6 +1901,7 @@ impl TunListener {
         }
         #[cfg(feature = "listener-tproxy")]
         {
+            let mark_pin = meow_common::pin_routing_mark();
             let bypass = match meow_common::routing_mark() {
                 0 => {
                     meow_common::set_routing_mark(Some(auto_redirect::DEFAULT_BYPASS_MARK));
@@ -1983,6 +1987,7 @@ impl TunListener {
                 _routes: routes,
                 listeners,
                 sets,
+                _mark_pin: mark_pin,
             })
         }
     }

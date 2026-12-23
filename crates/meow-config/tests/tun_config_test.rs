@@ -788,6 +788,51 @@ tun:
 }
 
 #[tokio::test]
+async fn route_address_dns_expands_instead_of_emptying_with_explicit_nftset() {
+    let yaml = r#"
+dns:
+  enable: true
+  nftset:
+    ipv4: inet#meow#custom4
+tun:
+  enable: true
+  auto-route: true
+  auto-redirect: true
+  route-address-dns: true
+"#;
+    let cfg = load_config_from_str(yaml).await.expect("config must load");
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let ar = cfg.tun.auto_redirect.expect("auto-redirect on");
+    assert!(
+        !ar.route_address_dns,
+        "explicit dns.nftset must not narrow auto-redirect to its empty DNS set"
+    );
+    let nft = meow_config::effective_nftset(&cfg.raw).expect("explicit set stays active");
+    assert_eq!(nft.ipv4.expect("v4 set").set, "custom4");
+}
+
+#[tokio::test]
+async fn zero_routing_mark_with_auto_redirect_uses_bypass_mark() {
+    let yaml = r#"
+routing-mark: 0
+tun:
+  enable: true
+  auto-route: true
+  auto-redirect: true
+"#;
+    let cfg = load_config_from_str(yaml).await.expect("config must load");
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    assert_eq!(
+        meow_config::effective_routing_mark(&cfg.raw),
+        Some(meow_common::nftset::AUTO_REDIRECT_BYPASS_MARK)
+    );
+}
+
+#[tokio::test]
 async fn block_encrypted_dns_is_a_separate_opt_in() {
     let on = r#"
 tun:

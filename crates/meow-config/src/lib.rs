@@ -1455,7 +1455,23 @@ pub fn parse_tun_config_with_dns(
     dns: Option<&raw::RawDns>,
 ) -> anyhow::Result<TunConfig> {
     let range = dns.and_then(|d| d.fake_ip_range.as_deref());
-    let tun = parse_tun_config(tun, max_connections, range)?;
+    let mut tun = parse_tun_config(tun, max_connections, range)?;
+    // An explicit `dns.nftset` owns the answer hook's sets; if we left
+    // `route-address-dns` narrowing auto-redirect's capture to its own empty
+    // route4_dns set, almost nothing would be captured. Disable the
+    // auto-redirect DNS narrowing with a clear warning instead.
+    if let Some(ar) = tun.auto_redirect.as_mut() {
+        let explicit_nftset = dns
+            .and_then(|d| d.nftset.as_ref())
+            .is_some_and(|n| n.ipv4.is_some() || n.ipv6.is_some());
+        if ar.route_address_dns && explicit_nftset {
+            warn!(
+                "tun.route-address-dns: dns.nftset names its own sets; auto-redirect \
+                 capture is not narrowed to the empty route-address-dns set"
+            );
+            ar.route_address_dns = false;
+        }
+    }
     check_fake_ip_exclusions("tun", &tun.route_exclude_address, dns)?;
     Ok(tun)
 }
@@ -1640,6 +1656,7 @@ fn auto_redirect_on(raw: &raw::RawConfig) -> Option<&raw::RawTun> {
 /// load and reload.
 pub fn effective_routing_mark(raw: &raw::RawConfig) -> Option<u32> {
     raw.routing_mark
+        .filter(|mark| *mark != 0)
         .or_else(|| auto_redirect_on(raw).map(|_| meow_common::nftset::AUTO_REDIRECT_BYPASS_MARK))
 }
 
