@@ -37,9 +37,48 @@ const MARK_RULE_PRIORITY: u32 = 9101;
 pub const WG_MARK: u32 = 0x2025;
 const RT_TABLE_MAIN: u32 = 254;
 
-/// Links meow created and still owns (name → table, v4, v6): removed with
-/// their rules at exit by [`cleanup_all`].
-static LIVE: StdMutex<BTreeMap<String, (u32, bool, bool)>> = StdMutex::new(BTreeMap::new());
+/// Links meow created and still owns
+/// (name → (ifindex, table, v4, v6, mark)): removed with their rules at
+/// exit by [`cleanup_all`].
+static LIVE: StdMutex<BTreeMap<String, (u32, u32, bool, bool, u32)>> =
+    StdMutex::new(BTreeMap::new());
+/// Reference counts for the global `fwmark <mark> lookup main` rule, keyed
+/// by `(mark, ipv6)`: every kernel WireGuard link needs the rule (even a
+/// user-configured nonzero routing-mark), but it may only be removed when
+/// the last link using that mark/family drops.
+static MARK_RULES: StdMutex<BTreeMap<(u32, bool), usize>> = StdMutex::new(BTreeMap::new());
+
+fn acquire_mark_rule(mark: u32, v6: bool) -> std::io::Result<()> {
+    let mut users = MARK_RULES
+        .lock()
+        .map_err(|_| std::io::Error::other("wireguard mark-rule lock poisoned"))?;
+    let count = users.entry((mark, v6)).or_insert(0);
+    if *count == 0 {
+        netlink::rule_fwmark(mark, RT_TABLE_MAIN, MARK_RULE_PRIORITY, v6)?;
+    }
+    *count += 1;
+    Ok(())
+}
+
+fn release_mark_rule(mark: u32, v6: bool) {
+    let remove = if let Ok(mut users) = MARK_RULES.lock() {
+        let Some(count) = users.get_mut(&(mark, v6)) else {
+            return;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            users.remove(&(mark, v6));
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if remove {
+        let _ = netlink::rule_fwmark_del(mark, RT_TABLE_MAIN, MARK_RULE_PRIORITY, v6);
+    }
+}
 
 /// A parsed `type: wireguard` node.
 #[derive(Clone)]
@@ -64,27 +103,44 @@ struct Link {
     ifname: String,
     index: u32,
     table: u32,
+    mark: u32,
     v4: bool,
     v6: bool,
+    /// Whether this link acquired the global mark rule for each family.
+    rule_v4: bool,
+    rule_v6: bool,
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
         // A newer adapter for the same node may have replaced the link
         // under the same name (config reload): leave that one alone.
-        if netlink::link_index(&self.ifname).ok() != Some(self.index) {
-            return;
+        let same_link = netlink::link_index(&self.ifname).ok() == Some(self.index);
+        if same_link {
+            for v6 in [false, true] {
+                if (v6 && self.v6) || (!v6 && self.v4) {
+                    let _ = netlink::rule_del(&self.ifname, self.table, RULE_PRIORITY, v6);
+                }
+            }
+            let _ = netlink::link_del(&self.ifname);
         }
-        for v6 in [false, true] {
-            if (v6 && self.v6) || (!v6 && self.v4) {
-                let _ = netlink::rule_del(&self.ifname, self.table, RULE_PRIORITY, v6);
+        if self.rule_v4 {
+            release_mark_rule(self.mark, false);
+        }
+        if self.rule_v6 {
+            release_mark_rule(self.mark, true);
+        }
+        if let Ok(mut live) = LIVE.lock() {
+            if live
+                .get(&self.ifname)
+                .is_some_and(|entry| entry.0 == self.index)
+            {
+                live.remove(&self.ifname);
             }
         }
-        let _ = netlink::link_del(&self.ifname);
-        if let Ok(mut live) = LIVE.lock() {
-            live.remove(&self.ifname);
+        if same_link {
+            info!("wireguard: removed {}", self.ifname);
         }
-        info!("wireguard: removed {}", self.ifname);
     }
 }
 
@@ -105,6 +161,13 @@ fn node_hash(name: &str) -> u32 {
     })
 }
 
+/// Keep 24 bits of the name hash in the table id (below the reserved
+/// tables and < 2^31): the old low-16 mask made collision pairs share a
+/// routing table and replace each other's default route.
+fn table_id(h: u32) -> u32 {
+    0x6d00_0000 | (h & 0x00ff_ffff)
+}
+
 impl WireGuardAdapter {
     /// `inner` is the DIRECT the node dials with (resolver, timeouts); it
     /// gets bound to the node's link here.
@@ -113,7 +176,7 @@ impl WireGuardAdapter {
         let ifname = format!("mwg{h:08x}");
         Self {
             addr: format!("{}:{}", cfg.server, cfg.port),
-            table: 0x6d77_0000 | (h & 0xffff),
+            table: table_id(h),
             inner: inner.with_interface(&ifname),
             ifname,
             cfg,
@@ -177,23 +240,26 @@ fn setup(
         _ => e,
     })?;
     let index = netlink::link_index(ifname)?;
-    let link = Link {
-        ifname: ifname.to_owned(),
-        index,
-        table,
-        v4: cfg.ip.is_some(),
-        v6: cfg.ipv6.is_some(),
-    };
-    if let Ok(mut live) = LIVE.lock() {
-        live.insert(ifname.to_owned(), (table, link.v4, link.v6));
-    }
-    let fam = netlink::genl_family(kind)?.ok_or_else(|| {
-        std::io::Error::other(format!("no `{kind}` netlink family: install {package}"))
-    })?;
     let mark = match meow_common::routing_mark() {
         0 => WG_MARK,
         mark => mark,
     };
+    let mut link = Link {
+        ifname: ifname.to_owned(),
+        index,
+        table,
+        mark,
+        v4: cfg.ip.is_some(),
+        v6: cfg.ipv6.is_some(),
+        rule_v4: false,
+        rule_v6: false,
+    };
+    if let Ok(mut live) = LIVE.lock() {
+        live.insert(ifname.to_owned(), (index, table, link.v4, link.v6, mark));
+    }
+    let fam = netlink::genl_family(kind)?.ok_or_else(|| {
+        std::io::Error::other(format!("no `{kind}` netlink family: install {package}"))
+    })?;
     let allowed: Vec<(IpAddr, u8)> = if cfg.allowed_ips.is_empty() {
         vec![
             (Ipv4Addr::UNSPECIFIED.into(), 0),
@@ -230,8 +296,14 @@ fn setup(
         }
         netlink::default_route(index, table, v6)?;
         netlink::rule_add(ifname, table, RULE_PRIORITY, v6)?;
-        if meow_common::routing_mark() == 0 {
-            netlink::rule_fwmark(WG_MARK, RT_TABLE_MAIN, MARK_RULE_PRIORITY, v6)?;
+        // The link's encrypted UDP packets carry `mark`; a main-table rule
+        // keeps them out of TUN/auto-redirect policy routing for BOTH the
+        // default WG_MARK and a user-configured `routing-mark`.
+        acquire_mark_rule(mark, v6)?;
+        if v6 {
+            link.rule_v6 = true;
+        } else {
+            link.rule_v4 = true;
         }
     }
     info!(
@@ -262,20 +334,22 @@ fn relax_rp_filter(ifname: &str) {
 
 /// Delete every link meow created; for shutdown.
 pub fn cleanup_all() {
-    let links: Vec<(String, (u32, bool, bool))> = LIVE
+    let links: Vec<(String, (u32, u32, bool, bool, u32))> = LIVE
         .lock()
         .map(|l| l.iter().map(|(k, v)| (k.clone(), *v)).collect())
         .unwrap_or_default();
-    for (name, (table, v4, v6)) in links {
+    for (name, (index, table, v4, v6, mark)) in links {
         for (fam6, on) in [(false, v4), (true, v6)] {
             if on {
                 let _ = netlink::rule_del(&name, table, RULE_PRIORITY, fam6);
+                release_mark_rule(mark, fam6);
             }
         }
         let _ = netlink::link_del(&name);
+        let _ = index;
     }
-    for v6 in [false, true] {
-        let _ = netlink::rule_fwmark_del(WG_MARK, RT_TABLE_MAIN, MARK_RULE_PRIORITY, v6);
+    if let Ok(mut live) = LIVE.lock() {
+        live.clear();
     }
 }
 
@@ -321,6 +395,12 @@ impl ProxyAdapter for WireGuardAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_ids_keep_more_than_16_hash_bits() {
+        assert_ne!(table_id(0x0000_1234), table_id(0x0001_1234));
+        assert_eq!(table_id(0x1234_5678) & 0x00ff_ffff, 0x0034_5678);
+    }
 
     #[test]
     fn link_name_fits_ifnamsiz() {

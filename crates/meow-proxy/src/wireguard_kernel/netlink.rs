@@ -97,7 +97,16 @@ const WGALLOWEDIP_A_CIDR_MASK: u16 = 3;
 struct Msg {
     buf: Vec<u8>,
     nests: Vec<usize>,
+    /// Set when an attribute or the whole message would exceed netlink's
+    /// u16 nested lengths / our 64 KiB message bound. The encoder stays
+    /// infallible while building; `finish` turns this into an `io::Error`
+    /// instead of panicking under `panic=abort`.
+    too_large: bool,
 }
+
+/// Largest message we frame: nested attributes have u16 lengths, and the
+/// kernel's netlink skb path expects small control messages anyway.
+const MAX_MSG_BYTES: usize = 65_535;
 
 impl Msg {
     fn new(ty: u16, flags: u16, fixed: &[u8]) -> Self {
@@ -110,11 +119,26 @@ impl Msg {
         Self {
             buf,
             nests: Vec::new(),
+            too_large: false,
         }
     }
 
     fn attr(&mut self, ty: u16, data: &[u8]) -> &mut Self {
-        let len = u16::try_from(4 + data.len()).expect("netlink attribute fits u16");
+        if self.too_large {
+            return self;
+        }
+        let len = match u16::try_from(4 + data.len()) {
+            Ok(len) => len,
+            Err(_) => {
+                self.too_large = true;
+                return self;
+            }
+        };
+        let padded = (usize::from(len) + 3) & !3;
+        if self.buf.len().saturating_add(padded) > MAX_MSG_BYTES {
+            self.too_large = true;
+            return self;
+        }
         self.buf.extend_from_slice(&len.to_ne_bytes());
         self.buf.extend_from_slice(&ty.to_ne_bytes());
         self.buf.extend_from_slice(data);
@@ -135,6 +159,13 @@ impl Msg {
         self.attr(ty, &v.to_ne_bytes())
     }
     fn strz(&mut self, ty: u16, s: &str) -> &mut Self {
+        if self.too_large {
+            return self;
+        }
+        if s.len().saturating_add(1) > u16::MAX as usize - 4 {
+            self.too_large = true;
+            return self;
+        }
         let mut d = Vec::with_capacity(s.len() + 1);
         d.extend_from_slice(s.as_bytes());
         d.push(0);
@@ -142,6 +173,15 @@ impl Msg {
     }
 
     fn nest(&mut self, ty: u16) -> &mut Self {
+        if self.too_large {
+            self.nests.push(usize::MAX);
+            return self;
+        }
+        if self.buf.len().saturating_add(4) > MAX_MSG_BYTES {
+            self.too_large = true;
+            self.nests.push(usize::MAX);
+            return self;
+        }
         self.nests.push(self.buf.len());
         self.buf.extend_from_slice(&[0, 0]);
         self.buf
@@ -150,8 +190,17 @@ impl Msg {
     }
 
     fn end(&mut self) -> &mut Self {
-        let at = self.nests.pop().expect("nest/end pairs");
-        let len = u16::try_from(self.buf.len() - at).expect("nested attribute fits u16");
+        let Some(at) = self.nests.pop() else {
+            self.too_large = true;
+            return self;
+        };
+        if self.too_large || at == usize::MAX {
+            return self;
+        }
+        let Ok(len) = u16::try_from(self.buf.len().saturating_sub(at)) else {
+            self.too_large = true;
+            return self;
+        };
         self.buf[at..at + 2].copy_from_slice(&len.to_ne_bytes());
         self
     }
@@ -162,10 +211,17 @@ impl Msg {
         }
     }
 
-    fn finish(mut self) -> Vec<u8> {
-        let len = u32::try_from(self.buf.len()).expect("netlink message fits u32");
+    fn finish(mut self) -> io::Result<Vec<u8>> {
+        if self.too_large || !self.nests.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "netlink message exceeds its size limit",
+            ));
+        }
+        let len = u32::try_from(self.buf.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "netlink message too long"))?;
         self.buf[..4].copy_from_slice(&len.to_ne_bytes());
-        self.buf
+        Ok(self.buf)
     }
 }
 
@@ -176,18 +232,51 @@ fn socket(proto: i32) -> io::Result<OwnedFd> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: fd is a fresh, valid descriptor nobody else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // Never park a blocking pool thread forever on a lost ACK.
+    let timeout = libc::timeval {
+        tv_sec: 5,
+        tv_usec: 0,
+    };
+    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        // SAFETY: fd is valid and timeout points to a correctly sized timeval.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                opt,
+                (&raw const timeout).cast(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(fd)
 }
 
 /// Send one request, wait for its ACK; returns the payloads of data replies
 /// that came before it (the family lookup reads one).
 fn request(proto: i32, msg: Msg) -> io::Result<Vec<Vec<u8>>> {
     let fd = socket(proto)?;
-    let req = msg.finish();
-    // SAFETY: req is a valid buffer of req.len() bytes.
-    let n = unsafe { libc::send(fd.as_raw_fd(), req.as_ptr().cast(), req.len(), 0) };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
+    let req = msg.finish()?;
+    let sent = loop {
+        // SAFETY: req is a valid buffer of req.len() bytes.
+        let n = unsafe { libc::send(fd.as_raw_fd(), req.as_ptr().cast(), req.len(), 0) };
+        if n >= 0 {
+            break n;
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    };
+    if usize::try_from(sent).unwrap_or(0) != req.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "netlink: short send",
+        ));
     }
     let mut out = Vec::new();
     let mut buf = vec![0u8; 16 * 1024];
@@ -195,7 +284,11 @@ fn request(proto: i32, msg: Msg) -> io::Result<Vec<Vec<u8>>> {
         // SAFETY: buf is a valid writable buffer of buf.len() bytes.
         let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
         if n < 0 {
-            return Err(io::Error::last_os_error());
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
         }
         let mut rest = &buf[..usize::try_from(n).unwrap_or(0)];
         while rest.len() >= 16 {
@@ -206,6 +299,9 @@ fn request(proto: i32, msg: Msg) -> io::Result<Vec<Vec<u8>>> {
             }
             match ty {
                 NLMSG_ERROR => {
+                    if len < 20 {
+                        return Err(io::Error::other("netlink: short error reply"));
+                    }
                     let code = i32::from_ne_bytes(rest[16..20].try_into().expect("4 bytes"));
                     return if code == 0 {
                         Ok(out)
@@ -216,7 +312,11 @@ fn request(proto: i32, msg: Msg) -> io::Result<Vec<Vec<u8>>> {
                 NLMSG_DONE => return Ok(out),
                 _ => out.push(rest[16..len].to_vec()),
             }
-            rest = &rest[(len + 3) & !3..];
+            let aligned = (len + 3) & !3;
+            if aligned > rest.len() {
+                return Err(io::Error::other("netlink: truncated reply padding"));
+            }
+            rest = &rest[aligned..];
         }
     }
 }
@@ -602,7 +702,7 @@ mod tests {
     fn nested_lengths_are_patched() {
         let mut m = Msg::new(1, 0, &[]);
         m.nest(8).u16(1, 7).end();
-        let b = m.finish();
+        let b = m.finish().unwrap();
         assert_eq!(
             u32::from_ne_bytes(b[0..4].try_into().unwrap()) as usize,
             b.len()
@@ -610,6 +710,19 @@ mod tests {
         // nest header (4) + u16 attr padded (8)
         assert_eq!(u16::from_ne_bytes([b[16], b[17]]), 12);
         assert_eq!(u16::from_ne_bytes([b[18], b[19]]), 8 | NLA_F_NESTED);
+    }
+
+    #[test]
+    fn oversized_attributes_error_instead_of_panicking() {
+        let mut m = Msg::new(1, 0, &[]);
+        m.attr(1, &vec![0u8; usize::from(u16::MAX)]);
+        assert!(m.finish().is_err());
+        let mut m = Msg::new(1, 0, &[]);
+        m.strz(1, &"x".repeat(70_000));
+        assert!(m.finish().is_err());
+        let mut m = Msg::new(1, 0, &[]);
+        m.nest(8).nest(9).end().end();
+        assert!(m.finish().is_ok());
     }
 
     #[test]
