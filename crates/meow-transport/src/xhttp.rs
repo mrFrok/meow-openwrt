@@ -317,15 +317,20 @@ impl XhttpLayer {
             .send_request(request, wait, TransportError::Xhttp)
             .await?;
         // The upload's response only carries the server's keep-alive
-        // padding; read it so its window keeps moving.
+        // padding; read it so its window keeps moving. Tie the task to the
+        // tunnel: a dropped SplitStream aborts the drain (dropping the
+        // response future resets the request and releases the H2 lease)
+        // instead of leaking it when a server never answers or never ends
+        // the body.
         let lease = session.lease();
-        tokio::spawn(async move {
+        let drain = tokio::spawn(async move {
             RecvState::new(response).drain().await;
             drop(lease);
         });
         Ok(Box::new(SplitStream {
             download,
             upload: Upload::Stream(H2Stream::send_only(send)),
+            drain: Some(DrainGuard(drain.abort_handle())),
         }))
     }
 
@@ -347,6 +352,7 @@ impl XhttpLayer {
         Ok(Box::new(SplitStream {
             download,
             upload: Upload::Packets(PipeWriter(pipe)),
+            drain: None,
         }))
     }
 }
@@ -581,6 +587,16 @@ enum Upload {
 struct SplitStream {
     download: H2Stream,
     upload: Upload,
+    /// Stream-up upload-response drain task; aborted with the tunnel.
+    drain: Option<DrainGuard>,
+}
+
+struct DrainGuard(tokio::task::AbortHandle);
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl tokio::io::AsyncRead for SplitStream {
