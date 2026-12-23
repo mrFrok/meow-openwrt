@@ -4473,7 +4473,13 @@ fn parse_wireguard_kernel(
                         .parse::<u16>()
                         .map_err(|e| format!("wireguard[{name}]: amnezia-wg-option.{k}: {e}"))
                 };
-                Ok(Some(u32::from(p(hi)?) << 16 | u32::from(p(lo)?)))
+                let (lo, hi) = (p(lo)?, p(hi)?);
+                if lo > hi {
+                    return Err(format!(
+                        "wireguard[{name}]: amnezia-wg-option.{k}: {lo} > {hi}"
+                    ));
+                }
+                Ok(Some(u32::from(hi) << 16 | u32::from(lo)))
             };
             Some(Amnezia {
                 jc: u16k("jc")?,

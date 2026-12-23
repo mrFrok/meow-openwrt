@@ -1157,6 +1157,16 @@ fn wireguard_kernel_rejects_oversized_netlink_payloads() {
         .err()
         .expect("oversized i1 must reject");
     assert!(err.contains("4096"), "{err}");
+
+    let bad_range = format!(
+        "name: wg\ntype: wireguard\nserver: 203.0.113.9\nport: 51820\n\
+         private-key: {key}\npublic-key: {key}\nip: 10.0.0.2\n\
+         amnezia-wg-option:\n  rekey-after-time: '5-1'\n"
+    );
+    let err = parse_wireguard_kernel("wg", &proxy_config(&bad_range))
+        .err()
+        .expect("inverted range must reject");
+    assert!(err.contains("5 > 1"), "{err}");
 }
 
 #[cfg(feature = "vless")]
