@@ -95,7 +95,7 @@ Error cases (verbatim lifted from upstream `hub/route/proxies.go::getProxyDelay`
 |------|------|------|---------------|
 | `400` | `{"message": "Body invalid"}` (= `ErrBadRequest`) | `timeout` missing, not an integer, ≤0, or >65535; or `expected` unparseable | `render.JSON(w, r, ErrBadRequest)` |
 | `400` | `{"message": "Body invalid"}` | `url` missing (our stricter divergence; same body for simplicity) | — |
-| `404` | `{"message": "resource not found"}` (= `ErrNotFound`) | `:name` not in the proxy registry | middleware `findProxyByName` |
+| `404` | `{"message": "Resource not found"}` (= `ErrNotFound`) | `:name` not in the proxy registry | middleware `findProxyByName` |
 | `504` | `{"message": "Timeout"}` (= `ErrRequestTimeout`) | probe exceeded `timeout` | `render.Status(r, http.StatusGatewayTimeout)` |
 | `503` | `{"message": "An error occurred in the delay test"}` | probe transport error, TLS fail, unreachable, delay==0 | `newError("An error occurred in the delay test")` |
 
@@ -145,7 +145,7 @@ Error cases (verbatim from upstream `hub/route/groups.go::getGroupDelay`):
 | HTTP | Body | When |
 |------|------|------|
 | `400` | `{"message": "Body invalid"}` | `timeout` / `expected` unparseable or out of range |
-| `404` | `{"message": "resource not found"}` | `:name` not in the registry, **or** `:name` exists but is not a `ProxyGroup` — upstream returns 404 for both cases (`findProxyByName` rejects non-groups at the middleware layer for this route). We match. |
+| `404` | `{"message": "Resource not found"}` | `:name` not in the registry, **or** `:name` exists but is not a `ProxyGroup` — upstream returns 404 for both cases (`findProxyByName` rejects non-groups at the middleware layer for this route). We match. |
 | `504` | `{"message": "Timeout"}` | no member passed its probe by the `timeout` deadline (an empty group included) |
 
 All member probes run concurrently; the endpoint waits up to the
@@ -282,8 +282,8 @@ A PR implementing this spec must:
    stalls past the timeout — asserted by a test adapter that sleeps
    `timeout * 2` before completing its dial.
 6. Error status codes and `message` strings match upstream for: unknown
-   proxy (`404` "resource not found"), bad timeout (`400` "Body invalid"),
-   non-group name on group endpoint (`404` "resource not found"),
+   proxy (`404` "Resource not found"), bad timeout (`400` "Body invalid"),
+   non-group name on group endpoint (`404` "Resource not found"),
    probe timeout (**`504` "Timeout"**, not 408), probe error (**`503`
    "An error occurred in the delay test"**). Timeout out of u16 range
    is rejected as `400`.

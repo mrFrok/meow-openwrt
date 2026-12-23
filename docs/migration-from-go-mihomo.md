@@ -66,7 +66,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `proxies:` — HTTP CONNECT outbound | ✓ | Full parity (M1.B-3). |
 | `proxies:` — SOCKS5 outbound | ✓ | Full parity (M1.B-4). |
 | `proxies:` — Snell | ✓ | v3/v4/v5/v6, UDP-over-TCP, optional HTTP/TLS obfs (v3–v5), v6 `mode` (`default` / `unshaped` / `unsafe-raw`). |
-| `proxies:` — Hysteria2 | ✓ | QUIC TCP/UDP, Salamander obfs, port hopping; `down` bandwidth hint only (`up` is parsed but ignored — warns at load). |
+| `proxies:` — Hysteria2 | ✓ | QUIC TCP/UDP, Salamander obfs, port hopping; `down` bandwidth hint only (`up` is parsed but ignored — warns at load). Receive windows are clamped to the RAM-scaled per-connection share (MemTotal/16 split across `quic-connections`). |
 | `proxies:` — AnyTLS | ✓ | TCP + UDP (udp-over-tcp v2, opt in with `udp: true`). In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. |
 | `proxies:` — WireGuard | ✓ | Userspace WG client (vendored boringtun + smoltcp): standard WG, Cloudflare WARP `reserved`, and per-node in-tunnel `dns`. In the upstream `full` bundle; the OpenWrt router packages omit it and use the kernel `wireguard-kernel` client (`amnezia-wg-option` supported; `reserved`, `dns` and `remote-dns-resolve` accepted but not used) — see [wireguard.md](wireguard.md#kernel-wireguard-meow-openwrt). `amnezia-wg-option` on the userspace client is a hard error. `dialer-proxy` is supported with UDP-capable fronts only. |
 | `proxies:` — MASQUE | ✓ | Cloudflare WARP `type: masque` outbound (HTTP/3 `cf-connect-ip`, QUIC DATAGRAM over smoltcp, P-256 client key + server SPKI pin, TCP + optional UDP). In `full`, excluded from `minimal` — see [masque.md](masque.md). |
@@ -149,7 +149,7 @@ These fields parse without error but behave differently from Go mihomo:
 | `nameserver-policy` key with `rule-set:` prefix | Resolved via rule-provider | Same — resolved via rule-provider (domain/classical); `ipcidr` behavior and missing provider are hard errors | — |
 | `IN-TYPE` with unknown value (e.g. `IN-TYPE,QUIC`) | Silently no-match | Hard parse error | A |
 | `PUT /configs` in-flight connections | Graceful handover | Cold reload, connections dropped + logged | A |
-| `PUT /configs` payload with raw YAML (not base64) | Accepted in some versions | Accepted as a UTF-8 YAML/JSON document (also JSON); separated from base64 payload and under the RAM-scaled body cap | — |
+| `PUT /configs` payload with raw YAML (not base64) | Accepted in some versions | Accepted in the JSON `payload` field as raw UTF-8 YAML/JSON (or base64); capped at 16 MiB (`MAX_API_CONFIG_BYTES`) | — |
 | `GET /configs` response includes null Option fields | Full struct with nulls | Only non-null fields returned | B |
 | `geodata-mode`, `geodata-loader`, `geoip-matcher`, `geosite-matcher` (flat or nested) | Valid fields | Accepted and merged onto the `geodata:` machinery; the unsupported selectors warn-once (nested wins over flat), even under `strict: true` | B |
 | `tcp-concurrent` unset | Upstream default `false` (sequential dials) | meow-rs default `true` — the existing candidate race is preserved unless the operator opts out | B |
@@ -545,10 +545,11 @@ otherwise:
 
 - **TUIC** — not implemented.
 - **SSH** — niche; deferred.
-- **WireGuard** — supported behind the `wireguard` Cargo feature. Part of the
-  `full` bundle, so the published release binaries carry it; `minimal` builds
-  leave it out and a `type: wireguard` node there fails to parse with an error
-  naming the feature (ADR-0007 binary-size caps).
+- **WireGuard** — upstream userspace client behind the `wireguard` Cargo
+  feature (upstream `full` bundle; `minimal` leaves it out). The OpenWrt
+  router packages omit it and carry the kernel `wireguard-kernel` client
+  instead; a build with neither rejects `type: wireguard` naming the feature
+  (ADR-0007 binary-size caps).
 - **AnyTLS** — supported. Part of the `full` bundle, so the published release
   binaries carry it; `minimal` builds leave it out (ADR-0007 binary-size caps).
 

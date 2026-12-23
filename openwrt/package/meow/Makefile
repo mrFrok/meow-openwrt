@@ -34,6 +34,11 @@ include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
 
 # Cargo bundle = build variant name, unless overridden for an experiment.
 MEOW_FEATURES ?= $(BUILD_VARIANT)
+# Big-endian MIPS cannot build BoringSSL; use the rustls/quinn `full-be`
+# bundle for the full profile there, mirroring openwrt-fork/ci/build.sh.
+ifeq ($(ARCH)-$(BUILD_VARIANT),mips-full)
+  MEOW_FEATURES:=full-be
+endif
 RUST_PKG_FEATURES:=$(MEOW_FEATURES)
 
 # Size knobs (openwrt-fork/BENCHMARKS.md). The size profiles rebuild std with
@@ -149,7 +154,9 @@ endef
 
 define Package/meow-full/description
 $(call Package/meow/description/Default)
-  Full feature bundle (upstream userspace WireGuard, listener-wireguard,\n  TrustTunnel and external-ui-download omitted), logbook and traffic\n  ledger. WireGuard outbounds use the kernel module.
+  Full feature bundle (upstream userspace WireGuard, listener-wireguard,
+  TrustTunnel and external-ui-download omitted), logbook and traffic
+  ledger. WireGuard outbounds use the kernel module.
 endef
 
 define Build/Prepare

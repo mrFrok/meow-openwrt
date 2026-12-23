@@ -658,8 +658,10 @@ resolver not on the list still gets through.
 `route-address-dns` (meow) feeds a `timeout` set `route4_dns` from DNS
 answers: an answer whose domain the rules send anywhere but DIRECT adds its
 addresses (see [nftset.md](nftset.md) for the verdict and its limits). An
-address is captured from the first connection after its answer. With
-`dns.nftset` naming its own sets, those win and `route4_dns` stays empty.
+address is captured from the first connection after its answer. With an
+explicit `dns.nftset` naming its own sets, auto-redirect stops narrowing to
+`route4_dns` (warning at load) so normal route capture still applies and the
+explicit sets are filled by the answer hook.
 Rule-sets in `route-address-set` / `route-exclude-address-set` are
 followed: a provider refresh (or its first load after the TUN started)
 replaces the nftables sets in one transaction, no restart.

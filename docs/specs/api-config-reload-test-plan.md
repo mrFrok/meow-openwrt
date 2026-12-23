@@ -1,6 +1,12 @@
 # Test Plan: Config reload API — PUT /configs and GET /configs (M1.G-10)
 
 Status: **draft** — owner: pm. Last updated: 2026-04-18.
+
+> **Current behavior (meow-openwrt):** `payload` accepts raw YAML/JSON as
+> well as base64, a non-empty `payload` wins over `path`, and an empty or
+> absent path reloads the backing config file when one is configured. The
+> historical rows below that expect raw YAML or invalid base64 to return 400
+> predate that change; see `crates/meow-api/tests/api_test.rs`.
 Tracks: task #23. Companion to `docs/specs/api-config-reload.md`.
 
 Scope amendment (2026-09-05, [#510](https://github.com/meow-rs/meow-rs/issues/510)):
@@ -39,7 +45,7 @@ divergence. ADR-0002 Class cite (A or B) per `feedback_adr_0002_class_cite.md`.
 
 **In scope:**
 
-- `PUT /configs` — path-based reload, payload-based reload (base64 YAML),
+- `PUT /configs` — path-based reload, payload-based reload (raw or base64 YAML),
   `?force` semantics, auth enforcement, 400/204/401 response codes.
 - `GET /configs` — current config serialisation, `Option::None` field omission.
 - `AppState::reload()` — drain timeout, `connections_dropped` structured log,

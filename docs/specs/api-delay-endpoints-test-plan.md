@@ -90,7 +90,7 @@ from upstream; drift here breaks dashboards.
 
 | # | Case | Status | Body |
 |---|------|:------:|------|
-| B1 | `get_proxy_delay_unknown_proxy_404` | `404` | `{"message":"resource not found"}` |
+| B1 | `get_proxy_delay_unknown_proxy_404` | `404` | `{"message":"Resource not found"}` |
 | B2 | `get_proxy_delay_missing_url_400` | `400` | `{"message":"Body invalid"}` |
 | B3 | `get_proxy_delay_missing_timeout_400` | `400` | `{"message":"Body invalid"}` |
 | B4 | `get_proxy_delay_timeout_zero_400` | `400` | `{"message":"Body invalid"}` (`timeout=0`) |
@@ -147,8 +147,8 @@ and don't flake on loaded CI runners.
 
 | # | Case | Status | Body |
 |---|------|:------:|------|
-| F1 | `get_group_delay_not_a_group_404` | `404` | `{"message":"resource not found"}` — call endpoint on a standalone `Direct` proxy. Upstream returns 404 here (not 400) per the spec. |
-| F2 | `get_group_delay_unknown_name_404` | `404` | `{"message":"resource not found"}` |
+| F1 | `get_group_delay_not_a_group_404` | `404` | `{"message":"Resource not found"}` — call endpoint on a standalone `Direct` proxy. Upstream returns 404 here (not 400) per the spec. |
+| F2 | `get_group_delay_unknown_name_404` | `404` | `{"message":"Resource not found"}` |
 | F3 | `get_group_delay_missing_timeout_400` | `400` | `{"message":"Body invalid"}` |
 | F4 | `get_group_delay_timeout_too_large_400` | `400` | `{"message":"Body invalid"}` |
 

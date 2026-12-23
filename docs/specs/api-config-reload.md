@@ -50,8 +50,10 @@ from the original M1 design was never implemented.
 
 In scope:
 
-1. `PUT /configs` accepts either a JSON body with a `path` field (reload from
-   file) or a `payload` field (inline YAML as a base64-encoded string).
+1. `PUT /configs` accepts a JSON body with an optional `path` field (reload
+   from file) and/or a `payload` field (inline YAML, raw or base64-encoded).
+   A non-empty `payload` wins over `path`; an empty/absent path with no
+   payload reloads the daemon's backing config file.
 2. `?force=true` query parameter: if set, write the new config to disk and
    restart even if the config has parse errors. If unset and config is invalid,
    return 400 and leave current config unchanged.
@@ -100,8 +102,9 @@ Content-Type: application/json
 
 {"payload": "cG9ydDogNzg5MAo="}
 ```
-Where `payload` is the YAML config string, base64-encoded (standard encoding,
-no line breaks).
+Where `payload` is the YAML config string, either raw UTF-8 YAML/JSON (as
+mihomo sends) or base64-encoded (standard alphabet, no line breaks); both are
+capped at 16 MiB (`MAX_API_CONFIG_BYTES`).
 
 **Query parameter:**
 - `?force=true` — skip **semantic** validation (e.g., unknown proxy group names,
@@ -166,7 +169,7 @@ Authorization: Bearer <secret>
 
 | # | Case | Class | Rationale |
 |---|------|:-----:|-----------|
-| 1 | Upstream `payload` field contains raw YAML string (not base64) in some dashboard versions — inconsistent | B | We require base64 in M1 for clean JSON embedding. Clients that send raw YAML get 400 with a helpful message. |
+| 1 | Upstream `payload` field contains raw YAML string (not base64) in some dashboard versions — inconsistent | B | Raw YAML/JSON payloads are accepted (base64 is still tried first for historical meow-rs clients), bounded by the 16 MiB read cap. |
 | 2 | `?force=true` — upstream silently applies broken config; M1 logs errors prominently | B | We log each parse error as `error!` before proceeding under force. Same end result. |
 | 3 | GET /configs — upstream returns full Go struct including runtime state | B | M1 returns `RawConfig` fields only (static config, no runtime state). Runtime state is available via /proxies, /rules, /connections. |
 | 4 | In-flight connections dropped on reload — upstream attempts graceful handover | A | Cold reload is intentional M1 simplification. Documented prominently in response headers and logs. NOT a silent drop. |
@@ -297,7 +300,7 @@ line breaks. This matches what dashboard tools encode (MetaCubeXD, Yacd).
 
 1. `PUT /configs` with valid `path` → 204; new routing config active.
    Rebinding listeners to changed ports remains a separate M3 requirement.
-2. `PUT /configs` with valid `payload` (base64 YAML) → 204; same effect.
+2. `PUT /configs` with valid `payload` (raw YAML/JSON or base64 YAML) → 204; same effect.
 3. `PUT /configs` with invalid YAML → 400 with error message body;
    current config unchanged.
 4. `PUT /configs?force=true` with valid YAML but semantic errors (e.g., unknown
@@ -305,7 +308,9 @@ line breaks. This matches what dashboard tools encode (MetaCubeXD, Yacd).
 4b. `PUT /configs?force=true` with **invalid YAML** (syntax error) → 400;
    force flag does NOT override parse errors.
 5. `PUT /configs` without auth token → 401.
-6. `PUT /configs` body with neither `path` nor `payload` → 400.
+6. `PUT /configs` body with neither `path` nor `payload` → 400 unless a
+   backing config path is set (then it reloads that file); an empty `path`
+   with a backing file reloads it.
 7. `GET /configs` → 200 with JSON representation of current config fields.
 8. `GET /configs` → field values match current running config (e.g., `port`
    matches the actually-listening port).

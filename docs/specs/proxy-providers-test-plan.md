@@ -203,7 +203,7 @@ pre-loaded `Arc<ProxyProvider>` fixtures.
 |---|------|---------|
 | J1 | `get_providers_proxies_returns_all` | Two providers loaded. Response JSON contains both provider names as keys. Each entry has `name`, `type`, `vehicleType`, `updatedAt` fields. |
 | J2 | `get_providers_proxies_name_ok` | Single provider. Response matches the expected shape for one provider. |
-| J3 | `get_providers_proxies_name_404_on_unknown` | Unknown provider name → 404 with body `{"message":"resource not found"}`. |
+| J3 | `get_providers_proxies_name_404_on_unknown` | Unknown provider name → 404 with body `{"message":"Resource not found"}`. |
 | J4 | `get_providers_proxies_includes_proxy_health` **[guard-rail]** | Provider has health data for one proxy. `GET /providers/proxies/:name` response's `proxies` array entry contains a `history` array (may be empty but key must be present). Guards against omitting the health field entirely. |
 | J5 | `put_providers_proxies_name_returns_204` | `PUT /providers/proxies/:name` returns 204. |
 | J6 | `put_providers_proxies_name_triggers_refresh` | After `PUT`, await a brief settle, then `GET /providers/proxies/:name` reflects updated proxy list (use a mock that returns a different list on second call). |

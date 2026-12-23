@@ -14,7 +14,7 @@ Three mutually exclusive packages, plus optional UPX-packed variants:
 |---|---|---|
 | `meow-tiny` | `tiny` | Trojan, VLESS (Vision, Reality), Hysteria2, mux, DoH/DoT, mixed/TProxy/TUN inbounds, kernel WireGuard |
 | `meow` | `lightweight` | `tiny` plus Shadowsocks, AnyTLS, VMess, ShadowTLS |
-| `meow-full` | `full` | `full-be` plus restls and jls (BoringSSL builds only), DoQ/DoH3, HTTPS controller, AnyTLS/VLESS inbound servers and MASQUE; logbook and traffic ledger; kernel WireGuard |
+| `meow-full` | `full` | superset of `tiny`/`lightweight`: `full-be` plus restls and jls (BoringSSL builds only), DoQ/DoH3, HTTPS controller, AnyTLS/VLESS inbound servers and MASQUE; logbook and traffic ledger; kernel WireGuard |
 
 The routers packages carry **kernel WireGuard** (`wireguard-kernel`), not
 upstream's userspace client. The `full` bundle also omits upstream's
@@ -47,13 +47,13 @@ on older iptables firmware too.
 OpenWrt 25.12 and newer:
 
 ```sh
-apk add --allow-untrusted ./meow-tiny_0.32.0-1_aarch64_generic.apk
+apk add --allow-untrusted ./meow-tiny_0.33.3-1_aarch64_generic.apk
 ```
 
 OpenWrt 22.03 to 24.10:
 
 ```sh
-opkg install ./meow-tiny_0.32.0-1_aarch64_generic.ipk
+opkg install ./meow-tiny_0.33.3-1_aarch64_generic.ipk
 ```
 
 Validate a configuration before switching:
@@ -67,7 +67,7 @@ Runtime requirements for optional features:
 - `kmod-wireguard` or `kmod-amneziawg` for `type: wireguard` nodes (the
   kernel link is created on the first dial; `reserved`, per-node `dns`,
   `remote-dns-resolve` and `refresh-server-ip-interval` are ignored by kernel
-  mode).
+  mode, and `dialer-proxy` is rejected at parse).
 - `kmod-nft-tproxy` and `nftables` for transparent proxy listeners, and fw4
   for `tun.auto-redirect`'s `/etc/nftables.d/0-meow-auto-redirect.nft`
   include.

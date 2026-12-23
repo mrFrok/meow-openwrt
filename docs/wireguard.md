@@ -13,13 +13,15 @@ inbound. The config surface is mihomo-compatible: a `type: wireguard`
 entry copied out of a Clash Meta config loads unchanged, modulo the
 Phase-1 carve-outs under [Known limitations](#known-limitations-phase-1).
 
-Phase-1 scope is standard WireGuard only — no AmneziaWG and no kernel
-mode (see below). The adapter lives behind the `wireguard` Cargo
-feature: the `full` bundle — and therefore the release binaries —
-includes it; `minimal` builds leave it out
-([ADR-0007](adr/0007-m2-footprint-budget.md) binary-size caps). On a
-build without the feature a `type: wireguard` node fails to parse with
-an error naming the feature.
+Phase-1 scope for this userspace client is standard WireGuard only:
+AmneziaWG is rejected here, while meow-openwrt's kernel link client is a
+separate implementation described below. The adapter lives behind the
+`wireguard` Cargo feature: the
+upstream `full` bundle includes it and `minimal` leaves it out
+([ADR-0007](adr/0007-m2-footprint-budget.md) binary-size caps); the
+OpenWrt router packages omit it (see the note below). On a build without
+the feature a `type: wireguard` node fails to parse with an error naming
+the feature.
 
 > **meow-openwrt:** the OpenWrt packages (`meow-tiny`, `meow`, `meow-full`)
 > omit the upstream userspace `wireguard` client and the `listener-wireguard`
@@ -271,14 +273,17 @@ Links and their policy rules are removed on adapter drop and at exit.
 
 Differences from the userspace client above:
 
-- `server` is resolved when the link is set up (first dial and after the
-  link disappears). `refresh-server-ip-interval` is accepted and ignored;
-  a config reload or adapter reset re-resolves it.
+- `server` is resolved when the link is set up (first dial, or after the
+  link disappears; a config reload creates a new adapter and resolves it
+  again). `refresh-server-ip-interval` is accepted and ignored.
 - `pre-shared-key`, `private-key`, `public-key`, `ip`, `ipv6`, `mtu`,
   `udp: true` (UDP is the tunnel transport; `udp: false` makes the adapter
-  reject UDP flows), `persistent-keepalive`, `allowed-ips` and
-  `dialer-proxy`/routing integration apply. The outer endpoint packets
-  carry meow's routing mark so TUN/auto-redirect does not recapture them.
+  reject UDP flows), `persistent-keepalive`, `allowed-ips` and the routing
+  integration apply. The outer endpoint packets carry meow's routing mark
+  so TUN/auto-redirect does not recapture them.
+- `dialer-proxy` is rejected at config parse for kernel WireGuard (the
+  kernel link owns its UDP socket directly); use the route mark or an
+  outbound interface binding for the physical path.
 - `reserved`, `dns`, `remote-dns-resolve`, `ip-stack`,
   `refresh-server-ip-interval` and `workers` are accepted with warnings
   where applicable and ignored: destination hostnames resolve through
@@ -296,9 +301,10 @@ Differences from the userspace client above:
 
 ## Known limitations (Phase-1)
 
-- **No AmneziaWG.** `amnezia-wg-option` on a node is a hard parse error
-  (`'amnezia-wg-option' is not supported in this build`); the obfuscation
-  fields and the `<b>`/`<t>`/`<r>` DSL are planned for Phase-3.
+- **No AmneziaWG in the userspace client.** `amnezia-wg-option` on a node
+  is a hard parse error in the userspace build (`'amnezia-wg-option' is
+  not supported in this build`); the OpenWrt kernel client supports the
+  module's AmneziaWG fields (see above).
 - **`dialer-proxy` needs a UDP-capable front** — the WG endpoint's UDP
   transport rides the front hop's UDP association (`direct` with
   routing-mark, `ss`, `socks5`, a group whose live member supports
