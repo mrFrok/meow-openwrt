@@ -396,18 +396,23 @@ impl NameServerEntry {
         // fragment is a proxy or group name here as well; a dotted one stays
         // meow's SNI override. Without this a config moved over from mihomo
         // sent the proxy name as SNI and failed every TLS handshake.
-        if is_encrypted_form && query_proxy.is_none() {
+        let mut fragment_proxy: Option<String> = None;
+        let url_head: &str = if is_encrypted_form && query_proxy.is_none() {
             if let Some(idx) = head.find('#') {
                 let frag = head[idx + 1..].trim();
                 if !frag.is_empty() && !frag.contains('.') {
-                    return Ok(Self {
-                        url: NameServerUrl::parse(&head[..idx])?,
-                        proxy: Some(frag.to_string()),
-                    });
+                    fragment_proxy = Some(frag.to_string());
+                    &head[..idx]
+                } else {
+                    head.as_ref()
                 }
+            } else {
+                head.as_ref()
             }
-        }
-        let url = NameServerUrl::parse(head.as_ref())?;
+        } else {
+            head.as_ref()
+        };
+        let url = NameServerUrl::parse(url_head)?;
         // `?h3=` only reaches here on `https://` (validated above); apply it
         // to the parsed entry. `None` leaves the entry at `H3Policy::Off` —
         // `dns.prefer-h3` is applied later, by the config layer, so an
@@ -437,7 +442,7 @@ impl NameServerEntry {
         };
         Ok(Self {
             url,
-            proxy: query_proxy,
+            proxy: query_proxy.or(fragment_proxy),
         })
     }
 }
@@ -1855,6 +1860,21 @@ mod tests {
             NameServerEntry::parse("tls://h?x"),
             Err(NameServerParseError::InvalidHost(_))
         ));
+    }
+
+    #[test]
+    #[cfg(feature = "encrypted")]
+    fn entry_dotless_fragment_proxy_keeps_h3_policy() {
+        let e = NameServerEntry::parse("https://dns.google/dns-query?h3=true#Proxy").unwrap();
+        assert_eq!(e.proxy.as_deref(), Some("Proxy"));
+        match &e.url {
+            NameServerUrl::Https { h3, .. } => assert_eq!(
+                *h3,
+                crate::upstream::H3Policy::Force,
+                "h3 policy with #Proxy fragment must survive"
+            ),
+            other => panic!("unexpected url: {other:?}"),
+        }
     }
 
     #[test]

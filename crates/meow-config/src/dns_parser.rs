@@ -1253,8 +1253,10 @@ fn validate_node_policy_proxy_tags(
     registry: &HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
 ) -> anyhow::Result<()> {
     for value in map.values() {
-        for url in value.as_urls() {
-            let entry = NameServerEntry::parse(url)
+        // Expand `system://` / `dhcp://` exactly like the builder does, or
+        // these mihomo spellings fail validation before they can resolve.
+        for url in expand_system_nameservers(&value.as_urls()) {
+            let entry = NameServerEntry::parse(&url)
                 .map_err(|error| anyhow::anyhow!("dns.proxy-server-nameserver-policy: {error}"))?;
             if let Some(name) = entry.proxy {
                 let proxy = registry.get(name.as_str()).ok_or_else(|| {
@@ -6658,6 +6660,17 @@ dns:
             .unwrap()
             .nameservers[0]
             .is_proxied());
+    }
+
+    #[tokio::test]
+    async fn node_policy_accepts_system_nameserver_spelling() {
+        let cfg = node_policy_config(
+            "dns:\n  enable: true\n  nameserver: [rcode://success]\n  \
+             proxy-server-nameserver: [rcode://success]\n  \
+             proxy-server-nameserver-policy:\n    node.test: system://\n",
+        )
+        .await;
+        assert!(cfg.proxy_resolver.is_some());
     }
 
     #[tokio::test]
