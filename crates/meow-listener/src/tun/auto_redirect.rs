@@ -309,25 +309,29 @@ fn family<A: Family>(dev: &str, bypass: u32, dns_set: bool, f: &Fam<A>) -> Strin
             A::TYPE
         );
     }
-    // Destination filters shared by every chain: local, excluded and (when
-    // narrowed) not-routed destinations are left alone.
-    let mut filter =
+    // Destination filters shared by every chain: local and excluded
+    // destinations are left alone — checked BEFORE DNS DNAT so a split-
+    // horizon LAN resolver is never hijacked. Route narrowing applies
+    // after DNS (the route-set contains destinations, not DNS servers).
+    let local_filter =
         format!("\t\t{kw} daddr @local{sx} return\n\t\t{kw} daddr @exclude{sx} return\n");
+    let mut route_filter = String::new();
     match (f.route.is_some(), dns_set) {
         (true, true) => {
             let _ = writeln!(
-                filter,
+                route_filter,
                 "\t\t{kw} daddr != @route{sx} {kw} daddr != @route{sx}_dns return"
             );
         }
         (true, false) => {
-            let _ = writeln!(filter, "\t\t{kw} daddr != @route{sx} return");
+            let _ = writeln!(route_filter, "\t\t{kw} daddr != @route{sx} return");
         }
         (false, true) => {
-            let _ = writeln!(filter, "\t\t{kw} daddr != @route{sx}_dns return");
+            let _ = writeln!(route_filter, "\t\t{kw} daddr != @route{sx}_dns return");
         }
         (false, false) => {}
     }
+    let filter = format!("{local_filter}{route_filter}");
     let dns_out = f.dns_target.map_or(String::new(), |t| {
         format!("\t\toifname != \"lo\" udp dport 53 dnat {kw} to {t}\n")
     });
@@ -340,7 +344,7 @@ fn family<A: Family>(dev: &str, bypass: u32, dns_set: bool, f: &Fam<A>) -> Strin
 \t\ttype nat hook output priority mangle; policy accept;
 \t\tmeta nfproto != {nf} return
 \t\tmeta mark {bypass} return
-{dns_out}{filter}\t\tmeta l4proto tcp redirect to :{port}
+{local_filter}{dns_out}{route_filter}\t\tmeta l4proto tcp redirect to :{port}
 \t}}
 \tchain output_udp{sx} {{
 \t\ttype route hook output priority mangle; policy accept;
@@ -355,7 +359,7 @@ fn family<A: Family>(dev: &str, bypass: u32, dns_set: bool, f: &Fam<A>) -> Strin
 \t\ttype nat hook prerouting priority dstnat + 1; policy accept;
 \t\tmeta nfproto != {nf} return
 \t\tiifname \"{dev}\" return
-{dns_pre}{filter}\t\tmeta l4proto tcp redirect to :{port}
+{local_filter}{dns_pre}{route_filter}\t\tmeta l4proto tcp redirect to :{port}
 \t\tmeta l4proto {{ {icmp}, udp }} meta mark set {route} ct mark set meta mark
 \t}}
 \tchain prerouting_udp{sx} {{
@@ -364,7 +368,6 @@ fn family<A: Family>(dev: &str, bypass: u32, dns_set: bool, f: &Fam<A>) -> Strin
 \t\tmeta l4proto != {{ {icmp}, udp }} return
 \t\tiifname \"{dev}\" return
 \t\tct mark {route} meta mark set ct mark return
-\t\tmeta mark set {bypass} ct mark set meta mark
 \t}}
 "
     );
@@ -490,7 +493,11 @@ pub(super) fn local_ranges(
     tun6: Option<Ipv6Net>,
 ) -> (Vec<Range<Ipv4Addr>>, Vec<Range<Ipv6Addr>>) {
     let mut r4 = vec![
+        net_range(Ipv4Net::new_assert(Ipv4Addr::new(0, 0, 0, 0), 8)),
         net_range(Ipv4Net::new_assert(Ipv4Addr::new(127, 0, 0, 0), 8)),
+        net_range(Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 0, 0), 16)),
+        net_range(Ipv4Net::new_assert(Ipv4Addr::new(224, 0, 0, 0), 4)),
+        (Ipv4Addr::BROADCAST, Ipv4Addr::BROADCAST),
         net_range(tun4.trunc()),
     ];
     let mut r6 = vec![
@@ -735,5 +742,39 @@ mod tests {
         assert!(s.contains(
             "set local6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\telements = { fe80::-febf:"
         ));
+    }
+    #[test]
+    fn ruleset_filters_local_and_excluded_destinations_before_dns_dnat() {
+        let p = Params {
+            dev: "Meta".into(),
+            bypass_mark: DEFAULT_BYPASS_MARK,
+            dns_set: false,
+            v4: fam4(
+                None,
+                vec![(a("192.168.1.10"), a("192.168.1.10"))],
+                Some(a("198.18.0.2")),
+            ),
+            v6: None,
+        };
+        let s = ruleset(&p);
+        let local = s.find("ip daddr @exclude4 return").unwrap();
+        let dns = s.find("udp dport 53 dnat").unwrap();
+        assert!(local < dns, "local/exclude must be checked before DNS DNAT");
+    }
+
+    #[test]
+    fn local_ranges_exempt_ipv4_special_destinations() {
+        let tun = "198.18.0.0/30".parse::<Ipv4Net>().unwrap();
+        let (r4, _) = local_ranges(tun, None);
+        let contains = |addr: Ipv4Addr| r4.iter().any(|&(s, e)| s <= addr && addr <= e);
+        for addr in [
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(169, 254, 1, 1),
+            Ipv4Addr::new(224, 0, 0, 251),
+            Ipv4Addr::BROADCAST,
+        ] {
+            assert!(contains(addr), "{addr} must not be captured");
+        }
+        assert!(!contains(Ipv4Addr::new(8, 8, 8, 8)));
     }
 }
