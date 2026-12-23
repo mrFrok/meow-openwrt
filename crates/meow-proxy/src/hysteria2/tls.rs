@@ -315,9 +315,13 @@ mod tests {
             (w.max_conn, w.initial_conn, w.max_stream),
             (6 * M, 6 * M, 6 * M)
         );
-        // A 64 MB router's 4 MiB budget is shared across four connections
-        // (1 MiB floor): 4 × 1 MiB, not 4 × 2 MiB.
+        // A 64 MB router's 4 MiB budget is shared across four connections:
+        // 4 × 1 MiB, not 4 × 2 MiB.
         assert_eq!(auto(Some(64 * M), 4).max_conn, M);
+        // At the pool maximum of eight it still stays inside the 4 MiB
+        // budget (8 × 512 KiB), never 8 × 1 MiB.
+        assert_eq!(auto(Some(64 * M), 8).max_conn, M / 2);
+        assert_eq!(auto(Some(64 * M), 8).max_conn * 8, 4 * M);
         // A configured window cannot exceed the per-connection share.
         let cfg = super::super::ReceiveWindows {
             max_conn: Some(32 * M),

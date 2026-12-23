@@ -18,6 +18,9 @@ pub(super) const MAX_CONCURRENT_STREAMS: u64 = 1024;
 pub(super) const DGRAM_QUEUE_LEN: usize = 1024;
 /// quic-go's ceiling (1500 − IPv6 40 − UDP 8); PMTUD finds the path's.
 pub(crate) const MAX_SEND_UDP_PAYLOAD: usize = 1452;
+/// Smallest per-connection share when the RAM budget is split across the
+/// maximum supported pool width (8 × 512 KiB = 4 MiB on a 64 MB router).
+const MIN_PER_CONN_WINDOW: u64 = 256 * 1024;
 
 /// Flow-control windows in effect, bytes.
 #[derive(Debug, PartialEq, Eq)]
@@ -33,8 +36,11 @@ pub(super) struct Windows {
 /// the server sends parks a whole window in this process, and the stock
 /// 20-24 MiB per connection is a third of a 64 MB router (meow-openwrt;
 /// tunbench, 20 Mbit/s client: 29-33 MB anon). With `connections` parallel
-/// connections that budget is shared between them (floor 2 MiB each).
-/// Initials never exceed their ceilings.
+/// connections (capped at the pool maximum of 8 by the parser) that budget
+/// is shared between them, so the pool total stays within `budget`.
+/// Initials never exceed their ceilings. Explicit windows are clamped too:
+/// a provider payload must not be able to request an unbounded receive
+/// window and defeat the RAM scaling.
 pub(super) fn resolve_windows(
     cfg: super::ReceiveWindows,
     mem_total: Option<u64>,
@@ -43,11 +49,8 @@ pub(super) fn resolve_windows(
     let budget = mem_total.map_or(MAX_CONN_WINDOW, |m| {
         (m / 16).clamp(MIN_AUTO_CONN_WINDOW, MAX_CONN_WINDOW)
     });
-    // Share the RAM budget across parallel connections, with a 1 MiB floor
-    // (64 MB fused into 4 connections stays at the 4 MiB total budget).
-    // Explicit values are clamped too: a provider payload must not be able
-    // to request an unbounded receive window and defeat the RAM scaling.
-    let per_conn = (budget / connections.max(1) as u64).max(MIN_AUTO_CONN_WINDOW / 4);
+    let connections = connections.clamp(1, super::client::MAX_QUIC_CONNECTIONS) as u64;
+    let per_conn = (budget / connections).max(MIN_PER_CONN_WINDOW);
     let max_conn = cfg.max_conn.unwrap_or(per_conn).min(per_conn);
     // An explicit `max_stream` is clamped too: conn >= stream always holds.
     let max_stream = cfg.max_stream.unwrap_or(MAX_STREAM_WINDOW).min(max_conn);

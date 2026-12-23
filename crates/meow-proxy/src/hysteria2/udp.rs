@@ -216,9 +216,8 @@ impl UdpSession {
             let message = self.packets.recv().await.ok_or(Error::Closed)?;
             // A malformed fragment set is one bad datagram, not a reason to
             // tear down the whole UDP association (upstream drops it too).
-            match self.defragger.feed(message) {
-                Ok(Some(message)) => return Ok((message.data, message.addr)),
-                Ok(None) | Err(_) => continue,
+            if let Some(message) = self.defragger.feed(message) {
+                return Ok((message.data, message.addr));
             }
         }
     }
@@ -308,29 +307,29 @@ impl UdpDefragger {
         }
     }
 
-    fn feed(&mut self, message: UdpMessage) -> Result<Option<UdpMessage>> {
+    fn feed(&mut self, message: UdpMessage) -> Option<UdpMessage> {
         if message.frag_count == 0 {
             // A zero-fragment packet cannot be reassembled; drop it like
             // any other single bad datagram.
-            return Ok(None);
+            return None;
         }
         if message.frag_count == 1 {
-            return Ok(Some(message));
+            return Some(message);
         }
         // Only fragmented messages touch the map; whole ones (nearly all)
         // skip the clock read and the scan.
         self.evict_stale();
         if message.frag_id >= message.frag_count {
-            return Ok(None);
+            return None;
         }
         if !self.packets.contains_key(&message.packet_id)
             && self.packets.len() >= MAX_PENDING_DEFRAG_PACKETS
         {
-            return Ok(None);
+            return None;
         }
         let pending_fragments: usize = self.packets.values().map(|p| p.fragments.len()).sum();
         if pending_fragments >= MAX_PENDING_DEFRAG_FRAGMENTS {
-            return Ok(None);
+            return None;
         }
 
         let total = message.frag_count;
@@ -343,24 +342,24 @@ impl UdpDefragger {
             *item = FragmentPacket::new(total);
         }
         if item.fragments.iter().any(|(id, _)| *id == message.frag_id) {
-            return Ok(None);
+            return None;
         }
         if item.bytes.saturating_add(message.data.len()) > MAX_UDP_SIZE {
             // Drop the malformed set wholesale instead of growing it.
             self.packets.remove(&message.packet_id);
-            return Ok(None);
+            return None;
         }
         item.bytes += message.data.len();
         item.fragments.push((message.frag_id, message));
         item.received += 1;
         if item.received != usize::from(total) {
-            return Ok(None);
+            return None;
         }
         let item = self
             .packets
             .remove(&packet_id)
             .expect("fragment packet exists");
-        Ok(reassemble(item))
+        reassemble(item)
     }
 
     fn evict_stale(&mut self) {
@@ -460,8 +459,8 @@ mod tests {
             data: b"llo".to_vec(),
             ..first.clone()
         };
-        assert!(defragger.feed(first).unwrap().is_none());
-        let complete = defragger.feed(second).unwrap().unwrap();
+        assert!(defragger.feed(first).is_none());
+        let complete = defragger.feed(second).unwrap();
         assert_eq!(complete.data, b"hello");
     }
 
@@ -479,7 +478,7 @@ mod tests {
                 data: vec![0u8; MAX_UDP_SIZE / 2 + 1],
             };
             total += message.data.len();
-            assert!(defragger.feed(message).unwrap().is_none());
+            assert!(defragger.feed(message).is_none());
         }
         assert!(total > MAX_UDP_SIZE);
         assert!(
@@ -501,8 +500,8 @@ mod tests {
             data: b"!".to_vec(),
             ..a.clone()
         };
-        assert!(defragger.feed(a).unwrap().is_none());
-        let done = defragger.feed(b).unwrap().unwrap();
+        assert!(defragger.feed(a).is_none());
+        let done = defragger.feed(b).unwrap();
         assert_eq!(done.data, b"ok!");
     }
 
@@ -519,7 +518,7 @@ mod tests {
                     addr: "127.0.0.1:53".into(),
                     data: vec![1],
                 };
-                assert!(defragger.feed(message).unwrap().is_none());
+                assert!(defragger.feed(message).is_none());
             }
         }
         let held: usize = defragger.packets.values().map(|p| p.fragments.len()).sum();
@@ -540,7 +539,7 @@ mod tests {
             addr: "127.0.0.1:53".into(),
             data: b"bad".to_vec(),
         };
-        assert!(defragger.feed(zero).unwrap().is_none());
+        assert!(defragger.feed(zero).is_none());
 
         // Fill table to MAX_PENDING_DEFRAG_PACKETS; extra packet IDs must be dropped.
         for pid in 0..(MAX_PENDING_DEFRAG_PACKETS as u16 + 10) {
@@ -552,7 +551,7 @@ mod tests {
                 addr: "127.0.0.1:53".into(),
                 data: b"x".to_vec(),
             };
-            assert!(defragger.feed(frag).unwrap().is_none());
+            assert!(defragger.feed(frag).is_none());
         }
         assert_eq!(defragger.packets.len(), MAX_PENDING_DEFRAG_PACKETS);
     }
