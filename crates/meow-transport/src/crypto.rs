@@ -371,17 +371,20 @@ pub fn p256_public_uncompressed() -> Result<Vec<u8>, CryptoError> {
     }
     #[cfg(not(boring))]
     {
-        use p256::elliptic_curve::sec1::ToEncodedPoint as _;
-        // A random 32-byte string is a valid scalar with overwhelming
-        // probability; retry the rare one that is not.
-        for _ in 0..8 {
-            let mut d = [0u8; 32];
-            rand_bytes(&mut d)?;
-            if let Ok(sk) = p256::SecretKey::from_slice(&d) {
-                return Ok(sk.public_key().to_encoded_point(false).as_bytes().to_vec());
-            }
-        }
-        Err(CryptoError)
+        // ring is already linked by the TLS feature and builds on the
+        // big-endian targets where BoringSSL does not; its ECDSA P-256
+        // public key is the 65-byte uncompressed SEC1 point (0x04 || X || Y).
+        use ring::signature::KeyPair as _;
+        let rng = ring::rand::SystemRandom::new();
+        let alg = &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING;
+        let pkcs8 =
+            ring::signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).map_err(|_| CryptoError)?;
+        let key = ring::signature::EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng)
+            .map_err(|_| CryptoError)?;
+        let point = key.public_key().as_ref();
+        (point.len() == 65 && point[0] == 0x04)
+            .then(|| point.to_vec())
+            .ok_or(CryptoError)
     }
 }
 
