@@ -8,8 +8,8 @@ use meow_common::{
     with_dial_timeout, ConnType, InboundRouteOverride, Metadata, Network, TcpKeepaliveConfig,
 };
 use meow_tunnel::{
-    no_write_bytes_view, proxy_conn_tcp_view, proxy_conn_write_bytes_view, tcp_view, MatchedRule,
-    RelayOptions, ResolvedTarget, Tunnel, UsingProxy, RELAY_BUF_SIZE,
+    no_write_bytes_view, proxy_conn_tcp_view, proxy_conn_write_bytes_view, tcp_view, DialVia,
+    MatchedRule, RelayOptions, ResolvedTarget, Tunnel, UsingProxy, RELAY_BUF_SIZE,
 };
 use std::collections::HashSet;
 use std::future::Future;
@@ -57,6 +57,7 @@ pub struct TProxyListener {
     /// `listeners[].proxy`/`rule` — the named-listener route override
     /// stamped onto every flow's `Metadata` (TCP and UDP TPROXY).
     route_override: Option<InboundRouteOverride>,
+    client_acl: Option<Arc<meow_common::LanAcl>>,
 }
 
 /// Abort the UDP multiplexer if the TCP listener frame exits or is
@@ -136,6 +137,7 @@ impl TProxyListener {
             tcp_keepalive: TcpKeepaliveConfig::default(),
             prepared: None,
             route_override: None,
+            client_acl: None,
         }
     }
 
@@ -202,6 +204,11 @@ impl TProxyListener {
     /// UDP TPROXY path alike).
     pub fn with_route_override(mut self, ov: Option<InboundRouteOverride>) -> Self {
         self.route_override = ov;
+        self
+    }
+
+    pub fn with_client_acl(mut self, acl: Option<Arc<meow_common::LanAcl>>) -> Self {
+        self.client_acl = acl;
         self
     }
 
@@ -383,6 +390,7 @@ impl TProxyListener {
             let udp_port = bound_addr.port();
             let udp_addrs = local_addrs.clone();
             let udp_override = self.route_override.clone();
+            let udp_client_acl = self.client_acl.clone();
             // `run_udp` retries socket errors internally and only ends via
             // abort. Keep an abort handle scoped to this frame so both
             // ingress sockets and their reply dispatcher die with the TCP
@@ -397,6 +405,7 @@ impl TProxyListener {
                     udp_port,
                     udp_addrs,
                     udp_override,
+                    udp_client_acl,
                 )
                 .await;
             });
@@ -458,7 +467,8 @@ impl TProxyListener {
         let transparent = self.transparent;
         let tcp_keepalive = self.tcp_keepalive;
         let route_override = self.route_override;
-        bounded_accept_loop(listener, max_connections, name.clone(), {
+        let client_acl = self.client_acl;
+        bounded_accept_loop(listener, max_connections, name.clone(), client_acl, {
             move |stream, src_addr| {
                 let tunnel = tunnel.clone();
                 let sniffer = sniffer.clone();
@@ -508,6 +518,7 @@ async fn bounded_accept_loop<F, Fut>(
     listener: TcpListener,
     max_connections: usize,
     name: String,
+    client_acl: Option<Arc<meow_common::LanAcl>>,
     mut handle: F,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
@@ -525,6 +536,37 @@ where
     let mut accept_backoff = meow_common::ErrorBackoff::new();
 
     loop {
+        // Log, back off, and continue on accept errors (matching mixed.rs)
+        // rather than propagating: a transient EMFILE/ECONNABORTED must not
+        // tear down `run_on`'s `_firewall` guard and take the redirect rules
+        // with it. Loud only when the backoff engaged (socket-level failure,
+        // error! so fd-exhaustion events are visible at default log levels);
+        // per-connection errors are queue progress and stay at debug!.
+        let (stream, src_addr) = match listener.accept().await {
+            Ok(v) => {
+                accept_backoff.succeeded();
+                v
+            }
+            Err(e) => {
+                if accept_backoff.failed(&e).await {
+                    error!("TProxy listener '{}' accept error: {e}", name);
+                } else {
+                    debug!("TProxy listener '{}' accept error: {e}", name);
+                }
+                continue;
+            }
+        };
+
+        if let Some(acl) = &client_acl {
+            if !acl.allows(src_addr.ip()) {
+                debug!(
+                    "TProxy listener '{}' dropped {src_addr}: rejected by client ACL",
+                    name
+                );
+                continue;
+            }
+        }
+
         let permit = if let Some(sem) = &conn_limit {
             let sem = Arc::clone(sem);
             if sem.available_permits() == 0 && !warned_saturated {
@@ -546,28 +588,6 @@ where
             }
         } else {
             None
-        };
-
-        // Log, back off, and continue on accept errors (matching mixed.rs)
-        // rather than propagating: a transient EMFILE/ECONNABORTED must not
-        // tear down `run_on`'s `_firewall` guard and take the redirect rules
-        // with it. Loud only when the backoff engaged (socket-level failure,
-        // error! so fd-exhaustion events are visible at default log levels);
-        // per-connection errors are queue progress and stay at debug!.
-        let (stream, src_addr) = match listener.accept().await {
-            Ok(v) => {
-                accept_backoff.succeeded();
-                v
-            }
-            Err(e) => {
-                drop(permit);
-                if accept_backoff.failed(&e).await {
-                    error!("TProxy listener '{}' accept error: {e}", name);
-                } else {
-                    debug!("TProxy listener '{}' accept error: {e}", name);
-                }
-                continue;
-            }
         };
 
         let fut = handle(stream, src_addr);
@@ -679,10 +699,10 @@ pub fn bind_tcp(addr: SocketAddr, transparent: bool) -> std::io::Result<TcpListe
               the non-unix arm is infallible but must match the signature"
 )]
 fn local_addr_snapshot(bound: SocketAddr) -> Option<HashSet<IpAddr>> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        if let Some(addrs) = crate::local_interface_addrs() {
-            return Some(addrs);
+        if let Some(addrs) = meow_common::local_interface_addrs() {
+            return Some(addrs.into_iter().collect());
         }
         warn!(
             "tproxy: could not enumerate local interface addresses — a same-port \
@@ -691,10 +711,8 @@ fn local_addr_snapshot(bound: SocketAddr) -> Option<HashSet<IpAddr>> {
         let _ = bound;
         None
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
-        // No `getifaddrs` walk wired up for this platform — the minimal
-        // self set is the bound address itself plus loopbacks.
         let mut addrs = HashSet::new();
         if !bound.ip().is_unspecified() {
             addrs.insert(bound.ip());
@@ -741,6 +759,21 @@ pub(super) fn is_safe_orig_dst(
         || dst_ip == IpAddr::V4(std::net::Ipv4Addr::BROADCAST))
 }
 
+/// Whether a tproxy flow originated on this host rather than a routed
+/// LAN/external peer. Checked against the host's local interface address
+/// snapshot (`local_addrs`) instead of trusting `self.firewall`: a
+/// wildcard-bound managed listener can still receive redirected LAN/VM
+/// traffic, while an externally managed local OUTPUT listener (`firewall:
+/// false`, including `transparent: true` / `udp: true`) legitimately carries
+/// host-local flows.
+pub(super) fn is_local_tproxy_source(
+    src_ip: IpAddr,
+    local_addrs: Option<&HashSet<IpAddr>>,
+) -> bool {
+    let src_ip = src_ip.to_canonical();
+    src_ip.is_loopback() || local_addrs.is_some_and(|set| set.contains(&src_ip))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "each argument is per-listener state the accept loop snapshots \
@@ -779,12 +812,14 @@ async fn handle_tproxy_conn(
         return Err(format!("original destination {orig_dst} is not routable (loop guard)").into());
     }
 
+    let local_origin = is_local_tproxy_source(src_addr.ip(), local_addrs.as_deref());
     handle_tproxy_flow(
         tunnel,
         stream,
         src_addr,
         orig_dst,
         listen_addr,
+        local_origin,
         sniffer,
         name,
         route_override,
@@ -806,6 +841,7 @@ async fn handle_tproxy_flow(
     src_addr: SocketAddr,
     orig_dst: SocketAddr,
     listen_addr: SocketAddr,
+    local_origin: bool,
     sniffer: Option<Arc<SnifferRuntime>>,
     name: String,
     route_override: Option<InboundRouteOverride>,
@@ -820,6 +856,7 @@ async fn handle_tproxy_flow(
         dst_port: orig_dst.port(),
         in_name: name.into(),
         in_port: listen_addr.port(),
+        local_origin,
         ..Default::default()
     };
     // The named listener's `proxy:`/`rule:` override stamps before the
@@ -829,16 +866,10 @@ async fn handle_tproxy_flow(
     }
 
     // Recover hostname:
-    // 1. Pre-fill DNS snooping reverse lookup (IP → domain from recent DNS queries)
+    // 1. Pre-fill active Fake-IP or mapping-mode DNS snooping reverse lookup
     // 2. SnifferRuntime (TLS SNI or HTTP Host) — respects `override-destination`
     //    without unconditionally clobbering the snooped/FakeIP domain.
-    if let Some(domain) = tunnel
-        .resolver()
-        .reverse_lookup(orig_dst.ip())
-        .filter(|d| meow_common::is_valid_host(d))
-    {
-        metadata.host = domain;
-    }
+    tunnel.inner().prefill_inbound_host(&mut metadata);
     if let Some(rt) = sniffer.as_deref() {
         rt.sniff(&stream, &mut metadata).await;
     }
@@ -904,10 +935,15 @@ async fn handle_tproxy_flow(
 
     _guard
         .run_until_closed(async {
-            let dial = with_dial_timeout(proxy.name(), proxy.dial_tcp(&metadata)).await;
+            let (dial, pick) = meow_proxy::group::watch_dial_pick(with_dial_timeout(
+                proxy.name(),
+                proxy.dial_tcp(&metadata),
+            ))
+            .await;
             drop(route.take());
             match dial {
                 Ok(mut remote) => {
+                    drop(pick);
                     let up = Arc::clone(_guard.counters());
                     let dn = Arc::clone(_guard.counters());
                     match RelayOptions::new()
@@ -940,7 +976,13 @@ async fn handle_tproxy_flow(
                         Err(e) => debug!("TProxy relay error: {e}"),
                     }
                 }
-                Err(e) => warn!("TProxy dial error: {e}"),
+                Err(e) => warn!(
+                    "{} {} dial error using {}: {}",
+                    metadata.conn_type,
+                    metadata.remote_address(),
+                    DialVia::new(proxy.as_ref(), pick, &metadata),
+                    e
+                ),
             }
         })
         .await;
@@ -987,6 +1029,7 @@ mod tests {
                 listener,
                 CAP,
                 "test-tproxy".to_string(),
+                None,
                 move |stream, _src| {
                     let in_flight = Arc::clone(&in_flight_h);
                     let max_observed = Arc::clone(&max_observed_h);
@@ -1088,6 +1131,7 @@ mod tests {
                 listener,
                 0, // unlimited sentinel
                 "test-tproxy-unbounded".to_string(),
+                None,
                 move |stream, _src| {
                     let in_flight = Arc::clone(&in_flight_h);
                     let max_observed = Arc::clone(&max_observed_h);
@@ -1145,6 +1189,77 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn accept_loop_client_acl_drops_disallowed_peer_before_handler() {
+        use tokio::io::AsyncReadExt;
+
+        let deny_loopback = Arc::new(meow_common::LanAcl::new(
+            vec!["0.0.0.0/0".parse().unwrap()],
+            vec!["127.0.0.0/8".parse().unwrap()],
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handled = Arc::new(AtomicUsize::new(0));
+        let handled_h = Arc::clone(&handled);
+
+        let loop_task = tokio::spawn(async move {
+            bounded_accept_loop(
+                listener,
+                1,
+                "tproxy-acl-deny".to_string(),
+                Some(deny_loopback),
+                move |_stream, _src| {
+                    let handled = Arc::clone(&handled_h);
+                    async move {
+                        handled.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            )
+            .await
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("denied peer socket must be closed immediately")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+        assert_eq!(handled.load(Ordering::SeqCst), 0);
+        loop_task.abort();
+
+        let allow_loopback = Arc::new(meow_common::LanAcl::new(
+            vec!["127.0.0.0/8".parse().unwrap()],
+            vec![],
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let admitted = Arc::new(Notify::new());
+        let admitted_h = Arc::clone(&admitted);
+
+        let loop_task = tokio::spawn(async move {
+            bounded_accept_loop(
+                listener,
+                1,
+                "tproxy-acl-allow".to_string(),
+                Some(allow_loopback),
+                move |_stream, _src| {
+                    let admitted = Arc::clone(&admitted_h);
+                    async move {
+                        admitted.notify_one();
+                    }
+                },
+            )
+            .await
+        });
+
+        let _client = TcpStream::connect(addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), admitted.notified())
+            .await
+            .expect("allowed peer must reach handler");
+        loop_task.abort();
+    }
+
     /// Issue #563: `firewall: false` delegates rule management to an
     /// external system — `run_on` must bind, accept, and stay up without
     /// invoking nftables/pfctl. The managed path needs privileges a test
@@ -1174,35 +1289,7 @@ mod tests {
                 self.clone()
             }
         }
-        {
-            use tracing::span::{Attributes, Id, Record};
-            use tracing::subscriber::Interest;
-            use tracing::{Event, Metadata, Subscriber};
-
-            struct Fallback;
-
-            impl Subscriber for Fallback {
-                fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
-                    Interest::sometimes()
-                }
-                fn enabled(&self, _: &Metadata<'_>) -> bool {
-                    false
-                }
-                fn new_span(&self, _: &Attributes<'_>) -> Id {
-                    Id::from_u64(1)
-                }
-                fn record(&self, _: &Id, _: &Record<'_>) {}
-                fn record_follows_from(&self, _: &Id, _: &Id) {}
-                fn event(&self, _: &Event<'_>) {}
-                fn enter(&self, _: &Id) {}
-                fn exit(&self, _: &Id) {}
-            }
-
-            static INSTALL: std::sync::Once = std::sync::Once::new();
-            INSTALL.call_once(|| {
-                let _ = tracing::subscriber::set_global_default(Fallback);
-            });
-        }
+        crate::install_capture_fallback();
         let sink = Sink(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
             .with_writer(sink.clone())
@@ -1425,6 +1512,7 @@ mod tests {
                 peer,
                 orig_dst,
                 listen_addr,
+                true,
                 None,
                 "tproxy".into(),
                 None,
@@ -1571,6 +1659,7 @@ mod tests {
                     peer,
                     orig_dst,
                     listen_addr,
+                    true,
                     tproxy.sniffer.clone(),
                     tproxy.name.clone(),
                     None,
@@ -1605,6 +1694,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn is_local_tproxy_source_distinguishes_host_addrs_from_remote_peers() {
+        let mut local_addrs = HashSet::new();
+        local_addrs.insert("192.168.1.10".parse().unwrap());
+        local_addrs.insert("fd00::10".parse().unwrap());
+
+        assert!(is_local_tproxy_source(
+            "127.0.0.1".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(is_local_tproxy_source(
+            "::1".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(is_local_tproxy_source(
+            "::ffff:127.0.0.1".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(is_local_tproxy_source(
+            "192.168.1.10".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(is_local_tproxy_source(
+            "::ffff:192.168.1.10".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(is_local_tproxy_source(
+            "fd00::10".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(!is_local_tproxy_source(
+            "192.168.1.50".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(!is_local_tproxy_source(
+            "::ffff:192.168.1.50".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(!is_local_tproxy_source(
+            "fd00::50".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        // Enumeration unavailable fails closed for non-loopback sources.
+        assert!(is_local_tproxy_source("127.0.0.1".parse().unwrap(), None));
+        assert!(!is_local_tproxy_source(
+            "192.168.1.10".parse().unwrap(),
+            None
+        ));
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn bind_tcp_transparent_v6_sets_both_ip_and_ipv6_transparent() {
@@ -1632,5 +1771,280 @@ mod tests {
         };
         assert_ne!(get_opt(libc::SOL_IP, libc::IP_TRANSPARENT), 0);
         assert_ne!(get_opt(libc::SOL_IPV6, libc::IPV6_TRANSPARENT), 0);
+    }
+
+    /// Issue #1208: in `DnsMode::Normal`, `handle_tproxy_flow` must neither
+    /// adopt a `DnsCache::reverse` entry onto a bare-IP flow nor let that
+    /// cached domain short-circuit `sniffer.parse-pure-ip: true` TLS SNI
+    /// extraction; in `DnsMode::Mapping`, `prefill_inbound_host` recovers the
+    /// snooped domain and stamps `DnsMode::Mapping`.
+    #[tokio::test]
+    async fn tproxy_snooping_honors_dns_mode_and_preserves_pure_ip_sniffing() {
+        use tokio::io::AsyncWriteExt;
+
+        async fn run_flow(
+            dns_mode: meow_common::DnsMode,
+            dns_enabled: bool,
+            send_tls_hello: bool,
+        ) -> Vec<((&'static str, String), u64)> {
+            let resolver = Arc::new(meow_dns::Resolver::new(
+                vec![],
+                vec![],
+                dns_mode,
+                meow_trie::DomainTrie::new(),
+                false,
+                true,
+            ));
+            let dst_ip: IpAddr = "198.51.100.7".parse().unwrap();
+            resolver.preload_cache("cached.example", &[dst_ip], Duration::from_secs(300));
+
+            let tunnel = Tunnel::new(Arc::clone(&resolver));
+            tunnel.set_resolver(resolver, dns_enabled);
+            let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+            tunnel.update_proxies(res.proxies, res.dialer_registry);
+            tunnel.update_rules(vec![
+                meow_rules::parse_rule("DOMAIN,sniffed.example,REJECT", &Default::default())
+                    .unwrap(),
+                meow_rules::parse_rule("DOMAIN,cached.example,REJECT", &Default::default())
+                    .unwrap(),
+                meow_rules::parse_rule("IP-CIDR,198.51.100.7/32,REJECT", &Default::default())
+                    .unwrap(),
+                Box::new(meow_rules::final_rule::FinalRule::new("DIRECT")),
+            ]);
+
+            let sniffer = Arc::new(SnifferRuntime::new(meow_common::SnifferConfig {
+                enable: true,
+                parse_pure_ip: true,
+                tls_ports: vec![443],
+                timeout: Duration::from_millis(80),
+                ..Default::default()
+            }));
+
+            let listener_sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen_addr = listener_sock.local_addr().unwrap();
+            let mut client = TcpStream::connect(listen_addr).await.unwrap();
+            let (server, peer) = listener_sock.accept().await.unwrap();
+            let orig_dst = SocketAddr::new(dst_ip, 443);
+            let stats = Arc::clone(tunnel.statistics());
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let task = tokio::spawn(handle_tproxy_flow(
+                    tunnel,
+                    server,
+                    peer,
+                    orig_dst,
+                    listen_addr,
+                    true,
+                    Some(sniffer),
+                    "tp-1208".into(),
+                    None,
+                ));
+                if send_tls_hello {
+                    let hello = crate::sniffer::tests::build_client_hello("sniffed.example");
+                    client.write_all(&hello).await.unwrap();
+                }
+                let _ = client.shutdown().await;
+                drop(client);
+                let _ = task.await.unwrap();
+            })
+            .await
+            .expect("tproxy flow timed out");
+
+            stats
+                .rule_match
+                .snapshot()
+                .into_iter()
+                .map(|((rt, px), n)| ((rt, px.to_string()), n))
+                .collect()
+        }
+
+        // DnsMode::Normal + bare IP + no TLS SNI -> must match IP-CIDR, NOT cached.example.
+        let normal_bare = run_flow(meow_common::DnsMode::Normal, true, false).await;
+        assert!(
+            normal_bare.contains(&(("IP-CIDR", "REJECT".to_string()), 1))
+                && !normal_bare.iter().any(|((rt, _), _)| *rt == "DOMAIN"),
+            "DnsMode::Normal must not snoop reverse DNS cache onto bare IP, got {normal_bare:?}"
+        );
+
+        // DnsMode::Normal + TLS ClientHello -> parse-pure-ip must NOT be short-circuited
+        // by cached.example; sniffed.example must be extracted and matched.
+        let normal_tls = run_flow(meow_common::DnsMode::Normal, true, true).await;
+        assert!(
+            normal_tls.contains(&(("DOMAIN", "REJECT".to_string()), 1)),
+            "DnsMode::Normal must still allow parse-pure-ip TLS SNI extraction, got {normal_tls:?}"
+        );
+
+        // DnsMode::Mapping + dns.enable=false -> must not snoop cached.example.
+        let disabled_bare = run_flow(meow_common::DnsMode::Mapping, false, false).await;
+        assert!(
+            disabled_bare.contains(&(("IP-CIDR", "REJECT".to_string()), 1))
+                && !disabled_bare.iter().any(|((rt, _), _)| *rt == "DOMAIN"),
+            "dns.enable=false must disable reverse-cache snooping, got {disabled_bare:?}"
+        );
+
+        // DnsMode::Mapping + dns.enable=true -> snoops cached.example even with no SNI.
+        let mapping_bare = run_flow(meow_common::DnsMode::Mapping, true, false).await;
+        assert!(
+            mapping_bare.contains(&(("DOMAIN", "REJECT".to_string()), 1)),
+            "DnsMode::Mapping on TProxy must snoop cached.example, got {mapping_bare:?}"
+        );
+    }
+
+    #[test]
+    fn tproxy_dial_error_logs_target_and_committed_group_member() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpStream;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let ((), logs) = crate::capture_warns(|| {
+            rt.block_on(async {
+                let pool = Arc::new(
+                    meow_dns::Pool::new(
+                        "198.18.0.0/16".parse().unwrap(),
+                        Arc::new(meow_dns::MemoryStore::new(64)),
+                    )
+                    .unwrap(),
+                );
+                let fake_ip = pool.lookup("group.invalid");
+                let mut resolver = meow_dns::Resolver::new(
+                    vec![],
+                    vec![],
+                    meow_common::DnsMode::FakeIp,
+                    meow_trie::DomainTrie::new(),
+                    false,
+                    false,
+                );
+                resolver.set_fakeip_v4(pool);
+                let resolver = Arc::new(resolver);
+                let tunnel = Tunnel::new(Arc::clone(&resolver));
+                tunnel.set_resolver(resolver, true);
+
+                let hk = crate::FailingTestProxy::arc("HK-01");
+                let jp = crate::FailingTestProxy::arc("JP-01");
+                let auto: Arc<dyn meow_common::Proxy> = Arc::new(meow_proxy::FallbackGroup::new(
+                    "Auto",
+                    vec![Arc::clone(&hk), Arc::clone(&jp)],
+                ));
+                let proxy_group: Arc<dyn meow_common::Proxy> =
+                    Arc::new(meow_proxy::SelectorGroup::new(
+                        "Proxy",
+                        vec![Arc::clone(&auto), Arc::clone(&jp)],
+                    ));
+                let rr: Arc<dyn meow_common::Proxy> = Arc::new(meow_proxy::LoadBalanceGroup::new(
+                    "RR",
+                    vec![Arc::clone(&hk), Arc::clone(&jp)],
+                    meow_proxy::LbStrategy::RoundRobin,
+                ));
+                let empty_lb: Arc<dyn meow_common::Proxy> =
+                    Arc::new(meow_proxy::LoadBalanceGroup::new(
+                        "EmptyLB",
+                        vec![],
+                        meow_proxy::LbStrategy::RoundRobin,
+                    ));
+
+                let mut proxies = std::collections::HashMap::new();
+                proxies.insert("HK-01".into(), hk);
+                proxies.insert("JP-01".into(), jp);
+                proxies.insert("Auto".into(), auto);
+                proxies.insert("Proxy".into(), proxy_group);
+                proxies.insert("RR".into(), rr);
+                proxies.insert("EmptyLB".into(), empty_lb);
+                tunnel.update_proxies(proxies, Default::default());
+                tunnel.update_rules(vec![
+                    meow_rules::parse_rule("DOMAIN,rr.invalid,RR", &Default::default()).unwrap(),
+                    meow_rules::parse_rule("DOMAIN,empty.invalid,EmptyLB", &Default::default())
+                        .unwrap(),
+                    meow_rules::parse_rule(
+                        "IP-CIDR,198.51.100.7/32,JP-01,no-resolve",
+                        &Default::default(),
+                    )
+                    .unwrap(),
+                    Box::new(meow_rules::final_rule::FinalRule::new("Proxy")),
+                ]);
+
+                let sniffer = Arc::new(SnifferRuntime::new(meow_common::SnifferConfig {
+                    enable: true,
+                    parse_pure_ip: true,
+                    override_destination: true,
+                    tls_ports: vec![443],
+                    timeout: Duration::from_millis(80),
+                    ..Default::default()
+                }));
+
+                let listener_sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let listen_addr = listener_sock.local_addr().unwrap();
+
+                let drive = |orig_dst: SocketAddr, sni: Option<&'static str>| {
+                    let tunnel = tunnel.clone();
+                    let sniffer = Arc::clone(&sniffer);
+                    let listener_sock = &listener_sock;
+                    async move {
+                        let mut client = TcpStream::connect(listen_addr).await.unwrap();
+                        let (server, peer) = listener_sock.accept().await.unwrap();
+                        let task = tokio::spawn(handle_tproxy_flow(
+                            tunnel,
+                            server,
+                            peer,
+                            orig_dst,
+                            listen_addr,
+                            true,
+                            Some(sniffer),
+                            "tp-dial-err".into(),
+                            None,
+                        ));
+                        if let Some(host) = sni {
+                            let hello = crate::sniffer::tests::build_client_hello(host);
+                            client.write_all(&hello).await.unwrap();
+                        }
+                        let _ = client.shutdown().await;
+                        drop(client);
+                        let _ = task.await.unwrap();
+                    }
+                };
+
+                // 1. Fake-IP reversed host -> nested group.
+                drive(SocketAddr::new(fake_ip, 443), None).await;
+                // 2. Bare IP -> direct leaf.
+                drive("198.51.100.7:443".parse().unwrap(), None).await;
+                // 3. TLS SNI override -> round-robin group (two consecutive picks).
+                drive("198.51.100.8:443".parse().unwrap(), Some("rr.invalid")).await;
+                drive("198.51.100.8:443".parse().unwrap(), Some("rr.invalid")).await;
+                // 4. Empty load-balance group (no member picked).
+                drive("198.51.100.9:443".parse().unwrap(), Some("empty.invalid")).await;
+            });
+        });
+
+        assert!(
+            logs.contains(
+                "TProxy group.invalid:443 dial error using Proxy → HK-01: Proxy error: dial refused"
+            ),
+            "expected Fake-IP reversed host + nested group pick, got: {logs}"
+        );
+        assert!(
+            logs.contains(
+                "TProxy 198.51.100.7:443 dial error using JP-01: Proxy error: dial refused"
+            ),
+            "expected bare IP + leaf name, got: {logs}"
+        );
+        assert!(
+            logs.contains(
+                "TProxy rr.invalid:443 dial error using RR → HK-01: Proxy error: dial refused"
+            ),
+            "expected first round-robin pick HK-01, got: {logs}"
+        );
+        assert!(
+            logs.contains(
+                "TProxy rr.invalid:443 dial error using RR → JP-01: Proxy error: dial refused"
+            ),
+            "expected second round-robin pick JP-01, got: {logs}"
+        );
+        assert!(
+            logs.contains("TProxy empty.invalid:443 dial error using EmptyLB: no proxy available"),
+            "expected bare group name when no member was picked, got: {logs}"
+        );
     }
 }

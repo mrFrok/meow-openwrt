@@ -87,6 +87,7 @@ mod missing_plugin_placeholder_tests {
             &HashMap::new(),
             None,
             &meow_dns::new_dns_outbound_cell(),
+            &meow_common::DirectPolicyCell::new(false, false),
         )
         .unwrap();
         let bound = proxies
@@ -113,6 +114,7 @@ mod missing_plugin_placeholder_tests {
             &HashMap::new(),
             None,
             &meow_dns::new_dns_outbound_cell(),
+            &meow_common::DirectPolicyCell::new(false, false),
         )
         .unwrap_err();
         assert!(
@@ -294,6 +296,7 @@ mod missing_plugin_placeholder_tests {
             &HashMap::new(),
             None,
             &meow_dns::new_dns_outbound_cell(),
+            &meow_common::DirectPolicyCell::new(false, false),
         )
         .unwrap();
         assert_eq!(
@@ -321,6 +324,7 @@ mod missing_plugin_placeholder_tests {
             &HashMap::new(),
             None,
             &meow_dns::new_dns_outbound_cell(),
+            &meow_common::DirectPolicyCell::new(false, false),
         )
         .unwrap();
         assert_eq!(
@@ -431,6 +435,7 @@ mod dialer_proxy_tests {
         let edges = collect_dialer_edges(raw_proxies, false)?;
         let mut static_proxy_names = std::collections::HashSet::new();
         let dns_cell = meow_dns::new_dns_outbound_cell();
+        let loopback_cell = meow_common::DirectPolicyCell::default();
         insert_parsed_leaves(
             proxies,
             &mut static_proxy_names,
@@ -442,6 +447,7 @@ mod dialer_proxy_tests {
             &edges.by_index,
             None,
             &dns_cell,
+            &loopback_cell,
         )?;
         apply_dialer_proxies_validate(proxies, &edges.declared, raw_groups)?;
         for group in raw_groups {
@@ -1394,6 +1400,7 @@ mod dialer_proxy_tests {
                 &HashMap::new(),
                 None,
                 &meow_dns::new_dns_outbound_cell(),
+                &meow_common::DirectPolicyCell::default(),
             )
             .unwrap();
         });
@@ -4417,6 +4424,7 @@ rules:
             &meow_proxy::dialer::ProxyRegistry::default(),
             &meow_dns::new_dns_outbound_cell(),
             None,
+            None,
             false,
             Some(RuleAdmissionOverride {
                 strict: effective_rule_strict(raw.strict),
@@ -4439,6 +4447,7 @@ rules:
             &meow_proxy::dialer::ProxyRegistry::default(),
             &meow_proxy::dialer::ProxyRegistry::default(),
             &meow_dns::new_dns_outbound_cell(),
+            None,
             None,
             false,
             Some(RuleAdmissionOverride {
@@ -5951,6 +5960,7 @@ rules:
 "#;
         let cache_dir = std::path::Path::new("/tmp");
         let raw = raw_config(yaml);
+        let loopback_cell = meow_common::DirectPolicyCell::default();
         let first = materialize_proxy_providers(
             &raw,
             &HashMap::new(),
@@ -5958,6 +5968,7 @@ rules:
             false,
             &Default::default(),
             &meow_dns::new_dns_outbound_cell(),
+            &loopback_cell,
             &mut DroppedProviders::default(),
         )
         .expect("provider materializes");
@@ -5971,6 +5982,7 @@ rules:
             false,
             &Default::default(),
             &meow_dns::new_dns_outbound_cell(),
+            &loopback_cell,
             &mut DroppedProviders::default(),
         )
         .expect("reuse");
@@ -5986,6 +5998,7 @@ rules:
             false,
             &Default::default(),
             &meow_dns::new_dns_outbound_cell(),
+            &loopback_cell,
             &mut DroppedProviders::default(),
         )
         .expect("changed def materializes fresh");
@@ -6017,6 +6030,7 @@ rules:
 "#;
         let cache_dir = std::path::Path::new("/tmp");
         let raw = raw_config(yaml);
+        let loopback_cell = meow_common::DirectPolicyCell::default();
         let first = materialize_proxy_providers(
             &raw,
             &HashMap::new(),
@@ -6024,6 +6038,7 @@ rules:
             false,
             &Default::default(),
             &meow_dns::new_dns_outbound_cell(),
+            &loopback_cell,
             &mut DroppedProviders::default(),
         )
         .expect("provider materializes");
@@ -6037,6 +6052,7 @@ rules:
             false,
             &Default::default(),
             &meow_dns::new_dns_outbound_cell(),
+            &loopback_cell,
             &mut DroppedProviders::default(),
         )
         .expect("interval-only change must reuse the provider");
@@ -6070,6 +6086,7 @@ rules:
 
         // The live provider fetches once and commits the payload.
         let raw = raw_config(&yaml("chrome"));
+        let loopback_cell = meow_common::DirectPolicyCell::default();
         let live = materialize_proxy_providers(
             &raw,
             &HashMap::new(),
@@ -6077,6 +6094,7 @@ rules:
             false,
             &registry,
             &meow_dns::new_dns_outbound_cell(),
+            &loopback_cell,
             &mut DroppedProviders::default(),
         )
         .expect("provider materializes");
@@ -6097,6 +6115,7 @@ rules:
             false,
             &registry,
             &meow_dns::new_dns_outbound_cell(),
+            &loopback_cell,
             &mut DroppedProviders::default(),
         )
         .expect("fingerprint-only rebuild materializes");
@@ -6130,6 +6149,7 @@ rules:
             false,
             &registry,
             &meow_dns::new_dns_outbound_cell(),
+            &loopback_cell,
             &mut DroppedProviders::default(),
         )
         .expect("def change materializes fresh");

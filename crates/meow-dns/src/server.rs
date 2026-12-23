@@ -413,7 +413,7 @@ impl DnsServer {
         // but has no IPs of the queried family, return NOERROR with zero answers
         // rather than NXDOMAIN — clients may retry on NXDOMAIN but not on an
         // empty-answer NOERROR response.
-        if let Some(HostsLookup::Addresses(all_ips)) = hosts_entry {
+        if let Some(HostsLookup::Addresses(all_ips, _)) = hosts_entry {
             // When IPv6 is disabled, an AAAA query for a hosts entry that
             // *does* have a v6 address still returns that address — the
             // hosts file is an explicit user override that takes priority
@@ -635,7 +635,7 @@ impl DnsServer {
             // `ipv6: false`. (The resolver-internal `lookup_ipv6_local`
             // suppresses v6 first, which is correct for name resolution but
             // not on the wire.)
-            if let Some(HostsLookup::Addresses(all_ips)) = hosts_entry {
+            if let Some(HostsLookup::Addresses(all_ips, _)) = hosts_entry {
                 let ips = family_ips(&all_ips, qtype);
                 LocalAnswer::Answer(if ips.is_empty() {
                     LocalResponse::plain(Self::build_noerror_empty(id, data, flags, question_len))

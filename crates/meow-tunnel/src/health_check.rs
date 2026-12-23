@@ -1,7 +1,7 @@
 use crate::tunnel::TunnelInner;
 use meow_common::{ChainHealth, HealthCheckSpec, Proxy};
 use smol_str::SmolStr;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -91,6 +91,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
     // missed-tick probe storm right after system suspend.
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_probed_generation = 0;
+    let mut dead_members: HashSet<SmolStr> = HashSet::new();
 
     if spec.lazy {
         ticker.tick().await;
@@ -158,10 +159,12 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
 
         let mut alive_count = 0u32;
         let mut total_count = 0u32;
+        let mut current_dead = HashSet::new();
         for member in meow_proxy::health::sweep_members(
             members,
             &fronts,
             &spec.url,
+            spec.chain_url.as_deref(),
             expected_status,
             PROBE_TIMEOUT,
             meow_proxy::health::PROVIDER_HEALTHCHECK_CONCURRENCY,
@@ -172,13 +175,30 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             total_count += 1;
             if member.delay > 0 {
                 alive_count += 1;
+                if dead_members.contains(member.name.as_str()) {
+                    info!(
+                        "health-check: {} / {} recovered ({}ms)",
+                        spec.group_name, member.name, member.delay
+                    );
+                }
             } else {
-                warn!(
-                    "health-check: {} / {} is dead (probe failed)",
-                    spec.group_name, member.name
-                );
+                let reason = member.error.as_deref().unwrap_or("probe failed");
+                let was_dead = dead_members.contains(member.name.as_str());
+                let first_in_tick = current_dead.insert(SmolStr::from(&member.name));
+                if !was_dead && first_in_tick {
+                    warn!(
+                        "health-check: {} / {} is dead ({})",
+                        spec.group_name, member.name, reason
+                    );
+                } else {
+                    debug!(
+                        "health-check: {} / {} is still dead ({})",
+                        spec.group_name, member.name, reason
+                    );
+                }
             }
         }
+        dead_members = current_dead;
 
         // Record the generation only now that a probe round actually ran
         // (and only the pre-probe snapshot: any use that arrived *during*
@@ -226,12 +246,26 @@ async fn probe_chain_targets(
             );
             continue;
         };
+        let (probe_url, probe_expected, fell_back) = meow_proxy::health::resolve_chain_probe_url(
+            &spec.url,
+            spec.chain_url.as_deref(),
+            expected_status,
+            &target,
+        );
+        if fell_back {
+            debug!(
+                "health-check: {} — url '{}' targets chain server {target}; probing chain via                  '{}' against {probe_url}",
+                spec.group_name,
+                spec.url,
+                owner.name(),
+            );
+        }
         let report = meow_proxy::health::probe_chain_target(
             group,
             &target,
             &owner,
-            &spec.url,
-            expected_status,
+            probe_url,
+            probe_expected,
             PROBE_TIMEOUT,
             hold,
         )
@@ -306,6 +340,7 @@ mod tests {
         let spec = HealthCheckSpec {
             group_name: "x".into(),
             url: "http://probe.test/204".into(),
+            chain_url: None,
             interval_secs: u64::MAX,
             lazy: false,
         };
@@ -415,6 +450,7 @@ mod tests {
                 name: "g".into(),
                 group_type: group_type.into(),
                 url: Some("https://example.com/204".into()),
+                chain_url: Some("http://probe.example/204".into()),
                 interval: Some(60),
                 lazy: Some(true),
                 tolerance: Some(100),
@@ -738,6 +774,7 @@ mod tests {
         let spec = HealthCheckSpec {
             group_name: "lazy-fb".into(),
             url: "http://probe.test/204".into(),
+            chain_url: None,
             interval_secs: 1,
             lazy: true,
         };
@@ -819,6 +856,7 @@ mod tests {
         let spec = HealthCheckSpec {
             group_name: "lazy-fb".into(),
             url: "http://probe.test/204".into(),
+            chain_url: None,
             interval_secs: 1,
             lazy: false,
         };
@@ -862,6 +900,7 @@ mod tests {
         let spec = HealthCheckSpec {
             group_name: "lb".into(),
             url: "http://probe.test/204".into(),
+            chain_url: None,
             interval_secs: 1,
             lazy: false,
         };
@@ -916,6 +955,7 @@ mod tests {
         let spec = HealthCheckSpec {
             group_name: "use-fb".into(),
             url: "http://probe.test/204".into(),
+            chain_url: None,
             interval_secs: 1,
             lazy: false,
         };
@@ -941,5 +981,886 @@ mod tests {
         );
 
         task.abort();
+    }
+
+    struct TransitHopMock {
+        name: String,
+        health: meow_common::ProxyHealth,
+        audit_port: Option<u16>,
+        single_hop_targets: parking_lot::Mutex<Vec<(String, u16)>>,
+    }
+
+    impl TransitHopMock {
+        fn clean(name: &str) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                name: name.to_string(),
+                health: meow_common::ProxyHealth::new(),
+                audit_port: None,
+                single_hop_targets: parking_lot::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn auditing(name: &str, port: u16) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                name: name.to_string(),
+                health: meow_common::ProxyHealth::new(),
+                audit_port: Some(port),
+                single_hop_targets: parking_lot::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn single_hop_targets(&self) -> Vec<(String, u16)> {
+            self.single_hop_targets.lock().clone()
+        }
+    }
+
+    struct ClosedStreamConn;
+
+    impl tokio::io::AsyncRead for ClosedStreamConn {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for ClosedStreamConn {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl meow_common::ProxyConn for ClosedStreamConn {}
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for TransitHopMock {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Shadowsocks
+        }
+
+        fn addr(&self) -> &str {
+            "198.51.100.1:443"
+        }
+
+        fn support_udp(&self) -> bool {
+            false
+        }
+
+        async fn dial_tcp(
+            &self,
+            metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            if self.audit_port == Some(metadata.dst_port) {
+                return Ok(Box::new(ClosedStreamConn));
+            }
+            if metadata.dst_port == 18999 {
+                self.single_hop_targets
+                    .lock()
+                    .push((metadata.host.to_string(), metadata.dst_port));
+                return Ok(Box::new(Canned204Conn {
+                    reply: b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    pos: 0,
+                }));
+            }
+            Ok(Box::new(Canned204Conn::new()))
+        }
+
+        async fn dial_udp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            Err(meow_common::MeowError::UdpNotSupported)
+        }
+
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl meow_common::Proxy for TransitHopMock {
+        fn alive(&self) -> bool {
+            self.health.alive()
+        }
+
+        fn alive_for_url(&self, _url: &str) -> bool {
+            self.health.alive()
+        }
+
+        fn last_delay(&self) -> u16 {
+            self.health.last_delay()
+        }
+
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            self.health.last_delay()
+        }
+
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            self.health.delay_history()
+        }
+    }
+
+    struct StreamAsProxyConn<S>(S);
+
+    impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for StreamAsProxyConn<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for StreamAsProxyConn<S> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync>
+        meow_common::ProxyConn for StreamAsProxyConn<S>
+    {
+    }
+
+    struct SelfIsolatedLandingMock {
+        name: String,
+        server_ip: &'static str,
+        port: u16,
+        addr: String,
+        dialer: Option<meow_proxy::dialer::NamedProxyDialer>,
+        health: meow_common::ProxyHealth,
+        relayed_targets: parking_lot::Mutex<Vec<(String, u16)>>,
+        self_dial_hits: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SelfIsolatedLandingMock {
+        fn new(name: &str, server_ip: &'static str, port: u16) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                name: name.to_string(),
+                server_ip,
+                port,
+                addr: format!("{server_ip}:{port}"),
+                dialer: None,
+                health: meow_common::ProxyHealth::new(),
+                relayed_targets: parking_lot::Mutex::new(Vec::new()),
+                self_dial_hits: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn chained(
+            name: &str,
+            server_ip: &'static str,
+            port: u16,
+            dialer_name: &str,
+            registry: &meow_proxy::dialer::ProxyRegistry,
+        ) -> std::sync::Arc<Self> {
+            let dialer = meow_proxy::dialer::NamedProxyDialer::new(
+                meow_proxy::dialer::DialerTarget::new(dialer_name, registry),
+            )
+            .owned_by(name);
+            std::sync::Arc::new(Self {
+                name: name.to_string(),
+                server_ip,
+                port,
+                addr: format!("{server_ip}:{port}"),
+                dialer: Some(dialer),
+                health: meow_common::ProxyHealth::new(),
+                relayed_targets: parking_lot::Mutex::new(Vec::new()),
+                self_dial_hits: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn relayed_targets(&self) -> Vec<(String, u16)> {
+            self.relayed_targets.lock().clone()
+        }
+
+        fn self_dial_hits(&self) -> usize {
+            self.self_dial_hits
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for SelfIsolatedLandingMock {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Shadowsocks
+        }
+
+        fn addr(&self) -> &str {
+            &self.addr
+        }
+
+        fn support_udp(&self) -> bool {
+            false
+        }
+
+        fn has_configured_dialer(&self) -> bool {
+            self.dialer.is_some()
+        }
+
+        fn dialer_front(&self) -> Option<std::sync::Arc<dyn Proxy>> {
+            self.dialer
+                .as_ref()
+                .and_then(meow_proxy::dialer::TcpDialer::front_proxy)
+        }
+
+        async fn dial_tcp(
+            &self,
+            metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            use meow_proxy::dialer::TcpDialer as _;
+            let Some(dialer) = &self.dialer else {
+                return Err(meow_common::MeowError::Proxy("direct dial unused".into()));
+            };
+            let stream = dialer
+                .dial(self.server_ip, self.port, metadata.is_internal())
+                .await
+                .map_err(|e| meow_common::MeowError::Proxy(e.to_string()))?;
+            self.connect_over(Box::new(StreamAsProxyConn(stream)), metadata)
+                .await
+        }
+
+        async fn connect_over(
+            &self,
+            mut stream: Box<dyn meow_common::ProxyConn>,
+            metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            stream
+                .write_all(b"handshake")
+                .await
+                .map_err(meow_common::MeowError::Io)?;
+            let mut probe_byte = [0u8; 1];
+            let n = stream
+                .read(&mut probe_byte)
+                .await
+                .map_err(meow_common::MeowError::Io)?;
+            if n == 0 {
+                return Err(meow_common::MeowError::Proxy("ss: EOF inside salt".into()));
+            }
+            self.relayed_targets
+                .lock()
+                .push((metadata.host.to_string(), metadata.dst_port));
+            if metadata.host.as_str() == self.server_ip {
+                self.self_dial_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(meow_common::MeowError::Proxy(format!(
+                    "direct dial to private/non-global target {}:{} blocked (disallow-private policy)",
+                    metadata.host, metadata.dst_port
+                )));
+            }
+            Ok(Box::new(Canned204Conn::new()))
+        }
+
+        async fn dial_udp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            Err(meow_common::MeowError::UdpNotSupported)
+        }
+
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl meow_common::Proxy for SelfIsolatedLandingMock {
+        fn alive(&self) -> bool {
+            self.health.alive()
+        }
+
+        fn alive_for_url(&self, _url: &str) -> bool {
+            self.health.alive()
+        }
+
+        fn last_delay(&self) -> u16 {
+            self.health.last_delay()
+        }
+
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            self.health.last_delay()
+        }
+
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            self.health.delay_history()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chain_probe_decouples_from_landing_url_blocks_audited_hop_and_revives_owner() {
+        let tunnel = stub_tunnel();
+        let jp_audited = TransitHopMock::auditing("jp-01", 23302);
+        let us_clean = TransitHopMock::clean("us-01");
+        let landing = SelfIsolatedLandingMock::new("landing-ss", "203.0.113.10", 23302);
+        landing.health.set_alive(false);
+
+        let group = std::sync::Arc::new(
+            meow_proxy::group::urltest::UrlTestGroup::new(
+                "transit-pool",
+                vec![
+                    std::sync::Arc::clone(&jp_audited) as std::sync::Arc<dyn Proxy>,
+                    std::sync::Arc::clone(&us_clean) as std::sync::Arc<dyn Proxy>,
+                ],
+                80,
+            )
+            .with_runtime_options(
+                "http://203.0.113.10:18999/".to_string(),
+                "200".to_string(),
+                None,
+            ),
+        );
+        let target = meow_common::ChainTarget::from_server_addr(landing.addr()).unwrap();
+        group
+            .chain_health()
+            .unwrap()
+            .note_owner(&target, "landing-ss");
+
+        let mut proxies: HashMap<smol_str::SmolStr, std::sync::Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(
+            "jp-01".into(),
+            std::sync::Arc::<TransitHopMock>::clone(&jp_audited),
+        );
+        proxies.insert(
+            "us-01".into(),
+            std::sync::Arc::<TransitHopMock>::clone(&us_clean),
+        );
+        proxies.insert(
+            "landing-ss".into(),
+            std::sync::Arc::<SelfIsolatedLandingMock>::clone(&landing),
+        );
+        proxies.insert(
+            "transit-pool".into(),
+            std::sync::Arc::<meow_proxy::group::urltest::UrlTestGroup>::clone(&group),
+        );
+        tunnel.update_proxies(proxies, Default::default());
+
+        let auto_spec = HealthCheckSpec {
+            group_name: "transit-pool".into(),
+            url: "http://203.0.113.10:18999/".into(),
+            chain_url: None,
+            interval_secs: 60,
+            lazy: false,
+        };
+        let auto_task = tokio::spawn(run_health_check_loop(
+            Arc::downgrade(tunnel.inner()),
+            auto_spec,
+        ));
+        until(Duration::from_secs(5), || {
+            !landing.relayed_targets().is_empty()
+        })
+        .await;
+        auto_task.abort();
+
+        assert_eq!(
+            jp_audited.single_hop_targets(),
+            vec![("203.0.113.10".to_string(), 18999)]
+        );
+        assert_eq!(
+            us_clean.single_hop_targets(),
+            vec![("203.0.113.10".to_string(), 18999)]
+        );
+        assert_eq!(landing.self_dial_hits(), 0);
+        assert_eq!(
+            landing.relayed_targets(),
+            vec![("www.gstatic.com".to_string(), 443)]
+        );
+
+        let chain_url_spec = HealthCheckSpec {
+            group_name: "transit-pool".into(),
+            url: "http://203.0.113.10:18999/".into(),
+            chain_url: Some("http://probe.example/generate_204".into()),
+            interval_secs: 60,
+            lazy: false,
+        };
+        let chain_task = tokio::spawn(run_health_check_loop(
+            Arc::downgrade(tunnel.inner()),
+            chain_url_spec,
+        ));
+        until(Duration::from_secs(5), || landing.alive()).await;
+        chain_task.abort();
+
+        assert_eq!(landing.self_dial_hits(), 0);
+        let chain_health = group.chain_health().unwrap();
+        assert!(chain_health.is_blocked(&target, "jp-01"));
+        assert!(!chain_health.is_blocked(&target, "us-01"));
+        assert_eq!(chain_health.carrier(&target).as_deref(), Some("us-01"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outer_group_sweep_decouples_chained_landing_member_from_self_targeted_url() {
+        let tunnel = stub_tunnel();
+        let jp_audited = TransitHopMock::auditing("jp-01", 23302);
+        jp_audited.health.record_delay(10);
+        let us_clean = TransitHopMock::clean("us-01");
+        us_clean.health.record_delay(20);
+
+        let transit_group = std::sync::Arc::new(
+            meow_proxy::group::urltest::UrlTestGroup::new(
+                "transit-pool",
+                vec![
+                    std::sync::Arc::clone(&jp_audited) as std::sync::Arc<dyn Proxy>,
+                    std::sync::Arc::clone(&us_clean) as std::sync::Arc<dyn Proxy>,
+                ],
+                0,
+            )
+            .with_runtime_options(
+                "http://203.0.113.10:18999/".to_string(),
+                "200".to_string(),
+                None,
+            )
+            .with_chain_url(Some("http://probe.example/generate_204".to_string())),
+        );
+
+        let registry = meow_proxy::dialer::ProxyRegistry::default();
+        let chained_landing = SelfIsolatedLandingMock::chained(
+            "landing-ss",
+            "203.0.113.10",
+            23302,
+            "transit-pool",
+            &registry,
+        );
+        let chained_landing_dyn: std::sync::Arc<dyn Proxy> =
+            std::sync::Arc::<SelfIsolatedLandingMock>::clone(&chained_landing);
+        let wrapper_inner = SelfIsolatedLandingMock::new("landing-wrap", "203.0.113.10", 23302);
+        let clean_front = std::sync::Arc::new(
+            meow_proxy::group::urltest::UrlTestGroup::new(
+                "clean-front",
+                vec![std::sync::Arc::clone(&us_clean) as std::sync::Arc<dyn Proxy>],
+                0,
+            )
+            .with_chain_url(Some("http://probe.example/generate_204".to_string())),
+        );
+        let wrapper_landing: std::sync::Arc<dyn Proxy> =
+            std::sync::Arc::new(meow_proxy::DialerProxyAdapter::new(
+                std::sync::Arc::clone(&wrapper_inner) as std::sync::Arc<dyn Proxy>,
+                meow_proxy::dialer::DialerTarget::new("clean-front", &registry),
+            ));
+        let outer_group = std::sync::Arc::new(
+            meow_proxy::group::fallback::FallbackGroup::new(
+                "landing-pool",
+                vec![
+                    std::sync::Arc::clone(&chained_landing_dyn),
+                    std::sync::Arc::clone(&wrapper_landing),
+                ],
+            )
+            .with_runtime_options(
+                "http://203.0.113.10:18999/".to_string(),
+                "200".to_string(),
+                None,
+            ),
+        );
+
+        let mut proxies: HashMap<smol_str::SmolStr, std::sync::Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(
+            "jp-01".into(),
+            std::sync::Arc::<TransitHopMock>::clone(&jp_audited),
+        );
+        proxies.insert(
+            "us-01".into(),
+            std::sync::Arc::<TransitHopMock>::clone(&us_clean),
+        );
+        proxies.insert(
+            "landing-ss".into(),
+            std::sync::Arc::clone(&chained_landing_dyn),
+        );
+        proxies.insert(
+            "landing-wrap".into(),
+            std::sync::Arc::clone(&wrapper_landing),
+        );
+        proxies.insert(
+            "transit-pool".into(),
+            std::sync::Arc::<meow_proxy::group::urltest::UrlTestGroup>::clone(&transit_group),
+        );
+        proxies.insert(
+            "clean-front".into(),
+            std::sync::Arc::<meow_proxy::group::urltest::UrlTestGroup>::clone(&clean_front),
+        );
+        proxies.insert(
+            "landing-pool".into(),
+            std::sync::Arc::<meow_proxy::group::fallback::FallbackGroup>::clone(&outer_group),
+        );
+        registry.publish(std::sync::Arc::new(proxies.clone()));
+        tunnel.update_proxies(proxies, registry);
+
+        let outer_spec = HealthCheckSpec {
+            group_name: "landing-pool".into(),
+            url: "http://203.0.113.10:18999/".into(),
+            chain_url: None,
+            interval_secs: 60,
+            lazy: false,
+        };
+        let task = tokio::spawn(run_health_check_loop(
+            Arc::downgrade(tunnel.inner()),
+            outer_spec,
+        ));
+        until(Duration::from_secs(5), || {
+            chained_landing_dyn.last_delay() >= 1 && wrapper_landing.last_delay() >= 1
+        })
+        .await;
+        task.abort();
+
+        assert!(chained_landing_dyn.alive());
+        assert!(wrapper_landing.alive());
+        assert_eq!(chained_landing.self_dial_hits(), 0);
+        assert_eq!(wrapper_inner.self_dial_hits(), 0);
+        assert_eq!(
+            chained_landing.relayed_targets(),
+            vec![("probe.example".to_string(), 80)],
+        );
+        assert_eq!(
+            wrapper_inner.relayed_targets(),
+            vec![("probe.example".to_string(), 80)],
+        );
+        let target = meow_common::ChainTarget::from_server_addr(chained_landing.addr()).unwrap();
+        let chain_health = transit_group.chain_health().unwrap();
+        assert!(chain_health.is_blocked(&target, "jp-01"));
+        assert!(!chain_health.is_blocked(&target, "us-01"));
+        assert_eq!(chain_health.carrier(&target).as_deref(), Some("us-01"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_respawns_when_chain_url_changes() {
+        let tunnel = stub_tunnel();
+        let mut sup = HealthCheckSupervisor::default();
+
+        let mut group = raw_group("transit", "url-test", Some(3600));
+        sup.reconcile(tunnel.inner(), &extract_specs(std::slice::from_ref(&group)));
+        let first = sup.tasks["transit"].1.id();
+
+        group.chain_url = Some("http://probe.example/generate_204".into());
+        sup.reconcile(tunnel.inner(), &extract_specs(std::slice::from_ref(&group)));
+        let second = sup.tasks["transit"].1.id();
+        assert_ne!(second, first);
+
+        sup.reconcile(tunnel.inner(), &extract_specs(std::slice::from_ref(&group)));
+        assert_eq!(sup.tasks["transit"].1.id(), second);
+    }
+
+    #[derive(Clone, Copy)]
+    enum ProbeMode {
+        Healthy,
+        Refused,
+        Timeout,
+    }
+
+    struct SwitchableProbeMock {
+        name: String,
+        health: meow_common::ProxyHealth,
+        mode: std::sync::Mutex<ProbeMode>,
+    }
+
+    impl SwitchableProbeMock {
+        fn named(name: &str, mode: ProbeMode) -> Arc<Self> {
+            Arc::new(Self {
+                name: name.to_string(),
+                health: meow_common::ProxyHealth::new(),
+                mode: std::sync::Mutex::new(mode),
+            })
+        }
+
+        fn set_mode(&self, mode: ProbeMode) {
+            *self.mode.lock().unwrap() = mode;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProxyAdapter for SwitchableProbeMock {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Shadowsocks
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            let mode = *self.mode.lock().unwrap();
+            match mode {
+                ProbeMode::Healthy => Ok(Box::new(Canned204Conn::new())),
+                ProbeMode::Refused => {
+                    Err(meow_common::MeowError::Proxy("connection refused".into()))
+                }
+                ProbeMode::Timeout => std::future::pending().await,
+            }
+        }
+        async fn dial_udp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            Err(meow_common::MeowError::NotSupported("no udp".into()))
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl Proxy for SwitchableProbeMock {
+        fn alive(&self) -> bool {
+            self.health.alive()
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            self.health.alive()
+        }
+        fn last_delay(&self) -> u16 {
+            self.health.last_delay()
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            self.health.last_delay()
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            self.health.delay_history()
+        }
+    }
+
+    #[test]
+    fn health_check_logs_dead_once_downgrades_repeats_and_logs_recovery() {
+        crate::install_capture_fallback();
+        #[derive(Clone)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+
+        let sink = Sink(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let take_logs = || {
+            let mut buf = sink.0.lock().unwrap();
+            let s = String::from_utf8_lossy(&buf).into_owned();
+            buf.clear();
+            s
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let tunnel = stub_tunnel();
+                    let hk = SwitchableProbeMock::named("hk-01", ProbeMode::Healthy);
+                    let jp = SwitchableProbeMock::named("jp-01", ProbeMode::Refused);
+                    let sg = SwitchableProbeMock::named("sg-01", ProbeMode::Timeout);
+
+                    let install_group =
+                        |tunnel: &Tunnel, members: Vec<Arc<dyn Proxy>>| {
+                            let group: Arc<dyn Proxy> =
+                                Arc::new(meow_proxy::UrlTestGroup::new("auto", members, 50));
+                            let mut proxies = HashMap::new();
+                            proxies.insert("auto".into(), group);
+                            tunnel.update_proxies(proxies, Default::default());
+                        };
+
+                    install_group(
+                        &tunnel,
+                        vec![
+                            Arc::clone(&hk) as _,
+                            Arc::clone(&jp) as _,
+                            Arc::clone(&sg) as _,
+                        ],
+                    );
+
+                    let probe_url = format!("{}://probe.example/generate_204", "http");
+                    let spec = HealthCheckSpec {
+                        group_name: "auto".into(),
+                        url: probe_url,
+                        chain_url: None,
+                        interval_secs: 10,
+                        lazy: false,
+                    };
+                    let mut sup = HealthCheckSupervisor::default();
+                    sup.reconcile(tunnel.inner(), std::slice::from_ref(&spec));
+
+                    let sink_ref = &sink;
+                    let wait_for_summary = |expected_summary: &'static str| async move {
+                        until(Duration::from_secs(25), || {
+                            String::from_utf8_lossy(&sink_ref.0.lock().unwrap())
+                                .contains(expected_summary)
+                        })
+                        .await;
+                    };
+
+                    wait_for_summary("health-check: auto — 1/3 alive").await;
+                    let tick1 = take_logs();
+                    let tick1_warns: Vec<_> =
+                        tick1.lines().filter(|l| l.contains(" WARN ")).collect();
+                    assert_eq!(
+                        tick1_warns.len(),
+                        2,
+                        "expected exactly 1 WARN per newly dead member (no duplicate url_test WARN), got: {tick1}"
+                    );
+                    assert!(
+                        tick1_warns.iter().any(|l| {
+                            l.contains("health-check: auto / jp-01 is dead (dial: Proxy error: connection refused)")
+                        }),
+                        "expected transport reason on jp-01 WARN, got: {tick1}"
+                    );
+                    assert!(
+                        tick1_warns.iter().any(|l| {
+                            l.contains("health-check: auto / sg-01 is dead (timeout after 5s)")
+                        }),
+                        "expected timeout reason on sg-01 WARN, got: {tick1}"
+                    );
+                    assert!(
+                        !tick1.contains("hk-01 recovered"),
+                        "initially healthy member must not log recovered: {tick1}"
+                    );
+
+                    wait_for_summary("health-check: auto — 1/3 alive").await;
+                    let tick2 = take_logs();
+                    assert!(
+                        !tick2.lines().any(|l| l.contains(" WARN ")),
+                        "persistently dead members must emit 0 WARN lines on tick 2, got: {tick2}"
+                    );
+                    assert!(
+                        tick2.contains(
+                            "health-check: auto / jp-01 is still dead (dial: Proxy error: connection refused)"
+                        ),
+                        "expected DEBUG still-dead line for jp-01, got: {tick2}"
+                    );
+                    assert!(
+                        tick2.contains(
+                            "health-check: auto / sg-01 is still dead (timeout after 5s)"
+                        ),
+                        "expected DEBUG still-dead line for sg-01, got: {tick2}"
+                    );
+
+                    let jp_rebuilt = SwitchableProbeMock::named("jp-01", ProbeMode::Refused);
+                    assert!(jp_rebuilt.alive(), "freshly built proxy starts alive=true");
+                    sg.set_mode(ProbeMode::Healthy);
+                    install_group(
+                        &tunnel,
+                        vec![
+                            Arc::clone(&hk) as _,
+                            Arc::clone(&jp_rebuilt) as _,
+                            Arc::clone(&sg) as _,
+                        ],
+                    );
+                    wait_for_summary("health-check: auto — 2/3 alive").await;
+                    let tick3 = take_logs();
+                    assert!(
+                        !tick3.lines().any(|l| l.contains(" WARN ")),
+                        "rebuilt provider Arc for same dead member must not re-warn, got: {tick3}"
+                    );
+                    assert!(
+                        tick3.lines().any(|l| {
+                            l.contains(" INFO ")
+                                && l.contains("health-check: auto / sg-01 recovered (")
+                        }),
+                        "recovered member must emit INFO recovery line, got: {tick3}"
+                    );
+
+                    wait_for_summary("health-check: auto — 2/3 alive").await;
+                    let tick4 = take_logs();
+                    assert!(
+                        !tick4.contains("sg-01 recovered"),
+                        "steady healthy ticks must not repeat recovery log, got: {tick4}"
+                    );
+
+                    sg.set_mode(ProbeMode::Refused);
+                    wait_for_summary("health-check: auto — 1/3 alive").await;
+                    let tick5 = take_logs();
+                    let tick5_warns: Vec<_> =
+                        tick5.lines().filter(|l| l.contains(" WARN ")).collect();
+                    assert_eq!(
+                        tick5_warns.len(),
+                        1,
+                        "new outage after recovery must emit 1 WARN, got: {tick5}"
+                    );
+                    assert!(
+                        tick5_warns[0].contains(
+                            "health-check: auto / sg-01 is dead (dial: Proxy error: connection refused)"
+                        ),
+                        "expected fresh WARN for sg-01 outage, got: {tick5}"
+                    );
+
+                    install_group(&tunnel, vec![Arc::clone(&hk) as _]);
+                    wait_for_summary("health-check: auto — 1/1 alive").await;
+                    let _ = take_logs();
+                    install_group(
+                        &tunnel,
+                        vec![Arc::clone(&hk) as _, Arc::clone(&jp_rebuilt) as _],
+                    );
+                    wait_for_summary("health-check: auto — 1/2 alive").await;
+                    let tick7 = take_logs();
+                    let tick7_warns: Vec<_> =
+                        tick7.lines().filter(|l| l.contains(" WARN ")).collect();
+                    assert_eq!(
+                        tick7_warns.len(),
+                        1,
+                        "re-added dead member after removal must warn once, got: {tick7}"
+                    );
+                    assert!(tick7_warns[0].contains("health-check: auto / jp-01 is dead ("));
+                });
+        });
     }
 }

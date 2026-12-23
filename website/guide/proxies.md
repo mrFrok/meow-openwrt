@@ -288,7 +288,7 @@ The most feature-rich protocol: TLS, REALITY, XTLS-Vision flow, and five transpo
 | --- | --- | --- | --- |
 | `public-key` | string | ✓ | Base64url X25519 public key (32 bytes) |
 | `short-id` | string | | Hex, ≤ 8 bytes (zero-padded) |
-| `support-x25519mlkem768` | bool | | Default `true`. Offer an X25519MLKEM768 key share ahead of X25519. **Required by Xray REALITY servers ≥ 26.9.8** (they divert a hello without it to `dest`). Set `false` for a server that rejects the hybrid share; an older server that understands the group still selects X25519. A non-boolean value is off. |
+| `support-x25519mlkem768` | bool | | Default `true`. Offer an X25519MLKEM768 key share ahead of X25519. **Required by Xray REALITY servers ≥ 26.9.8** (they divert a hello without it to `dest`). Set `false` for a server that rejects the hybrid share; an older server that understands the group still selects X25519. Non-boolean values hard-error. |
 | `mldsa65-verify` | string | | ML-DSA-65 public key (1952 bytes, base64url or standard base64), the share-link `pqv`. When set, the server must sign each handshake and a missing or mismatched signature fails it. Absent, the HMAC check is unchanged. |
 
 ```yaml
@@ -426,14 +426,17 @@ Obfuscated-TLS outbound (requires the `anytls` feature).
 | `client-fingerprint` | string | | — | uTLS profile shaping the ClientHello (`none` = default) |
 | `alpn` | list | | — | ALPN protocols, offered in order |
 | `udp` | bool | | `false` | Enable UDP relay (sing-box udp-over-tcp v2) |
+| `idle-session-check-interval` | u64 | | `30` | Seconds between idle session pool sweeps (`0` uses `30`) |
+| `idle-session-timeout` | u64 | | `30` | Seconds an idle session stays cached before closing (`0` uses `30`) |
+| `min-idle-session` | usize | | `0` | Minimum number of newest idle sessions kept past `idle-session-timeout` |
+| `disable-reuse` | bool | | `false` | Dial a dedicated TLS session per stream and close it immediately when the stream ends |
 
 Unsupported mihomo options: an enabled `ech-opts` and `certificate` /
 `private-key` (client certificate) are refused at config load, since
 ignoring them would send the SNI in the clear or skip client auth
 (`ech-opts: {enable: false}` is accepted). `shadow-tls-opts`, `restls-opts`,
-`jls-opts`, `client-metadata`, `idle-session-check-interval`,
-`idle-session-timeout`, `min-idle-session` and `disable-reuse` are ignored
-with a load-time warning naming them.
+`jls-opts` and `client-metadata` are ignored with a load-time warning
+naming them.
 
 ---
 
@@ -504,9 +507,10 @@ Cloudflare WARP `reserved`, plus UDP-capable `dialer-proxy` chaining.
 | `persistent-keepalive` | u16 | | `0` | Keepalive seconds (`0` disables) |
 | `mtu` | u16 | | `1420` | Outer MTU (640–9000; inner MTU = `mtu - 64`) |
 | `udp` | bool | | `true` | Carry UDP flows through the tunnel |
-| `remote-dns-resolve` | bool | | `true` | Resolve destination domains inside the tunnel |
+| `remote-dns-resolve` | bool | | `true` | Resolve destination domains (`dns` inside the tunnel when configured, local DNS when `dns` is empty; `false` restricts the node to IP literals) |
+| `dns` | string \| list | | `[]` | Per-node in-tunnel DNS upstreams (UDP, TCP, DoT, DoH, DoQ/DoH3; hostname upstreams require an IP-literal bootstrap sibling on the node) |
 
-Per-node `dns` is currently ignored with a warning; `amnezia-wg-option` is a hard error.
+`amnezia-wg-option` is a hard error; `ip-stack: system` maps to the built-in `smoltcp` stack with a load-time warning.
 See [`docs/wireguard.md`](https://github.com/meow-rs/meow-rs/blob/main/docs/wireguard.md)
 for the complete reference.
 

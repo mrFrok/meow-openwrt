@@ -68,7 +68,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `proxies:` — Snell | ✓ | v3/v4/v5/v6, UDP-over-TCP, optional HTTP/TLS obfs (v3–v5), v6 `mode` (`default` / `unshaped` / `unsafe-raw`). |
 | `proxies:` — Hysteria2 | ✓ | QUIC TCP/UDP, Salamander obfs, port hopping; `down` bandwidth hint only (`up` is parsed but ignored — warns at load). |
 | `proxies:` — AnyTLS | ✓ | TCP + UDP (udp-over-tcp v2, opt in with `udp: true`). In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. |
-| `proxies:` — WireGuard | ✓ | Userspace WG client (vendored boringtun + smoltcp): standard WG + Cloudflare WARP `reserved`. In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. Phase-1: `dns` is ignored and `amnezia-wg-option` is a hard error; `dialer-proxy` is supported (UDP-capable fronts only — a TCP-only front fails the bind at dial time) — see [wireguard.md](wireguard.md). |
+| `proxies:` — WireGuard | ✓ | Userspace WG client (vendored boringtun + smoltcp): standard WG, Cloudflare WARP `reserved`, and per-node in-tunnel `dns`. In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. `amnezia-wg-option` is a hard error; `dialer-proxy` is supported (UDP-capable fronts only — a TCP-only front fails the bind at dial time) — see [wireguard.md](wireguard.md). |
 | `proxies:` — MASQUE | ✓ | Cloudflare WARP `type: masque` outbound (HTTP/3 `cf-connect-ip`, QUIC DATAGRAM over smoltcp, P-256 client key + server SPKI pin, TCP + optional UDP). In `full`, excluded from `minimal` — see [masque.md](masque.md). |
 | `proxies:` — TrustTunnel | ~ | Opt-in HTTP/2 (`--features trusttunnel`) and HTTP/3 (`--features trusttunnel-h3`, `quic: true`) client outbound; excluded from `full` and `minimal` by default — see [specs/proxy-trusttunnel.md](specs/proxy-trusttunnel.md). |
 | `proxies:` — TUIC / SSH | ✗ | Not implemented. |
@@ -308,7 +308,7 @@ proxies:
 | `smux: {enabled: true}` | Multiplexes | Implemented as sing-mux (smux/yamux/h2mux; default h2mux) for sing-box/mihomo servers, plus Xray Mux.Cool (`protocol: muxcool`, VLESS/VMess) for Xray servers. Legacy `mux:` remains accepted. |
 | `tls: false` with no outer encryption | Accepted silently | Warn-once at load — traffic is plaintext. |
 | `flow: xtls-rprx-vision` over `network: ws`/`grpc`/`h2`/`httpupgrade`/`xhttp` (no `encryption`) | Loads; every dial fails ("failed to use vision") | Hard parse error — Vision needs `network: tcp` with `tls: true` or REALITY. |
-| `reality-opts.support-x25519mlkem768` omitted | Off | On. Current Xray REALITY requires the hybrid share; an older server that understands the group still selects X25519. Set `false` to restore the previous hello. A non-boolean value stays off. |
+| `reality-opts.support-x25519mlkem768` omitted | Off | On. Current Xray REALITY requires the hybrid share; an older server that understands the group still selects X25519. Set `false` to restore the previous hello. A non-boolean value is a hard parse error. |
 
 #### VLESS Vision server inbound (`listeners: type: vless`)
 
@@ -530,10 +530,10 @@ proxies:
 |-------------------|-----------|-------------|
 | `amnezia-wg-option` | AmneziaWG obfuscation fields | Hard parse error — Phase-1 is standard WireGuard only (Phase-3 planned). |
 | `dialer-proxy` on the node | Field accepted by the outbound schema | Supported — the endpoint's UDP transport rides the front's UDP association (UDP-capable fronts only; a TCP-only front fails the bind at dial time — closed, never a silent direct egress). |
-| `dns` | Per-node tunnel DNS list | Accepted but ignored, warn-once — `remote-dns-resolve` covers tunnel-side resolution (per-node DNS is Phase-2). |
+| `dns` | Per-node tunnel DNS list | Supported inside the node's smoltcp stack when `remote-dns-resolve: true` (UDP, TCP, DoT, DoH, DoQ/DoH3); rejects `#PROXY`/`?proxy=`, `system`, `rcode://`, unreachable IP upstreams, and hostname upstreams without an IP-literal bootstrap sibling. Warns when set alongside `remote-dns-resolve: false`. |
 | `ip-stack: system` | Kernel WG stack | Warn-once, then runs smoltcp anyway — no kernel WG mode in Phase-1. |
 | `mtu` | No bound enforced (default `1408`) | Enforced range 640–9000, default `1420` — the smoltcp inner MTU (`mtu − 64` WG overhead) must stay ≥ 576. |
-| `udp` / `remote-dns-resolve` | Default `false` | Default `true` — UDP relay and tunnel-side DNS resolution are on unless disabled. |
+| `udp` / `remote-dns-resolve` | Default `false` | Default `true` — UDP relay and destination hostname resolution (`dns` in-tunnel when set, local resolver when `dns` is empty) are on unless disabled. |
 | `type: wireguard` without the feature | n/a | Parse error naming the `wireguard` feature — same contract as `anytls`. |
 
 ### Not supported in the default app build
@@ -967,8 +967,8 @@ tools built for Go mihomo will ignore them.
 | Subscription management API | `GET\|POST /api/subscriptions`, `DELETE /api/subscriptions/{name}`, `POST /api/subscriptions/{name}/refresh` | meow-rs-specific |
 | Extended proxy group API | `GET\|POST\|PUT\|DELETE /api/proxy-groups[/:name]` | meow-rs-specific |
 | Rule CRUD API | `POST\|PUT\|DELETE /rules[/:index]`, `POST /rules/append`, `POST /rules/reorder` | Runtime rule editing; `PATCH /rules/disable` and `GET/PUT/DELETE /storage/{key}` match upstream |
-| Logbook | `GET\|DELETE /logbook`, `logbook: {enable: true}` | Persistent record of notable engine events, kept 7 days in `<home>/logbook/logbook.db`; not in `minimal` builds ([ADR-0014](adr/0014-logbook.md)) |
-| Traffic ledger | `GET\|DELETE /traffic/ledger`, `traffic-ledger: {enable: true, hosts: true, apps: true}` | Per-day traffic by host, app, policy and interface, kept 62 days in `<home>/traffic/traffic.db`; not in `minimal` builds ([ADR-0015](adr/0015-traffic-ledger.md)) |
+| Logbook | `GET\|DELETE /logbook`, `logbook: {enable: true\|false}` | Persistent record of notable engine events, kept 7 days in `<home>/logbook/logbook.db`; in the standalone CLI defaults to enabled when a servable `external-controller*` is configured and disabled when headless; not in `minimal` builds ([ADR-0014](adr/0014-logbook.md)) |
+| Traffic ledger | `GET\|DELETE /traffic/ledger`, `traffic-ledger: {enable: true\|false, hosts: true, apps: true}` | Per-day traffic by host, app, policy and interface, kept 62 days in `<home>/traffic/traffic.db`; in the standalone CLI defaults to enabled when a servable `external-controller*` is configured and disabled when headless; not in `minimal` builds ([ADR-0015](adr/0015-traffic-ledger.md)) |
 | Inbound socket keepalive + relay idle bound | `tcp-keepalive`, `tcp-keepalive-idle`/`interval`/`probes`, `tcp-idle-timeout` | `SO_KEEPALIVE` + timing on every accepted inbound socket, and an opt-in whole-connection idle bound that reaps relays silent in both directions for `tcp-idle-timeout` seconds (off when absent or `0` — kernel keepalive probes are not relay bytes, so a live-but-silent flow like IMAP `IDLE` is still reaped once opted in); keepalive is a listener-startup snapshot, the idle bound is applied by `PUT /configs` to relays started after the commit |
 
 Keep these under the `/api/` prefix so they do not collide with

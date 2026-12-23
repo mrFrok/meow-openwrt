@@ -235,6 +235,13 @@ impl ProxyAdapter for WrappedProxy {
         self.hop.is_some()
     }
 
+    fn dialer_front(&self) -> Option<Arc<dyn Proxy>> {
+        match &self.hop {
+            Some(hop) => hop.dialer.front_proxy(),
+            None => self.adapter.dialer_front(),
+        }
+    }
+
     /// Transparent like every other leaf signal here — a wrapped
     /// `type: rematch` leaf must still report its action to the
     /// match-time probe or it reads as an ordinary dialable target
@@ -245,6 +252,10 @@ impl ProxyAdapter for WrappedProxy {
 
     fn dialer_hop_network(&self, flow: meow_common::Network) -> meow_common::Network {
         self.adapter.dialer_hop_network(flow)
+    }
+
+    fn terminal_is_local_resolution(&self, metadata: &Metadata) -> bool {
+        self.adapter.terminal_is_local_resolution(metadata)
     }
 
     /// Forward the session flush (issue #695) — every parsed leaf sits behind
@@ -375,8 +386,16 @@ impl ProxyAdapter for ChainedProxy {
         self.inner.has_configured_dialer()
     }
 
+    fn dialer_front(&self) -> Option<Arc<dyn Proxy>> {
+        self.inner.dialer_front()
+    }
+
     fn dialer_hop_network(&self, flow: meow_common::Network) -> meow_common::Network {
         self.inner.dialer_hop_network(flow)
+    }
+
+    fn terminal_is_local_resolution(&self, metadata: &Metadata) -> bool {
+        self.inner.terminal_is_local_resolution(metadata)
     }
 
     /// Forward the session flush (issue #695) — a marker that hid it would
@@ -449,6 +468,10 @@ impl Proxy for ChainedProxy {
 
     fn test_url(&self) -> Option<&str> {
         self.inner.test_url()
+    }
+
+    fn chain_url(&self) -> Option<&str> {
+        self.inner.chain_url()
     }
 
     fn expected_status(&self) -> Option<&str> {
@@ -629,6 +652,7 @@ pub(crate) fn parse_static_proxy(
     resolver: Option<&meow_dns::ResolverSlot>,
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
     match (config.get("type").and_then(|v| v.as_str()), resolver) {
         (Some("direct"), Some(slot)) => {
@@ -636,7 +660,7 @@ pub(crate) fn parse_static_proxy(
                 .get("name")
                 .and_then(|v| v.as_str())
                 .ok_or("missing proxy name")?;
-            let adapter = parse_direct(name, config, ipv6, Some(slot))?;
+            let adapter = parse_direct(name, config, ipv6, Some(slot), direct_policy)?;
             Ok(Arc::new(
                 WrappedProxy::new(Box::new(adapter))
                     .with_node_dialer_opts(parse_node_dialer_opts(config, name)?),
@@ -651,6 +675,7 @@ pub(crate) fn parse_static_proxy(
                 ipv6,
                 global_client_fingerprint,
                 dns_cell,
+                direct_policy,
             )
         }
     }
@@ -741,7 +766,7 @@ impl StaticProxyError {
         &self.message
     }
 
-    fn into_message(self) -> String {
+    pub(crate) fn into_message(self) -> String {
         self.message
     }
 }
@@ -889,6 +914,7 @@ pub(crate) fn parse_proxy_provider_node_with_fp_typed(
     dialer: &std::sync::Arc<dyn meow_proxy::dialer::TcpDialer>,
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
     if !allow_external_plugin && node_selects_external_plugin(config) {
         let name = config.get("name").and_then(|v| v.as_str()).unwrap_or("?");
@@ -901,7 +927,14 @@ pub(crate) fn parse_proxy_provider_node_with_fp_typed(
         )));
     }
     let _ = allow_external_plugin;
-    parse_proxy_with_dialer_and_fp_typed(config, dialer, ipv6, global_client_fingerprint, dns_cell)
+    parse_proxy_with_dialer_and_fp_typed(
+        config,
+        dialer,
+        ipv6,
+        global_client_fingerprint,
+        dns_cell,
+        direct_policy,
+    )
 }
 
 /// String-error form of the typed provider-node parser, kept for callers
@@ -921,6 +954,7 @@ pub fn parse_proxy_provider_node_with_fp(
         dialer,
         global_client_fingerprint,
         dns_cell,
+        None,
     )
     .map_err(StaticProxyError::into_message)
 }
@@ -947,6 +981,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
     ipv6: bool,
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
     let name = config
         .get("name")
@@ -1226,7 +1261,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
         }
         "direct" => {
             reject_unthreaded_dialer(name, "direct", dialer)?;
-            let adapter = parse_direct(name, config, ipv6, None)?;
+            let adapter = parse_direct(name, config, ipv6, None, direct_policy)?;
             Ok(Arc::new(
                 WrappedProxy::new(Box::new(adapter)).with_node_dialer_opts(node_opts),
             ))
@@ -1292,7 +1327,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
         "wireguard" | "WireGuard" => {
             reject_unthreaded_dialer(name, "wireguard", dialer)?;
             let cfg = parse_wireguard_kernel(name, config)?;
-            let inner = parse_direct(name, config, ipv6, None)?;
+            let inner = parse_direct(name, config, ipv6, None, direct_policy)?;
             let adapter = meow_proxy::wireguard_kernel::WireGuardAdapter::new(cfg, inner);
             Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
         }
@@ -1304,7 +1339,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             not(all(feature = "wireguard-kernel", target_os = "linux"))
         ))]
         "wireguard" | "WireGuard" => {
-            let adapter = parse_wireguard(name, config)?;
+            let adapter = parse_wireguard_with_destination(name, config, dns_cell)?;
             // A `dialer-proxy` chain carries the WG endpoint's UDP
             // transport through the front hop's UDP association (issue
             // #899). Any proxy dialer is accepted here — no
@@ -1417,8 +1452,15 @@ pub fn parse_proxy_with_dialer_and_fp(
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, String> {
-    parse_proxy_with_dialer_and_fp_typed(config, dialer, ipv6, global_client_fingerprint, dns_cell)
-        .map_err(StaticProxyError::into_message)
+    parse_proxy_with_dialer_and_fp_typed(
+        config,
+        dialer,
+        ipv6,
+        global_client_fingerprint,
+        dns_cell,
+        None,
+    )
+    .map_err(StaticProxyError::into_message)
 }
 
 // Depth-counted suppression of the external SIP003 subprocess spawn —
@@ -2034,6 +2076,7 @@ fn parse_direct(
     config: &HashMap<String, serde_json::Value>,
     ipv6: bool,
     direct_slot: Option<&meow_dns::ResolverSlot>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
 ) -> std::result::Result<DirectAdapter, String> {
     use meow_common::DnsMode;
     use meow_dns::Resolver;
@@ -2041,6 +2084,9 @@ fn parse_direct(
     use std::net::{IpAddr, SocketAddr};
 
     let mut adapter = DirectAdapter::new();
+    if let Some(policy) = direct_policy {
+        adapter = adapter.with_direct_policy(policy.clone());
+    }
 
     // Optional `connect-timeout:` (seconds) — per-proxy counterpart of the
     // global `tcp-connect-timeout:` that covers the built-in DIRECT. Hard
@@ -2360,7 +2406,8 @@ fn parse_trusttunnel(
 ///
 /// Required fields: `server`, `port`, `password`. Optional: `sni`,
 /// `skip-cert-verify`, `fingerprint`, `name-cert-verify`, `client-fingerprint`,
-/// `alpn`, `udp`. The wire protocol itself is
+/// `alpn`, `udp`, `idle-session-check-interval`, `idle-session-timeout`,
+/// `min-idle-session`, `disable-reuse`. The wire protocol itself is
 /// provided by the `anytls-rs` crate.
 ///
 /// `udp` defaults to `false`, matching mihomo's `AnyTLSOption.UDP` (the
@@ -2370,6 +2417,7 @@ fn parse_trusttunnel(
 ///
 /// - missing `server`, `port`, or `password` — required by the protocol.
 /// - `port == 0` — never a valid endpoint.
+/// - malformed or out-of-range session-pool fields.
 ///
 /// upstream: `adapter/outbound/anytls.go`
 #[cfg(feature = "anytls")]
@@ -2416,6 +2464,51 @@ fn parse_anytls(
             .collect::<std::result::Result<Vec<_>, _>>()?,
         Some(_) => return Err(format!("anytls[{name}]: alpn must be a string list")),
     };
+    let defaults = meow_proxy::AnytlsPoolOptions::default();
+    let parse_pool_duration = |field: &str, default: std::time::Duration| match config.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(value) => {
+            let secs = value.as_u64().ok_or_else(|| {
+                format!("anytls[{name}]: {field} must be a non-negative integer (seconds)")
+            })?;
+            if secs > meow_common::MAX_DURATION_SECS {
+                return Err(format!(
+                    "anytls[{name}]: {field} {secs}s exceeds the {}s ceiling",
+                    meow_common::MAX_DURATION_SECS
+                ));
+            }
+            if secs == 0 {
+                Ok(default)
+            } else {
+                Ok(std::time::Duration::from_secs(secs))
+            }
+        }
+    };
+    let min_idle_sessions = match config.get("min-idle-session") {
+        None | Some(serde_json::Value::Null) => defaults.min_idle_sessions,
+        Some(value) => {
+            let raw = value.as_u64().ok_or_else(|| {
+                format!("anytls[{name}]: min-idle-session must be a non-negative integer")
+            })?;
+            usize::try_from(raw)
+                .map_err(|_| format!("anytls[{name}]: min-idle-session {raw} exceeds usize::MAX"))?
+        }
+    };
+    let disable_reuse = match config.get("disable-reuse") {
+        None | Some(serde_json::Value::Null) => defaults.disable_reuse,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| format!("anytls[{name}]: disable-reuse must be a boolean"))?,
+    };
+    let pool = meow_proxy::AnytlsPoolOptions {
+        check_interval: parse_pool_duration(
+            "idle-session-check-interval",
+            defaults.check_interval,
+        )?,
+        idle_timeout: parse_pool_duration("idle-session-timeout", defaults.idle_timeout)?,
+        min_idle_sessions,
+        disable_reuse,
+    };
     let options = meow_proxy::AnytlsTlsOptions {
         sni: sni.map(str::to_string),
         skip_cert_verify,
@@ -2429,7 +2522,7 @@ fn parse_anytls(
         )?,
         alpn,
     };
-    meow_proxy::AnytlsAdapter::new_with_tls(name, server, port, password, &options, udp)
+    meow_proxy::AnytlsAdapter::new_with_options(name, server, port, password, &options, pool, udp)
 }
 
 /// Refuse the AnyTLS options that change security properties and that the
@@ -2467,10 +2560,6 @@ fn reject_unsupported_anytls_options(
         "restls-opts",
         "jls-opts",
         "client-metadata",
-        "idle-session-check-interval",
-        "idle-session-timeout",
-        "min-idle-session",
-        "disable-reuse",
     ]
     .into_iter()
     .filter(|key| config.get(*key).is_some_and(|v| !v.is_null()))
@@ -4650,11 +4739,12 @@ fn parse_vless_reality_opts(
     let mut short_id = [0u8; 8];
     short_id[..short_id_vec.len()].copy_from_slice(&short_id_vec);
 
-    // Omitted or null offers the hybrid share. A non-boolean value stays
-    // off, the same fail-closed reading the other weakly-typed opts use.
     let support_x25519_mlkem768 = match opts.get("support-x25519mlkem768") {
         None | Some(serde_json::Value::Null) => true,
-        Some(value) => value.as_bool().unwrap_or(false),
+        Some(serde_json::Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err("vless: reality-opts.support-x25519mlkem768 must be a boolean".into());
+        }
     };
 
     // Absent, null, or empty string keeps the HMAC-only check (matching
@@ -5067,4 +5157,4 @@ use masque::parse_masque_with_destination;
     feature = "wireguard",
     not(all(feature = "wireguard-kernel", target_os = "linux"))
 ))]
-use wireguard::parse_wireguard;
+use wireguard::parse_wireguard_with_destination;

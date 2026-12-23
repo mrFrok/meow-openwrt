@@ -74,6 +74,12 @@ const MISPLACED_KEYS: &[(&str, &str)] = &[
         "the top-level config (use 'client-fingerprint' on a proxies: entry)",
     ),
     ("global-ua", "the top-level config"),
+    ("allow-inbound-loopback", "the top-level config"),
+    ("disallow-inbound-private", "the top-level config"),
+    ("disallow-private", "a listeners: entry"),
+    ("client-allowed-ips", "a listeners: entry"),
+    ("client-disallowed-ips", "a listeners: entry"),
+    ("prepend-rules", "a subscriptions: entry"),
     (
         "keep-alive-idle",
         "the top-level config (outbound-dial keepalive)",
@@ -334,6 +340,10 @@ const ANYTLS_NODE_KEYS: &[&str] = &[
     "fingerprint",
     "name-cert-verify",
     "client-fingerprint",
+    "idle-session-check-interval",
+    "idle-session-timeout",
+    "min-idle-session",
+    "disable-reuse",
     // Rejected or warn-ignored by the adapter's own checks — consumed
     // keys, not unknown ones.
     "ech-opts",
@@ -343,10 +353,6 @@ const ANYTLS_NODE_KEYS: &[&str] = &[
     "restls-opts",
     "jls-opts",
     "client-metadata",
-    "idle-session-check-interval",
-    "idle-session-timeout",
-    "min-idle-session",
-    "disable-reuse",
 ];
 
 const HYSTERIA2_NODE_KEYS: &[&str] = &[
