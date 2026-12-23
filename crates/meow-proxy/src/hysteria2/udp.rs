@@ -214,8 +214,11 @@ impl UdpSession {
     pub async fn recv(&mut self) -> Result<(Vec<u8>, smol_str::SmolStr)> {
         loop {
             let message = self.packets.recv().await.ok_or(Error::Closed)?;
-            if let Some(message) = self.defragger.feed(message)? {
-                return Ok((message.data, message.addr));
+            // A malformed fragment set is one bad datagram, not a reason to
+            // tear down the whole UDP association (upstream drops it too).
+            match self.defragger.feed(message) {
+                Ok(Some(message)) => return Ok((message.data, message.addr)),
+                Ok(None) | Err(_) => continue,
             }
         }
     }
@@ -289,6 +292,10 @@ impl Drop for UdpSession {
 }
 
 const MAX_PENDING_DEFRAG_PACKETS: usize = 64;
+/// Cap fragments held across all pending packet IDs. A legitimate 4 KiB
+/// message needs only a handful of fragments; 1024 bounds metadata even
+/// when a peer sends 255-fragment packets.
+const MAX_PENDING_DEFRAG_FRAGMENTS: usize = 1024;
 
 struct UdpDefragger {
     packets: HashMap<u16, FragmentPacket>,
@@ -316,42 +323,44 @@ impl UdpDefragger {
         if message.frag_id >= message.frag_count {
             return Ok(None);
         }
-        self.evict_stale();
         if !self.packets.contains_key(&message.packet_id)
             && self.packets.len() >= MAX_PENDING_DEFRAG_PACKETS
         {
             return Ok(None);
         }
+        let pending_fragments: usize = self.packets.values().map(|p| p.fragments.len()).sum();
+        if pending_fragments >= MAX_PENDING_DEFRAG_FRAGMENTS {
+            return Ok(None);
+        }
 
-        let total = usize::from(message.frag_count);
+        let total = message.frag_count;
+        let packet_id = message.packet_id;
         let item = self
             .packets
-            .entry(message.packet_id)
+            .entry(packet_id)
             .or_insert_with(|| FragmentPacket::new(total));
-        if item.fragments.len() != total {
+        if item.total != total {
             *item = FragmentPacket::new(total);
         }
-
-        let index = usize::from(message.frag_id);
-        if item.fragments[index].is_some() {
+        if item.fragments.iter().any(|(id, _)| *id == message.frag_id) {
             return Ok(None);
         }
-        item.fragments[index] = Some(message);
+        if item.bytes.saturating_add(message.data.len()) > MAX_UDP_SIZE {
+            // Drop the malformed set wholesale instead of growing it.
+            self.packets.remove(&message.packet_id);
+            return Ok(None);
+        }
+        item.bytes += message.data.len();
+        item.fragments.push((message.frag_id, message));
         item.received += 1;
-
-        if item.received != total {
+        if item.received != usize::from(total) {
             return Ok(None);
         }
-
-        let packet_id = item.fragments[0]
-            .as_ref()
-            .expect("complete packet has first fragment")
-            .packet_id;
         let item = self
             .packets
             .remove(&packet_id)
             .expect("fragment packet exists");
-        reassemble(item).map(Some)
+        Ok(reassemble(item))
     }
 
     fn evict_stale(&mut self) {
@@ -363,43 +372,54 @@ impl UdpDefragger {
 
 struct FragmentPacket {
     created: Instant,
-    fragments: Vec<Option<UdpMessage>>,
+    total: u8,
+    fragments: Vec<(u8, UdpMessage)>,
     received: usize,
+    bytes: usize,
 }
 
 impl FragmentPacket {
-    fn new(total: usize) -> Self {
+    fn new(total: u8) -> Self {
         Self {
             created: Instant::now(),
-            fragments: vec![None; total],
+            total,
+            fragments: Vec::with_capacity(usize::from(total).min(16)),
             received: 0,
+            bytes: 0,
         }
     }
 }
 
-fn reassemble(item: FragmentPacket) -> Result<UdpMessage> {
-    let fragments: Vec<UdpMessage> = item
+/// Reassemble a complete sparse fragment set; `None` if fragments are
+/// missing/duplicated or the summed payload exceeds the protocol limit.
+fn reassemble(mut item: FragmentPacket) -> Option<UdpMessage> {
+    let total = usize::from(item.total);
+    if item.fragments.len() != total {
+        return None;
+    }
+    item.fragments.sort_unstable_by_key(|(id, _)| *id);
+    if item
         .fragments
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| Error::protocol("incomplete UDP fragments"))?;
-    let first = fragments
-        .first()
-        .ok_or_else(|| Error::protocol("empty UDP fragment set"))?
-        .clone();
-    let mut data = Vec::new();
-    for fragment in &fragments {
+        .iter()
+        .enumerate()
+        .any(|(i, (id, _))| usize::from(*id) != i)
+    {
+        return None;
+    }
+    let first = &item.fragments[0].1;
+    if item.bytes > MAX_UDP_SIZE {
+        return None;
+    }
+    let mut data = Vec::with_capacity(item.bytes);
+    for (_, fragment) in &item.fragments {
         data.extend_from_slice(&fragment.data);
     }
-    if data.len() > MAX_UDP_SIZE {
-        return Err(Error::protocol("reassembled UDP payload is too large"));
-    }
-    Ok(UdpMessage {
+    Some(UdpMessage {
         session_id: first.session_id,
         packet_id: first.packet_id,
         frag_id: 0,
         frag_count: 1,
-        addr: first.addr,
+        addr: first.addr.clone(),
         data,
     })
 }
@@ -443,6 +463,70 @@ mod tests {
         assert!(defragger.feed(first).unwrap().is_none());
         let complete = defragger.feed(second).unwrap().unwrap();
         assert_eq!(complete.data, b"hello");
+    }
+
+    #[test]
+    fn defragger_caps_pending_bytes_and_drops_oversized_sets() {
+        let mut defragger = UdpDefragger::new();
+        let mut total = 0usize;
+        for frag_id in 0..=1 {
+            let message = UdpMessage {
+                session_id: 1,
+                packet_id: 9,
+                frag_id,
+                frag_count: 2,
+                addr: "127.0.0.1:53".into(),
+                data: vec![0u8; MAX_UDP_SIZE / 2 + 1],
+            };
+            total += message.data.len();
+            assert!(defragger.feed(message).unwrap().is_none());
+        }
+        assert!(total > MAX_UDP_SIZE);
+        assert!(
+            !defragger.packets.contains_key(&9),
+            "oversized fragment set must be dropped once it exceeds MAX_UDP_SIZE"
+        );
+
+        // A valid fragmented datagram still reassembles afterwards.
+        let a = UdpMessage {
+            session_id: 1,
+            packet_id: 10,
+            frag_id: 0,
+            frag_count: 2,
+            addr: "127.0.0.1:53".into(),
+            data: b"ok".to_vec(),
+        };
+        let b = UdpMessage {
+            frag_id: 1,
+            data: b"!".to_vec(),
+            ..a.clone()
+        };
+        assert!(defragger.feed(a).unwrap().is_none());
+        let done = defragger.feed(b).unwrap().unwrap();
+        assert_eq!(done.data, b"ok!");
+    }
+
+    #[test]
+    fn defragger_rejects_fragments_past_the_session_fragment_cap() {
+        let mut defragger = UdpDefragger::new();
+        for pid in 0..MAX_PENDING_DEFRAG_PACKETS as u16 {
+            for frag in 0..20u8 {
+                let message = UdpMessage {
+                    session_id: 1,
+                    packet_id: pid,
+                    frag_id: frag,
+                    frag_count: 255,
+                    addr: "127.0.0.1:53".into(),
+                    data: vec![1],
+                };
+                assert!(defragger.feed(message).unwrap().is_none());
+            }
+        }
+        let held: usize = defragger.packets.values().map(|p| p.fragments.len()).sum();
+        assert!(
+            held <= MAX_PENDING_DEFRAG_FRAGMENTS,
+            "fragment metadata must stay bounded: {held}"
+        );
     }
 
     #[test]

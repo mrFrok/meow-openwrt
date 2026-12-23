@@ -198,13 +198,17 @@ pub fn decode_udp_message(input: &[u8]) -> Result<UdpMessage> {
     let addr = std::str::from_utf8(&input[pos..addr_end])
         .map_err(|_| Error::protocol("UDP address is not UTF-8"))?
         .into();
+    let data = &input[addr_end..];
+    if data.len() > MAX_UDP_SIZE {
+        return Err(Error::protocol("UDP payload is too large"));
+    }
     Ok(UdpMessage {
         session_id,
         packet_id,
         frag_id,
         frag_count,
         addr,
-        data: input[addr_end..].to_vec(),
+        data: data.to_vec(),
     })
 }
 
@@ -317,5 +321,15 @@ mod tests {
         };
         let encoded = encode_udp_message(&message).unwrap();
         assert_eq!(decode_udp_message(&encoded).unwrap(), message);
+    }
+
+    #[test]
+    fn decode_rejects_oversized_udp_payload() {
+        let addr = "127.0.0.1:53";
+        let mut wire = vec![0, 0, 0, 1, 0, 1, 0, 1, addr.len() as u8];
+        wire.extend_from_slice(addr.as_bytes());
+        wire.extend_from_slice(&vec![0u8; MAX_UDP_SIZE + 1]);
+        let err = decode_udp_message(&wire).unwrap_err().to_string();
+        assert!(err.contains("too large"), "{err}");
     }
 }
