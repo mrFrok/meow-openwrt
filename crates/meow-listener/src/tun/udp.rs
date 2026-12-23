@@ -145,6 +145,10 @@ struct FlowEntry {
     /// from `flow_owners` so slow-winding evictees cannot accumulate
     /// stale owner records (`None` only in test fixtures).
     task_id: Option<tokio::task::Id>,
+    /// Abort handle for the flow task, so LRU eviction cancels a task
+    /// parked in dial/read immediately instead of letting it survive up
+    /// to the dial timeout (`None` only in test fixtures).
+    abort: Option<tokio::task::AbortHandle>,
 }
 
 /// One loop's flow table bundled with its share of the shared occupancy
@@ -487,7 +491,7 @@ pub(super) async fn run_udp(
         tx.try_send(data).expect("fresh flow queue has capacity");
         let last_activity = Arc::new(AtomicU::new(activity_ms()));
         let identity = Arc::clone(&last_activity);
-        let task = tasks.spawn(flow_task(
+        let abort = tasks.spawn(flow_task(
             tunnel.clone(),
             FlowSpec {
                 flush,
@@ -502,13 +506,14 @@ pub(super) async fn run_udp(
                 local_origin: is_local_tun_addr(key.0.ip(), tun_net),
             },
         ));
-        let task_id = task.id();
+        let task_id = abort.id();
         flows.insert(
             key,
             FlowEntry {
                 tx,
                 last_activity: Arc::clone(&identity),
                 task_id: Some(task_id),
+                abort: Some(abort),
             },
         );
         flow_owners.insert(task_id, (key, identity));
@@ -574,15 +579,18 @@ fn evict_for_admission(flows: &mut FlowTable, owners: &mut FlowOwners) {
     if flows.len() >= MAX_FLOWS {
         // Oldest = largest age; ages stay correct across a u32 stamp wrap.
         let now = activity_ms();
-        if let Some((victim, task_id)) = flows
+        if let Some((victim, task_id, abort)) = flows
             .iter()
             .max_by_key(|(_, e)| now.wrapping_sub(e.last_activity.load(Ordering::Relaxed)))
-            .map(|(k, e)| (*k, e.task_id))
+            .map(|(k, e)| (*k, e.task_id, e.abort.clone()))
         {
             debug!("tun UDP flow table full: evicting LRU flow {victim:?}");
             flows.remove(&victim);
             if let Some(id) = task_id {
                 owners.remove(&id);
+            }
+            if let Some(abort) = abort {
+                abort.abort();
             }
         }
     }
@@ -986,6 +994,7 @@ mod tests {
                         now.wrapping_sub((total - i) as meow_common::atomic::Uint),
                     )),
                     task_id: None,
+                    abort: None,
                 },
             );
         }
@@ -1028,6 +1037,52 @@ mod tests {
             flows.get(&next_oldest_key).is_none(),
             "the new least-recently-active flow is evicted instead"
         );
+    }
+
+    #[tokio::test]
+    async fn eviction_aborts_a_parked_flow_task() {
+        let gauge = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut flows = FlowTable::new(gauge);
+        let mut owners = super::FlowOwners::new();
+        let now = super::activity_ms();
+        let victim_task = tokio::spawn(std::future::pending::<()>());
+        let victim_abort = victim_task.abort_handle();
+        let victim_key = (([10, 0, 0, 1], 10000).into(), ([8, 8, 8, 8], 53).into());
+        let (victim_tx, victim_rx) = tokio::sync::mpsc::channel(1);
+        let mut keepers = vec![victim_rx];
+        flows.insert(
+            victim_key,
+            FlowEntry {
+                tx: victim_tx,
+                last_activity: std::sync::Arc::new(meow_common::atomic::AtomicU::new(
+                    now.wrapping_sub(MAX_FLOWS as meow_common::atomic::Uint),
+                )),
+                task_id: Some(victim_task.id()),
+                abort: Some(victim_abort),
+            },
+        );
+        for i in 1..MAX_FLOWS {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            keepers.push(rx);
+            let src: SocketAddr = ([10, 0, 0, 1], 10000 + i as u16).into();
+            let dst: SocketAddr = ([8, 8, 8, 8], 53).into();
+            flows.insert(
+                (src, dst),
+                FlowEntry {
+                    tx,
+                    last_activity: std::sync::Arc::new(meow_common::atomic::AtomicU::new(now)),
+                    task_id: None,
+                    abort: None,
+                },
+            );
+        }
+        evict_for_admission(&mut flows, &mut owners);
+        assert_eq!(keepers.len(), MAX_FLOWS);
+        assert!(flows.get(&victim_key).is_none());
+        let join = tokio::time::timeout(std::time::Duration::from_secs(1), victim_task)
+            .await
+            .expect("evicted task must be aborted promptly");
+        assert!(join.unwrap_err().is_cancelled());
     }
 
     #[test]
@@ -1772,6 +1827,7 @@ mod cleanup_tests {
                     tx,
                     last_activity: Arc::clone(&fresh),
                     task_id: Some(id),
+                    abort: None,
                 },
             );
             let completed = match tasks.join_next_with_id().await.unwrap() {
