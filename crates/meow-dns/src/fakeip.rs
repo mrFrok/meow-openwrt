@@ -188,6 +188,21 @@ struct PersistedSnapshot {
     cycle: bool,
 }
 
+/// Hard cap for reading a persisted snapshot even in uncapped test/open
+/// calls; a capped production store gets a much smaller cap.
+const FILE_STORE_HARD_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Rough per-entry JSON budget (host + address + punctuation) plus overhead.
+const FILE_STORE_BYTES_PER_ENTRY: u64 = 512;
+
+fn snapshot_read_cap(cap: Option<usize>) -> u64 {
+    cap.map_or(FILE_STORE_HARD_MAX_BYTES, |c| {
+        (c as u64)
+            .saturating_mul(FILE_STORE_BYTES_PER_ENTRY)
+            .saturating_add(64 * 1024)
+            .min(FILE_STORE_HARD_MAX_BYTES)
+    })
+}
+
 /// JSON-backed persistent store. One file per address family — the caller
 /// supplies the path (e.g. `<workdir>/fakeip-v4.json`).
 ///
@@ -231,15 +246,16 @@ impl FileStore {
     /// warn — we never refuse to start because of a bad snapshot.
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
-        let snapshot = load_snapshot(&path);
+        let snapshot = load_snapshot(&path, None);
         Ok(Self::from_snapshot(path, snapshot, None))
     }
 
     /// Open with a RAM-scaled mapping cap (production config path).
     pub fn open_capped(path: impl Into<PathBuf>, cap: usize) -> io::Result<Self> {
         let path = path.into();
-        let snapshot = load_snapshot(&path);
-        Ok(Self::from_snapshot(path, snapshot, Some(cap.max(1))))
+        let cap = cap.max(1);
+        let snapshot = load_snapshot(&path, Some(cap));
+        Ok(Self::from_snapshot(path, snapshot, Some(cap)))
     }
 
     /// Async opener for Tokio config-load paths. Snapshot read and JSON parse
@@ -249,7 +265,7 @@ impl FileStore {
         let path = path.into();
         let snapshot = tokio::task::spawn_blocking({
             let path = path.clone();
-            move || load_snapshot(&path)
+            move || load_snapshot(&path, None)
         })
         .await
         .map_err(|e| io::Error::other(format!("fakeip snapshot load task failed: {e}")))?;
@@ -259,23 +275,27 @@ impl FileStore {
     /// Async capped opener for Tokio config-load paths.
     pub async fn open_capped_async(path: impl Into<PathBuf>, cap: usize) -> io::Result<Self> {
         let path = path.into();
+        let cap = cap.max(1);
         let snapshot = tokio::task::spawn_blocking({
             let path = path.clone();
-            move || load_snapshot(&path)
+            move || load_snapshot(&path, Some(cap))
         })
         .await
         .map_err(|e| io::Error::other(format!("fakeip snapshot load task failed: {e}")))?;
-        Ok(Self::from_snapshot(path, snapshot, Some(cap.max(1))))
+        Ok(Self::from_snapshot(path, snapshot, Some(cap)))
     }
 
     fn from_snapshot(path: PathBuf, mut snapshot: PersistedSnapshot, cap: Option<usize>) -> Self {
+        let mut truncated = false;
         if let Some(cap) = cap {
             if snapshot.entries.len() > cap {
                 let drop_n = snapshot.entries.len() - cap;
-                let stale: Vec<String> = snapshot.entries.keys().take(drop_n).cloned().collect();
-                for host in stale {
+                let mut keys: Vec<String> = snapshot.entries.keys().cloned().collect();
+                keys.sort_unstable();
+                for host in keys.into_iter().take(drop_n) {
                     snapshot.entries.remove(&host);
                 }
+                truncated = true;
             }
         }
         let reverse = snapshot
@@ -283,14 +303,16 @@ impl FileStore {
             .iter()
             .map(|(h, ip)| (*ip, SmolStr::from(h.as_str())))
             .collect();
-        let order: VecDeque<(String, IpAddr)> = snapshot
+        let mut ordered: Vec<(String, IpAddr)> = snapshot
             .entries
             .iter()
             .map(|(h, ip)| (h.clone(), *ip))
             .collect();
+        ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let order: VecDeque<(String, IpAddr)> = ordered.into_iter().collect();
 
         let state = Arc::new(Mutex::new(snapshot));
-        let dirty = Arc::new(AtomicBool::new(false));
+        let dirty = Arc::new(AtomicBool::new(truncated));
         let notify = Arc::new(tokio::sync::Notify::new());
         let persist_lock = Arc::new(Mutex::new(()));
 
@@ -301,6 +323,9 @@ impl FileStore {
             Arc::clone(&notify),
             Arc::clone(&persist_lock),
         );
+        if truncated {
+            notify.notify_one();
+        }
 
         Self {
             path,
@@ -390,9 +415,29 @@ impl Drop for FileStore {
     }
 }
 
-fn load_snapshot(path: &Path) -> PersistedSnapshot {
+fn load_snapshot(path: &Path, cap: Option<usize>) -> PersistedSnapshot {
     if !path.exists() {
         return PersistedSnapshot::default();
+    }
+    match fs::metadata(path) {
+        Ok(meta) if meta.len() > snapshot_read_cap(cap) => {
+            warn!(
+                "fakeip: snapshot {} is {} bytes (cap {}); starting fresh",
+                path.display(),
+                meta.len(),
+                snapshot_read_cap(cap)
+            );
+            return PersistedSnapshot::default();
+        }
+        Ok(_) => {}
+        Err(e) => {
+            warn!(
+                "fakeip: cannot stat {} ({}); starting fresh",
+                path.display(),
+                e
+            );
+            return PersistedSnapshot::default();
+        }
     }
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice::<PersistedSnapshot>(&bytes).unwrap_or_else(|e| {
@@ -1119,7 +1164,20 @@ mod tests {
         };
         fs::write(&path, serde_json::to_vec(&snap).unwrap()).unwrap();
         let reopened = FileStore::open_capped(&path, 3).unwrap();
-        assert!(reopened.state.lock().entries.len() <= 3);
+        assert_eq!(reopened.state.lock().entries.len(), 3);
+        assert!(
+            reopened.dirty.load(Ordering::Relaxed),
+            "truncation must schedule a rewrite of the oversized snapshot"
+        );
+        drop(reopened);
+        let on_disk: PersistedSnapshot = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk.entries.len(), 3);
+        // A file larger than the cap-derived read bound is rejected before
+        // allocating/parsing it.
+        fs::write(&path, vec![b'x'; 100_000]).unwrap();
+        let empty = FileStore::open_capped(&path, 1).unwrap();
+        assert!(empty.state.lock().entries.is_empty());
+        drop(empty);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -6745,12 +6745,13 @@ dns:
 /// (~356 B on x86-64), rounded up.
 const FAKEIP_ENTRY_BYTES: u64 = 400;
 
-/// Mappings the in-memory fake-ip store keeps: the range's addresses, at
+/// Mapping capacity shared by the fake-ip stores: the range's addresses, at
 /// most 1 Mi, and on a small device at most what MemTotal / 16 holds
 /// (floor 4096) — a full /16 is ~23 MiB, too much for a 64-128 MB router.
-/// Past the cap the least recently used mapping goes first; the pool still
-/// walks the whole range, so a smaller cap only shortens how long an idle
-/// mapping survives. A device with >= 512 MB keeps a /16 whole.
+/// The in-memory store evicts the least recently used mapping; the
+/// persistent store uses FIFO rotation. The pool still walks the whole
+/// range, so a smaller cap only shortens how long an idle mapping survives.
+/// A device with >= 512 MB keeps a /16 whole.
 fn fakeip_memory_cap(prefix: &ipnet::IpNet, mem_total: Option<u64>) -> usize {
     let host_bits = u32::from(prefix.max_prefix_len() - prefix.prefix_len());
     let range = if host_bits >= 20 {
@@ -6765,8 +6766,7 @@ fn fakeip_memory_cap(prefix: &ipnet::IpNet, mem_total: Option<u64>) -> usize {
     let cap = range.min(budget.max(4096));
     if cap < range {
         tracing::info!(
-            "fake-ip: keeping the {cap} most recent of {range} mappings \
-             (MemTotal {} MiB)",
+            "fake-ip: keeping at most {cap} of {range} mappings (MemTotal {} MiB)",
             mem >> 20
         );
     }
@@ -6822,7 +6822,7 @@ mod system_nameserver_tests {
         let read = |path: &str| match path {
             SYSTEM_RESOLV => Some("search lan\nnameserver 127.0.0.1\nnameserver ::1\n".to_string()),
             DHCP_RESOLV => {
-                Some("# Interface wan\nnameserver 192.0.2.53\nnameserver fe80::1%wan\n".to_string())
+                Some("# Interface wan\nnameserver 192.0.2.53\nnameserver fe80::1%4\n".to_string())
             }
             _ => None,
         };
@@ -6845,7 +6845,7 @@ mod system_nameserver_tests {
             [
                 "system",
                 "udp://192.0.2.53:53",
-                "udp://[fe80::1]:53",
+                "udp://[fe80::1%4]:53",
                 "udp://1.1.1.1",
                 "system",
                 "system",

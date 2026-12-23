@@ -1669,8 +1669,8 @@ pub fn effective_nftset(raw: &raw::RawConfig) -> Option<meow_common::nftset::Nft
     if let Some(n) = explicit.filter(|n| n.ipv4.is_some() || n.ipv6.is_some()) {
         if dns_set {
             warn!(
-                "tun.route-address-dns: dns.nftset names its own sets; the auto-redirect \
-                 DNS set stays empty"
+                "tun.route-address-dns: dns.nftset names its own sets; auto-redirect \
+                 capture is not narrowed to the empty route-address-dns set"
             );
         }
         return n.parse().ok().flatten();
