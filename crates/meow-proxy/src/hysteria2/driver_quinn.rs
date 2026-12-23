@@ -517,7 +517,14 @@ async fn stream_task(
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum WriterEnd {
+        Fin,
+        Dropped,
+        Failed,
+    }
     let closed_tx = read_tx.clone();
+    let read_closed = read_tx.clone();
     let writer = async {
         loop {
             tokio::select! {
@@ -525,12 +532,12 @@ async fn stream_task(
                     Some(StreamMsg::Data(data, _permit)) => {
                         if send.write_all(&data).await.is_err() {
                             capacity.close();
-                            return;
+                            return WriterEnd::Failed;
                         }
                     }
                     Some(StreamMsg::Fin) => {
                         let _ = send.finish();
-                        return;
+                        return WriterEnd::Fin;
                     }
                     None => break,
                 },
@@ -540,9 +547,10 @@ async fn stream_task(
         }
         capacity.close();
         let _ = send.reset(0u32.into());
+        WriterEnd::Dropped
     };
 
-    let reader = async move {
+    let reader_fut = async move {
         let fail = |connected: &mut Option<oneshot::Sender<Result<()>>>,
                     kind: io::ErrorKind,
                     err: Error| {
@@ -610,17 +618,41 @@ async fn stream_task(
             }
         }
     };
-    // End the sibling direction when either half finishes: an app drop
-    // must cancel a reader parked on a peer that never closes its stream.
-    let mut reader = tokio::spawn(reader);
+    // Half-close aware: an explicit FIN leaves the reader pumping the
+    // response, and a peer EOF leaves the writer draining queued app
+    // writes; only an app drop/cancel (or write failure) cancels the
+    // sibling. The oneshot carries completion so the JoinHandle is never
+    // polled after it has completed (tokio panics on a second poll).
+    let (reader_done_tx, mut reader_done_rx) = oneshot::channel::<()>();
+    let reader = tokio::spawn(async move {
+        reader_fut.await;
+        let _ = reader_done_tx.send(());
+    });
     tokio::pin!(writer);
-    tokio::select! {
-        () = &mut writer => {
-            reader.abort();
+    match tokio::select! {
+        end = &mut writer => Some(end),
+        _ = &mut reader_done_rx => None,
+    } {
+        Some(WriterEnd::Fin) => {
+            tokio::select! {
+                _ = &mut reader_done_rx => {
+                    let _ = reader.await;
+                }
+                () = read_closed.closed() => {
+                    reader.abort();
+                    let _ = reader.await;
+                }
+            }
         }
-        _ = &mut reader => {}
+        Some(WriterEnd::Dropped | WriterEnd::Failed) => {
+            reader.abort();
+            let _ = reader.await;
+        }
+        None => {
+            let _ = reader.await;
+            let _ = writer.await;
+        }
     }
-    let _ = reader.await;
 }
 
 // ─── UDP socket with obfuscation and port hopping ─────────────────────────────
@@ -740,5 +772,213 @@ impl HySocket {
         self.hop
             .as_ref()
             .map_or(from, |h| lock(h).normalize_source(from))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::net::SocketAddr;
+
+    fn server_endpoint() -> (quinn::Endpoint, SocketAddr, CertificateDer<'static>) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut crypto = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        crypto.alpn_protocols = vec![ALPN_H3.to_vec()];
+        let quic = quinn::crypto::rustls::QuicServerConfig::try_from(crypto).unwrap();
+        let server = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(quic)),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        (server, addr, cert_der)
+    }
+
+    fn client_config(cert: CertificateDer<'static>) -> quinn::ClientConfig {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let mut crypto = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        crypto.alpn_protocols = vec![ALPN_H3.to_vec()];
+        let quic = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+        quinn::ClientConfig::new(Arc::new(quic))
+    }
+
+    async fn read_all(recv: &mut quinn::RecvStream) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Ok(Some(chunk)) = recv.read_chunk(4096, true).await {
+            out.extend_from_slice(&chunk.bytes);
+        }
+        out
+    }
+
+    async fn read_at_least(recv: &mut quinn::RecvStream, n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        while out.len() < n {
+            match recv.read_chunk(n - out.len(), true).await.unwrap() {
+                Some(chunk) => out.extend_from_slice(&chunk.bytes),
+                None => break,
+            }
+        }
+        out
+    }
+
+    async fn connect_client(
+        addr: SocketAddr,
+        cert: CertificateDer<'static>,
+    ) -> (quinn::Endpoint, quinn::Connection) {
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(client_config(cert));
+        let conn = client.connect(addr, "localhost").unwrap().await.unwrap();
+        (client, conn)
+    }
+
+    type StreamParts = (
+        mpsc::Receiver<ReadItem>,
+        mpsc::UnboundedSender<StreamMsg>,
+        Arc<Semaphore>,
+        tokio::task::JoinHandle<()>,
+    );
+
+    async fn start_stream(conn: &quinn::Connection) -> StreamParts {
+        let (read_tx, read_rx) = mpsc::channel(16);
+        let (write_tx, write_rx) = mpsc::unbounded_channel();
+        let (connected_tx, connected_rx) = oneshot::channel::<Result<()>>();
+        let capacity = Arc::new(Semaphore::new(WRITE_BUFFER_BYTES as usize));
+        let task = tokio::spawn(stream_task(
+            conn.clone(),
+            b"first".to_vec(),
+            true,
+            read_tx,
+            write_rx,
+            connected_tx,
+            Arc::clone(&capacity),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), connected_rx)
+            .await
+            .expect("connected timed out")
+            .expect("connected channel closed")
+            .expect("stream open failed");
+        (read_rx, write_tx, capacity, task)
+    }
+
+    #[tokio::test]
+    async fn writer_fin_keeps_reader_alive_for_response() {
+        let (server, addr, cert) = server_endpoint();
+        let server_task = tokio::spawn(async move {
+            let incoming = server.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let got = read_all(&mut recv).await;
+            assert_eq!(got, b"firsthello");
+            let _ = send.write_all(&[0, 0, 0, b'o', b'k']).await;
+            let _ = send.finish();
+            let _ = send.stopped().await;
+            got
+        });
+        let (_client, conn) = connect_client(addr, cert).await;
+        let (mut read_rx, write_tx, capacity, task) = start_stream(&conn).await;
+        let permit = capacity.clone().acquire_owned().await.unwrap();
+        write_tx
+            .send(StreamMsg::Data(b"hello".to_vec(), permit))
+            .unwrap();
+        write_tx.send(StreamMsg::Fin).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), read_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, ReadItem::Data(ref d) if d == b"ok"));
+        let eof = tokio::time::timeout(Duration::from_secs(2), read_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(eof, ReadItem::Eof));
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("stream task must finish")
+            .expect("stream task must not panic");
+        let got = server_task.await.unwrap();
+        assert_eq!(got, b"firsthello");
+    }
+
+    #[tokio::test]
+    async fn peer_eof_first_drains_queued_writes() {
+        let (server, addr, cert) = server_endpoint();
+        let (late_tx, late_rx) = oneshot::channel::<Vec<u8>>();
+        let server_task = tokio::spawn(async move {
+            let incoming = server.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let first = read_at_least(&mut recv, 5).await;
+            assert_eq!(first, b"first");
+            let _ = send.write_all(&[0, 0, 0, b'o', b'k']).await;
+            let _ = send.finish();
+            let late = read_all(&mut recv).await;
+            let _ = late_tx.send(late);
+        });
+        let (_client, conn) = connect_client(addr, cert).await;
+        let (mut read_rx, write_tx, capacity, task) = start_stream(&conn).await;
+        let first = tokio::time::timeout(Duration::from_secs(2), read_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, ReadItem::Data(ref d) if d == b"ok"));
+        let eof = tokio::time::timeout(Duration::from_secs(2), read_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(eof, ReadItem::Eof));
+        // Reader already finished (and sent Eof); the writer must still
+        // forward queued app writes to the peer.
+        let permit = capacity.clone().acquire_owned().await.unwrap();
+        write_tx
+            .send(StreamMsg::Data(b"late".to_vec(), permit))
+            .unwrap();
+        write_tx.send(StreamMsg::Fin).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("stream task must finish")
+            .expect("stream task must not panic");
+        assert_eq!(late_rx.await.unwrap(), b"late");
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn app_drop_cancels_reader_parked_on_silent_peer() {
+        let (server, addr, cert) = server_endpoint();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let incoming = server.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let (send, mut recv) = conn.accept_bi().await.unwrap();
+            let first = read_at_least(&mut recv, 5).await;
+            assert_eq!(first, b"first");
+            // Hold both halves open without sending a response.
+            let _ = done_rx.await;
+            drop(send);
+        });
+        let (_client, conn) = connect_client(addr, cert).await;
+        let (read_rx, write_tx, _capacity, task) = start_stream(&conn).await;
+        drop(write_tx);
+        drop(read_rx);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("dropping the app halves must cancel the stream task")
+            .expect("stream task must not panic");
+        let _ = done_tx.send(());
+        server_task.await.unwrap();
     }
 }
