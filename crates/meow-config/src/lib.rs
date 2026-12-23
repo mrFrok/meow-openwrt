@@ -1650,6 +1650,11 @@ fn auto_redirect_on(raw: &raw::RawConfig) -> Option<&raw::RawTun> {
         .filter(|t| cfg!(target_os = "linux") && t.enable && t.auto_redirect == Some(true))
 }
 
+/// Whether this raw config runs (or would run) TUN auto-redirect.
+pub fn auto_redirect_enabled(raw: &raw::RawConfig) -> bool {
+    auto_redirect_on(raw).is_some()
+}
+
 /// The global `routing-mark` to install: the configured one, else
 /// auto-redirect's bypass mark while it runs — meow's own sockets must
 /// carry it or its nftables rules would capture them. Use at every config

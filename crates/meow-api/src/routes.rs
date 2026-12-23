@@ -1899,10 +1899,11 @@ fn finish_patch_writes(state: &AppState, tail: PatchTail) -> Response {
     }
     if let Some(mark) = tail.routing_mark {
         // Commit point: the refusal gate passed before any mutation above.
-        // `set_routing_mark` treats `Some(0)` as unset, like PUT's
-        // `routing-mark: 0`.
-        meow_common::set_routing_mark(Some(mark));
+        // Install the effective mark, not the raw field: with auto-redirect
+        // active `routing-mark: 0` still requires the bypass mark (same as
+        // PUT), or meow's own sockets get captured by its nftables table.
         raw.routing_mark = Some(mark);
+        meow_common::set_routing_mark(meow_config::effective_routing_mark(&raw));
         info!("routing-mark changed to {mark}");
     }
     if let Some(name) = tail.interface_name {
@@ -2834,11 +2835,16 @@ pub fn listener_route_deps_guard(
 /// traffic with a mark nothing exempts, and the rules recapture it.
 fn routing_mark_change_refused(candidate: &RawConfig) -> Option<String> {
     let new = meow_config::effective_routing_mark(candidate).unwrap_or(0);
-    (meow_common::routing_mark_pinned() && new != meow_common::routing_mark()).then(|| {
+    let live = meow_common::routing_mark();
+    if new == live {
+        return None;
+    }
+    let blocked = meow_common::routing_mark_pinned_without_auto_redirect()
+        || (meow_common::routing_mark_pinned() && meow_config::auto_redirect_enabled(candidate));
+    blocked.then(|| {
         format!(
-            "routing-mark cannot change to {new} at runtime: mark {} is pinned for firewall rules; \
-             restart meow to apply it",
-            meow_common::routing_mark()
+            "routing-mark cannot change to {new} at runtime: mark {live} is pinned for firewall rules; \
+             restart meow to apply it"
         )
     })
 }

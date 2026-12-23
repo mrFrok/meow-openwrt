@@ -1840,4 +1840,35 @@ mod anytls_listeners_api_tests {
         std::fs::write(&sibling, "mode: rule\n").unwrap();
         assert!(resolve_api_config_path(&sibling.to_string_lossy(), Some(&active_str)).is_err());
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn routing_mark_refusal_distinguishes_auto_redirect_pin() {
+        let raw = |yaml: &str| -> RawConfig { serde_saphyr::from_str(yaml).unwrap() };
+        let candidate_off = raw("tun:\n  enable: false\n");
+        let candidate_on_new = raw(
+            "routing-mark: 17\ntun:\n  enable: true\n  auto-route: true\n  auto-redirect: true\n",
+        );
+        let previous = meow_common::routing_mark();
+        meow_common::set_routing_mark(Some(meow_common::nftset::AUTO_REDIRECT_BYPASS_MARK));
+
+        let auto_pin = meow_common::pin_routing_mark_auto_redirect();
+        assert!(
+            routing_mark_change_refused(&candidate_off).is_none(),
+            "disabling auto-redirect drops its own guard before the mark changes"
+        );
+        assert!(
+            routing_mark_change_refused(&candidate_on_new).is_some(),
+            "an explicit mark change while auto-redirect stays active is refused"
+        );
+        drop(auto_pin);
+
+        let generic_pin = meow_common::pin_routing_mark();
+        assert!(
+            routing_mark_change_refused(&candidate_off).is_some(),
+            "tproxy/CLI pins still refuse the mark change"
+        );
+        drop(generic_pin);
+        meow_common::set_routing_mark((previous != 0).then_some(previous));
+    }
 }

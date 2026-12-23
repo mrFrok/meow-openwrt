@@ -1901,7 +1901,7 @@ impl TunListener {
         }
         #[cfg(feature = "listener-tproxy")]
         {
-            let mark_pin = meow_common::pin_routing_mark();
+            let mark_pin = meow_common::pin_routing_mark_auto_redirect();
             let bypass = match meow_common::routing_mark() {
                 0 => {
                     meow_common::set_routing_mark(Some(auto_redirect::DEFAULT_BYPASS_MARK));

@@ -309,23 +309,45 @@ pub fn effective_user_agent() -> Arc<str> {
     global_ua().unwrap_or_else(|| Arc::from(DEFAULT_USER_AGENT))
 }
 
-/// Holders of firewall rules that exempt the current routing mark (meow's
-/// managed tproxy tables): while any is alive the mark cannot change at
-/// runtime, or meow's own traffic would stop matching the exemption.
+/// Holders of firewall rules that exempt the current routing mark (managed
+/// tproxy tables, CLI pin and TUN auto-redirect): while any is alive the
+/// mark cannot change arbitrarily or meow's own traffic would stop matching
+/// the exemption. Auto-redirect has its own counter so a reload that
+/// removes it can drop its guard and then apply the new mark.
 static ROUTING_MARK_PINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static AUTO_REDIRECT_MARK_PINS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Keeps the routing mark pinned until dropped (see [`routing_mark_pinned`]).
 #[must_use = "the mark is pinned only while the guard lives"]
-pub struct RoutingMarkPin(());
+pub struct RoutingMarkPin {
+    auto_redirect: bool,
+}
 
 /// Pin the routing mark for the lifetime of the returned guard.
 pub fn pin_routing_mark() -> RoutingMarkPin {
     ROUTING_MARK_PINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    RoutingMarkPin(())
+    RoutingMarkPin {
+        auto_redirect: false,
+    }
+}
+
+/// Pin the mark for a running TUN auto-redirect guard. Distinguished from
+/// generic firewall pins so disabling auto-redirect/TUN at runtime is not
+/// rejected by its own still-alive guard.
+pub fn pin_routing_mark_auto_redirect() -> RoutingMarkPin {
+    ROUTING_MARK_PINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    AUTO_REDIRECT_MARK_PINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    RoutingMarkPin {
+        auto_redirect: true,
+    }
 }
 
 impl Drop for RoutingMarkPin {
     fn drop(&mut self) {
+        if self.auto_redirect {
+            AUTO_REDIRECT_MARK_PINS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         ROUTING_MARK_PINS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -334,6 +356,13 @@ impl Drop for RoutingMarkPin {
 /// not change before a restart.
 pub fn routing_mark_pinned() -> bool {
     ROUTING_MARK_PINS.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// Whether a pin other than TUN auto-redirect's own guard holds the mark.
+pub fn routing_mark_pinned_without_auto_redirect() -> bool {
+    let total = ROUTING_MARK_PINS.load(std::sync::atomic::Ordering::Relaxed);
+    let auto = AUTO_REDIRECT_MARK_PINS.load(std::sync::atomic::Ordering::Relaxed);
+    total > auto
 }
 
 /// Dial an outbound TCP stream to an already-resolved [`SocketAddr`]. On
