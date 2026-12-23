@@ -40,6 +40,12 @@ pub(super) const ROUTE_MARK: u32 = 0x2023;
 pub(super) const DEFAULT_BYPASS_MARK: u32 = meow_common::nftset::AUTO_REDIRECT_BYPASS_MARK;
 
 const FW4_INCLUDE: &str = "/etc/nftables.d/0-meow-auto-redirect.nft";
+/// Marker identifying a file this module owns (a foreign file at that path
+/// is never overwritten or removed).
+const FW4_MARKER: &str = "# meow: managed fw4 accept include (removed on shutdown)";
+/// Live auto-redirect instances in this process using the shared include;
+/// the file is only removed when the last one drops.
+static FW4_INCLUDE_USERS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 
 /// Inclusive address range.
 pub(super) type Range<A> = (A, A);
@@ -225,9 +231,23 @@ impl Drop for NftRedirect {
             warn!("tun auto-redirect: cannot remove table inet {TABLE}: {e}");
         }
         if self.fw4 {
-            match std::fs::remove_file(FW4_INCLUDE) {
-                Ok(()) => fw4_reload(),
-                Err(e) => debug!("tun auto-redirect: {FW4_INCLUDE}: {e}"),
+            let last = {
+                let mut users = FW4_INCLUDE_USERS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *users = users.saturating_sub(1);
+                *users == 0
+            };
+            if last {
+                let managed = std::fs::read_to_string(FW4_INCLUDE)
+                    .ok()
+                    .is_some_and(|s| s.starts_with(FW4_MARKER));
+                if managed {
+                    match std::fs::remove_file(FW4_INCLUDE) {
+                        Ok(()) => fw4_reload(),
+                        Err(e) => debug!("tun auto-redirect: {FW4_INCLUDE}: {e}"),
+                    }
+                }
             }
         }
     }
@@ -574,7 +594,7 @@ fn fw4_accept(dev: &str) -> bool {
         return false;
     }
     let rules = format!(
-        "chain input {{
+        "{FW4_MARKER}\nchain input {{
 \ttype filter hook input priority filter; policy accept;
 \tiifname \"{dev}\" counter accept comment \"!meow: accept traffic from tun\"
 }}
@@ -585,14 +605,31 @@ chain forward {{
 }}
 "
     );
-    if std::fs::read_to_string(FW4_INCLUDE).ok().as_deref() != Some(rules.as_str()) {
+    let existing = std::fs::read_to_string(FW4_INCLUDE).ok();
+    if !fw4_include_writable(existing.as_deref(), &rules) {
+        warn!(
+            "tun auto-redirect: {FW4_INCLUDE} exists and is not managed by meow; \
+             refusing to overwrite it (fw4 may drop '{dev}')"
+        );
+        return false;
+    }
+    if existing.as_deref() != Some(rules.as_str()) {
         if let Err(e) = std::fs::write(FW4_INCLUDE, &rules) {
             warn!("tun auto-redirect: cannot write {FW4_INCLUDE}: {e}; fw4 may drop '{dev}'");
             return false;
         }
     }
+    *FW4_INCLUDE_USERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
     fw4_reload();
     true
+}
+
+/// Only an absent file, our current generated content, or a file carrying
+/// our ownership marker may be (re)written.
+fn fw4_include_writable(existing: Option<&str>, rules: &str) -> bool {
+    existing.is_none_or(|s| s == rules || s.starts_with(FW4_MARKER))
 }
 
 fn fw4_reload() {
@@ -627,6 +664,18 @@ mod tests {
             local: vec![(a("127.0.0.0"), a("127.255.255.255"))],
             block: None,
         }
+    }
+
+    #[test]
+    fn fw4_include_ownership_never_clobbers_foreign_file() {
+        let ours = format!("{FW4_MARKER}\nchain input {{}}\n");
+        assert!(fw4_include_writable(None, &ours));
+        assert!(fw4_include_writable(Some(&ours), &ours));
+        assert!(fw4_include_writable(
+            Some(&format!("{FW4_MARKER}\nold")),
+            &ours
+        ));
+        assert!(!fw4_include_writable(Some("chain input {}\n"), &ours));
     }
 
     #[test]
