@@ -229,10 +229,12 @@ impl LedgerTag {
 fn unsettled(count: &AtomicU, settled: &AtomicU) -> (u64, bool) {
     let now = count.load(Ordering::Relaxed);
     let before = settled.fetch_max(now, Ordering::Relaxed);
-    (
-        u64::try_from(now.saturating_sub(before)).unwrap_or(0),
-        before == 0 && now > 0,
-    )
+    #[allow(
+        clippy::useless_conversion,
+        reason = "identity on 64-bit; u32→u64 widening on mips32"
+    )]
+    let elapsed = u64::from(now.saturating_sub(before));
+    (elapsed, before == 0 && now > 0)
 }
 
 impl ConnCounters {
