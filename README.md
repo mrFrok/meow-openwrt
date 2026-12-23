@@ -170,6 +170,12 @@ Method and the full size history are in
   `download-settings` or `x-padding-obfs-mode` load as unavailable.
 - Config keys meow does not implement, such as `tun.auto-detect-interface`,
   are logged as warnings and ignored.
+- On big-endian MIPS (`full-be`) Hysteria2 runs on quinn/rustls; ECH, restls
+  and JLS are unavailable there, and a Hysteria2 node with `dialer-proxy`
+  fails at dial time (the quinn driver has no injected-association path).
+- Kernel WireGuard ignores `reserved`, per-node `dns`, `remote-dns-resolve`
+  and `refresh-server-ip-interval` (accepted with warnings where applicable);
+  destination names resolve through meow's normal DNS pipeline.
 - No GUI of its own. Use a front-end or a dashboard on `external-controller`.
 
 ## Build

@@ -613,7 +613,10 @@ sing-tun's), and policy rules 9200–9205:
 - UDP and ICMP get fwmark `0x2023` (kept on conntrack) and that mark is
   routed into the TUN device;
 - DNS (UDP :53) from the host and the LAN is `dnat`ed to the device's peer,
-  where `dns-hijack` answers it; `/etc/resolv.conf` is not touched;
+  where `dns-hijack` answers it; `/etc/resolv.conf` is not touched; the
+  prerouting hijack matches sources inside local interface subnets
+  (`saddr @local`), so DNS forwarded from unrelated routed networks is left
+  to normal routing;
 - the host's own subnets, loopback and the device are never captured;
   meow's own sockets carry `routing-mark` (`0x2024` when unset) and bypass;
 - on OpenWrt, when fw4 runs in the same netns, an

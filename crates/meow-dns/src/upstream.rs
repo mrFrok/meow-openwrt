@@ -101,11 +101,20 @@ impl fmt::Display for HostOrIp {
 
 impl fmt::Display for NameServerUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn host_port(addr: &HostOrIp, port: u16) -> String {
+            match addr {
+                HostOrIp::Ip(IpAddr::V6(ip)) => format!("[{ip}]:{port}"),
+                HostOrIp::ScopedIp(ip, scope) => format!("[{ip}%{scope}]:{port}"),
+                _ => format!("{addr}:{port}"),
+            }
+        }
         match self {
             NameServerUrl::System => f.write_str("system"),
-            NameServerUrl::Udp { addr, port } => write!(f, "udp://{addr}:{port}"),
-            NameServerUrl::Tcp { addr, port } => write!(f, "tcp://{addr}:{port}"),
-            NameServerUrl::Tls { addr, port, sni } => write!(f, "tls://{addr}:{port}#{sni}"),
+            NameServerUrl::Udp { addr, port } => write!(f, "udp://{}", host_port(addr, *port)),
+            NameServerUrl::Tcp { addr, port } => write!(f, "tcp://{}", host_port(addr, *port)),
+            NameServerUrl::Tls { addr, port, sni } => {
+                write!(f, "tls://{}#{sni}", host_port(addr, *port))
+            }
             NameServerUrl::Https {
                 addr,
                 port,
@@ -119,13 +128,19 @@ impl fmt::Display for NameServerUrl {
                     H3Policy::Force => "h3=true",
                 };
                 if param.is_empty() {
-                    write!(f, "https://{addr}:{port}{path}#{sni}")
+                    write!(f, "https://{}{path}#{sni}", host_port(addr, *port))
                 } else {
                     let separator = h3_parameter_separator(path);
-                    write!(f, "https://{addr}:{port}{path}{separator}{param}#{sni}")
+                    write!(
+                        f,
+                        "https://{}{path}{separator}{param}#{sni}",
+                        host_port(addr, *port)
+                    )
                 }
             }
-            NameServerUrl::Quic { addr, port, sni } => write!(f, "quic://{addr}:{port}#{sni}"),
+            NameServerUrl::Quic { addr, port, sni } => {
+                write!(f, "quic://{}#{sni}", host_port(addr, *port))
+            }
             NameServerUrl::RCode { label, .. } => write!(f, "rcode://{label}"),
         }
     }
@@ -636,7 +651,7 @@ impl NameServerUrl {
         let sni = match fragment {
             Some(f) if !f.is_empty() => f.to_string(),
             // Default SNI = the host string (IP or hostname)
-            _ => addr.to_string(),
+            _ => Self::default_sni(&addr),
         };
         Ok(NameServerUrl::Tls { addr, port, sni })
     }
@@ -644,6 +659,14 @@ impl NameServerUrl {
     #[cfg(not(feature = "encrypted"))]
     fn parse_tls(_rest: &str, _fragment: Option<&str>) -> Result<Self, NameServerParseError> {
         Err(NameServerParseError::EncryptedFeatureDisabled)
+    }
+
+    #[cfg(any(feature = "encrypted", feature = "quic-dns"))]
+    fn default_sni(addr: &HostOrIp) -> String {
+        match addr {
+            HostOrIp::ScopedIp(ip, _) => ip.to_string(),
+            _ => addr.to_string(),
+        }
     }
 
     #[cfg(feature = "encrypted")]
@@ -663,7 +686,7 @@ impl NameServerUrl {
         let (addr, port) = parse_host_port(hostport, 443)?;
         let sni = match fragment {
             Some(f) if !f.is_empty() => f.to_string(),
-            _ => addr.to_string(),
+            _ => Self::default_sni(&addr),
         };
         Ok(NameServerUrl::Https {
             addr,
@@ -688,7 +711,7 @@ impl NameServerUrl {
         let (addr, port) = parse_host_port(rest, 853)?;
         let sni = match fragment {
             Some(f) if !f.is_empty() => f.to_string(),
-            _ => addr.to_string(),
+            _ => Self::default_sni(&addr),
         };
         Ok(NameServerUrl::Quic { addr, port, sni })
     }
@@ -983,6 +1006,18 @@ mod tests {
         for bad in ["fe80::1%0", "udp://[192.0.2.1%4]:53", "fe80::1%"] {
             assert!(NameServerUrl::parse(bad).is_err(), "{bad}");
         }
+        let scoped = NameServerUrl::Udp {
+            addr: HostOrIp::ScopedIp(ip, 4),
+            port: 5353,
+        };
+        assert_eq!(scoped.to_string(), "udp://[fe80::1%4]:5353");
+        assert_eq!(NameServerUrl::parse(&scoped.to_string()).unwrap(), scoped);
+        let v6 = NameServerUrl::Tcp {
+            addr: HostOrIp::Ip(IpAddr::V6("2001:db8::1".parse().unwrap())),
+            port: 53,
+        };
+        assert_eq!(v6.to_string(), "tcp://[2001:db8::1]:53");
+        assert_eq!(NameServerUrl::parse(&v6.to_string()).unwrap(), v6);
     }
 
     #[cfg(feature = "encrypted")]

@@ -165,6 +165,12 @@ v1.19.33 на том же стенде: 665–686 на скачивание, 638
   `download-settings` или `x-padding-obfs-mode` загружаются недоступными.
 - Ключи конфига, которых нет в meow, например `tun.auto-detect-interface`,
   попадают в лог предупреждением и игнорируются.
+- На big-endian MIPS (`full-be`) Hysteria2 работает на quinn/rustls: ECH,
+  restls и JLS там недоступны, а узел Hysteria2 с `dialer-proxy` падает при
+  дозвоне (у драйвера quinn нет пути через переданное UDP-соединение).
+- Kernel WireGuard игнорирует `reserved`, `dns`, `remote-dns-resolve` и
+  `refresh-server-ip-interval` (принимает с предупреждением, где применимо);
+  имена назначения резолвятся обычным DNS-конвейером meow.
 - Своего GUI нет. Используйте обвязку или панель на `external-controller`.
 
 ## Сборка

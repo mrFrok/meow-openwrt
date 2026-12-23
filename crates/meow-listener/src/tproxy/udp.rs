@@ -421,7 +421,11 @@ mod linux {
 
     const RECV_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
     const RECV_BACKOFF_MAX: Duration = Duration::from_secs(1);
-    const FLOW_QUEUE_BYTES: usize = 1 << 20;
+    /// Per-flow queued datagram bytes while the flow dials or its upstream
+    /// write is blocked. 256 KiB holds ~40 full-size UDP datagrams or ~170
+    /// typical 1500-byte ones; the old 1 MiB let 256 router flows buffer a
+    /// quarter GiB before the first drop (agent B memory finding).
+    const FLOW_QUEUE_BYTES: usize = 256 * 1024;
     const SWEEP_INTERVAL: u32 = 256;
 
     struct FlowEntry {
