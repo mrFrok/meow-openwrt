@@ -116,6 +116,7 @@ mod sys {
     fn recvmsg_gro(fd: i32, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, Option<usize>)> {
         let mut control = [0u64; 8];
         let mut seg = None;
+        let mut saw_gro = false;
         let mut n = 0usize;
         // SAFETY: try_init hands a zeroed sockaddr_storage and its length
         // for recvmsg to fill; the closure only writes within it.
@@ -141,11 +142,21 @@ mod sys {
                 let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
                 while !cmsg.is_null() {
                     if (*cmsg).cmsg_level == libc::SOL_UDP && (*cmsg).cmsg_type == UDP_GRO {
+                        saw_gro = true;
                         let size =
                             std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>());
                         seg = usize::try_from(size).ok().filter(|&s| s > 0);
                     }
                     cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+                }
+                // A truncated GRO run would otherwise turn its cut last
+                // segment into a bogus datagram; drop the whole aggregate and
+                // let QUIC retransmit. A GRO cmsg with an invalid size is just
+                // as untrustworthy: do not pass it on as one oversized packet.
+                let truncated = msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0;
+                if truncated || n > buf.len() || (saw_gro && seg.is_none()) {
+                    n = 0;
+                    seg = None;
                 }
                 Ok(())
             })?
@@ -191,6 +202,12 @@ mod sys {
 
 pub(super) use sys::{enable_gro, recv_gro, send_segments, try_recv_gro};
 
+/// Segment size used to split one receive: the kernel's GRO segment size when
+/// valid, else the whole receive. Clamped to >= 1 so `chunks_mut` never panics.
+pub(super) fn gro_chunk_len(n: usize, seg: Option<usize>) -> usize {
+    seg.filter(|&s| s > 0).unwrap_or(n.max(1))
+}
+
 /// Whether GSO sends are possible at all on this target.
 pub(super) const GSO_SUPPORTED: bool = cfg!(target_os = "linux");
 
@@ -201,4 +218,97 @@ pub(super) fn gso_unsupported(e: &io::Error) -> bool {
         e.raw_os_error(),
         Some(libc::EIO | libc::EINVAL | libc::ENOPROTOOPT)
     ) || e.kind() == io::ErrorKind::Unsupported
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gro_chunk_len_splits_and_clamps() {
+        let sizes = |n, seg| {
+            let mut buf = vec![0u8; n];
+            buf.chunks_mut(gro_chunk_len(n, seg))
+                .map(|chunk| chunk.len())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            sizes(7517, Some(1200)),
+            vec![1200, 1200, 1200, 1200, 1200, 1200, 317]
+        );
+        assert_eq!(sizes(7517, None), vec![7517]);
+        assert_eq!(sizes(500, Some(1200)), vec![500]);
+        assert_eq!(sizes(1200, Some(1200)), vec![1200]);
+        assert_eq!(sizes(2401, Some(1200)), vec![1200, 1200, 1]);
+        assert_eq!(sizes(0, None), Vec::<usize>::new());
+        assert_eq!(sizes(0, Some(1200)), Vec::<usize>::new());
+        assert_eq!(sizes(7517, Some(0)), vec![7517]);
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn gro_pair() -> Option<(UdpSocket, UdpSocket)> {
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        enable_gro(&rx).then_some((rx, tx))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn recv_gro_splits_kernel_gso_run_and_keeps_plain_datagram() {
+        let Some((rx, tx)) = gro_pair().await else {
+            eprintln!("skip: UDP_GRO not supported by this kernel");
+            return;
+        };
+        let dst = rx.local_addr().unwrap();
+        let src = tx.local_addr().unwrap();
+        let data: Vec<u8> = (0..(6 * 1200 + 317)).map(|i| (i % 251) as u8).collect();
+        send_segments(&tx, &data, 1200, dst).await.unwrap();
+        let mut buf = vec![0u8; 65535];
+        let (n, from, seg) = recv_gro(&rx, &mut buf).await.unwrap();
+        assert_eq!((n, from), (data.len(), src));
+        assert_eq!(
+            &buf[..n],
+            data.as_slice(),
+            "coalesced receive must keep every byte"
+        );
+        if let Some(seg) = seg {
+            assert_eq!(seg, 1200);
+            let chunks: Vec<&[u8]> = buf[..n].chunks(gro_chunk_len(n, Some(seg))).collect();
+            assert_eq!(chunks.len(), 7);
+            assert_eq!(chunks[6].len(), 317);
+            assert_eq!(chunks.concat(), data);
+        } else {
+            eprintln!("note: kernel delivered the GSO run as one plain datagram");
+        }
+
+        // An ordinary UDP datagram on the same GRO-enabled socket has no cmsg
+        // and stays one datagram.
+        let plain = b"plain-udp-datagram";
+        tx.send_to(plain, dst).await.unwrap();
+        let (n, from, seg) = recv_gro(&rx, &mut buf).await.unwrap();
+        assert_eq!((n, from, seg), (plain.len(), src, None));
+        assert_eq!(&buf[..n], plain);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn recv_gro_drops_truncated_datagram_and_keeps_socket_usable() {
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dst = rx.local_addr().unwrap();
+        let src = tx.local_addr().unwrap();
+        let big = vec![7u8; 8000];
+        tx.send_to(&big, dst).await.unwrap();
+        let mut small = vec![0u8; 4000];
+        let (n, _from, seg) = recv_gro(&rx, &mut small).await.unwrap();
+        assert_eq!(n, 0, "MSG_TRUNC datagram must be discarded, not split");
+
+        assert!(seg.is_none());
+        let good = b"after-truncation";
+        tx.send_to(good, dst).await.unwrap();
+        let mut buf = vec![0u8; 64];
+        let (n, from, seg) = recv_gro(&rx, &mut buf).await.unwrap();
+        assert_eq!((n, from, seg), (good.len(), src, None));
+        assert_eq!(&buf[..n], good);
+    }
 }

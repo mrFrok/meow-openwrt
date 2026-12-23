@@ -1322,7 +1322,8 @@ fn accept_run(
     let from = st.hop.as_ref().map_or(from, |h| h.normalize_source(from));
     let info = quiche::RecvInfo { from, to: st.local };
     let mut accepted = 0u32;
-    for datagram in buf[..n].chunks_mut(seg.unwrap_or(n.max(1))) {
+    let chunk_len = udp_io::gro_chunk_len(n, seg);
+    for datagram in buf[..n].chunks_mut(chunk_len) {
         let received = match st.obfs.as_mut() {
             Some(obfs) => match obfs.decode(datagram, from) {
                 Some(mut dgram) => conn.recv(&mut dgram, info),
