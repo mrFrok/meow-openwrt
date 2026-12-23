@@ -40,6 +40,24 @@ const MAX_REDIRECTS: u8 = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const MAX_BODY_BYTES: usize = 256 * 1024 * 1024; // 256 MiB hard ceiling
+/// Smallest effective response cap (16 MB MemTotal gives 4 MiB).
+const MIN_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Effective fetch cap: a quarter of RAM, clamped to 4 MiB..256 MiB, so
+/// a remote provider/subscription cannot force a 64 MB router to buffer
+/// hundreds of megabytes before parsing. `None` (non-Linux/unknown) keeps
+/// the historical 256 MiB ceiling.
+fn effective_body_limit_for(mem_total: Option<u64>) -> usize {
+    mem_total.map_or(MAX_BODY_BYTES, |total| {
+        usize::try_from(total / 4)
+            .unwrap_or(usize::MAX)
+            .clamp(MIN_BODY_BYTES, MAX_BODY_BYTES)
+    })
+}
+
+fn effective_body_limit() -> usize {
+    effective_body_limit_for(meow_common::sysmem::mem_total())
+}
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
 
@@ -243,7 +261,7 @@ pub async fn fetch_response(
     proxy: Option<&Arc<dyn Proxy>>,
     headers: &[(String, String)],
 ) -> Result<Response> {
-    fetch_capped(url, proxy, headers, MAX_BODY_BYTES, false).await
+    fetch_capped(url, proxy, headers, effective_body_limit(), false).await
 }
 
 /// [`fetch`] with an opt-in direct fallback, used only by the geodata
@@ -261,7 +279,7 @@ pub(crate) async fn fetch_or_direct(
     proxy: Option<&Arc<dyn Proxy>>,
     headers: &[(String, String)],
 ) -> Result<Vec<u8>> {
-    fetch_capped(url, proxy, headers, MAX_BODY_BYTES, true)
+    fetch_capped(url, proxy, headers, effective_body_limit(), true)
         .await
         .map(|response| response.body)
 }
@@ -747,6 +765,25 @@ pub fn first_named_proxy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_cap_scales_with_router_ram() {
+        const M: u64 = 1024 * 1024;
+        assert_eq!(
+            effective_body_limit_for(Some(64 * M)),
+            usize::try_from(16 * M).unwrap()
+        );
+        assert_eq!(
+            effective_body_limit_for(Some(128 * M)),
+            usize::try_from(32 * M).unwrap()
+        );
+        assert_eq!(
+            effective_body_limit_for(Some(1024 * M)),
+            usize::try_from(256 * M).unwrap()
+        );
+        assert_eq!(effective_body_limit_for(Some(16 * M)), MIN_BODY_BYTES);
+        assert_eq!(effective_body_limit_for(None), MAX_BODY_BYTES);
+    }
     use crate::test_support::{Dial, ScriptedProxy};
     use std::net::{IpAddr, SocketAddr};
 
