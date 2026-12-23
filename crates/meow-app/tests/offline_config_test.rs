@@ -1263,6 +1263,25 @@ async fn config_test_never_leaks_node_credentials() {
             !logs.contains("Configuration test passed"),
             "a failed validation must not print the success banner: {logs}"
         );
+        // 4-byte fragment scans must ignore the tracing timestamp prefix:
+        // its fractional seconds can legitimately contain a numeric hex
+        // fragment of a UUID (e.g. `.0811` matching `0811`).
+        let logs_without_timestamps: String = logs
+            .split_inclusive('\n')
+            .map(|line| {
+                let starts_with_date = line
+                    .get(..4)
+                    .is_some_and(|y| y.bytes().all(|b| b.is_ascii_digit()));
+                if starts_with_date {
+                    if let Some(end) = line.find('Z') {
+                        if line[..end].contains('T') {
+                            return &line[end + 1..];
+                        }
+                    }
+                }
+                line
+            })
+            .collect();
         for secret in SECRETS {
             assert!(
                 !logs.contains(secret),
@@ -1272,7 +1291,7 @@ async fn config_test_never_leaks_node_credentials() {
                 for window in secret.as_bytes().windows(4) {
                     let fragment = std::str::from_utf8(window).unwrap();
                     assert!(
-                        !logs.contains(fragment),
+                        !logs_without_timestamps.contains(fragment),
                         "the validation output leaks fragment {fragment:?} of {secret:?}: {logs}"
                     );
                 }

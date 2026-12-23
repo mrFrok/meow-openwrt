@@ -34,10 +34,10 @@ pub(super) async fn get_metrics(State(_state): State<Arc<AppState>>) -> Response
         let traffic = Family::<Vec<(String, String)>, Counter<u64, AtomicU64>>::default();
         traffic
             .get_or_create(&vec![("direction".to_string(), "upload".to_string())])
-            .inc_by(upload_total.max(0) as u64);
+            .inc_by(upload_total);
         traffic
             .get_or_create(&vec![("direction".to_string(), "download".to_string())])
-            .inc_by(download_total.max(0) as u64);
+            .inc_by(download_total);
         registry.register(
             "meow_traffic_bytes",
             "Cumulative bytes transferred since process start",

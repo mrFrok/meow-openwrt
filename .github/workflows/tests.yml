@@ -65,6 +65,7 @@ jobs:
           cargo test -p meow-transport --features p256-share --lib p256_share_is_an_uncompressed_point
           cargo test -p meow-transport --features tls,shadow-tls,ws --test shadow_tls_test v3_tls12_cover_cert_gate
           cargo test -p meow-proxy --no-default-features --features gost-plugin dial_wss_wrong_pin_rejected_despite_skip_cert_verify
+          cargo test -p meow-proxy --no-default-features --features hysteria2 --lib hysteria2::driver::tests
 
       - name: unit tests
         run: cargo test --workspace --lib

@@ -81,7 +81,7 @@ Following ADR-0002 classification format:
 
 | # | Case | Class | Note |
 |---|------|:-----:|------|
-| 1 | `payload` field — upstream some dashboard versions send raw YAML string | B | We require base64. Raw YAML in payload field returns 400 with helpful message. Upstream: `hub/server.go::patchConfig` — raw string accepted. NOT silent corrupt decode. |
+| 1 | `payload` field — upstream some dashboard versions send raw YAML string | B | Raw YAML/JSON is accepted now (base64 is tried first); see the note above. Upstream: `hub/server.go::patchConfig` — raw string accepted. NOT silent corrupt decode. |
 | 2 | `?force=true` — upstream silently applies broken config, no prominent log | B | We log each validation error as `error!` before proceeding. Upstream: `patchConfig` force path — no prominent logging. Same end result, more observable. |
 | 3 | `GET /configs` — upstream returns full Go runtime struct including state | B | M1 returns `RawConfig` fields only (static config). Runtime state via /proxies, /rules, /connections. Upstream: `hub/server.go::getConfigs`. NOT null fields for absent Options. |
 | 4 | In-flight connections dropped on reload — upstream attempts graceful handover | A | Cold reload is intentional M1 simplification. Connections logged before force-close. Upstream: `hub/server.go` graceful tunnel swap. NOT silent drop — Class A per ADR-0002: operators must see what was dropped. |
