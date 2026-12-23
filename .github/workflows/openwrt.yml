@@ -109,7 +109,6 @@ jobs:
           # layout, ~3x smaller file on the overlay. Plain packages stay
           # alongside for debugging.
           if [ "${{ matrix.profile }}" = tiny ]; then
-            "$UPX_BIN" -9 -q -o "dist/meow-tiny-upx-${{ matrix.arch }}" "$bin"
             for l in $labels; do
               MEOW_UPX=1 UPX_BIN="$UPX_BIN" bash openwrt-fork/ci/package.sh "$bin" tiny "$l" "$v" dist
             done

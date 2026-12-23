@@ -85,8 +85,8 @@ restls = ["ss", "meow-config/restls", "meow-proxy/restls"]
 jls = ["ss", "meow-config/jls", "meow-proxy/jls"]
 gost-plugin = ["ss", "meow-config/gost-plugin", "meow-proxy/gost-plugin"]
 # WireGuard userspace outbound (issue #899 Phase-1) — vendored ring-free
-# boringtun over smoltcp; in `full` so release binaries carry it,
-# excluded from `minimal` (ADR-0007 binary-size caps).
+# boringtun over smoltcp; kept out of the OpenWrt router bundles (they use
+# `wireguard-kernel`) and `minimal` (ADR-0007 binary-size caps).
 wireguard = ["meow-config/wireguard", "meow-proxy/wireguard"]
 wireguard-kernel = ["meow-config/wireguard-kernel", "meow-proxy/wireguard-kernel"]
 # Cloudflare WARP MASQUE outbound (issue #1043): opt-in like wireguard,
@@ -134,7 +134,7 @@ listener-shadowsocks = ["meow-listener/listener-shadowsocks"]
 # a TUN inbound carried over WireGuard. Pulls the whole WG feature set
 # (the `wireguard` feature below carries the config-side self-key check
 # and the outbound adapter with it — the inbound needs the same vendored
-# noise crate either way).
+# noise crate either way). Not enabled by the OpenWrt router bundles.
 listener-wireguard = ["meow-listener/listener-wireguard", "wireguard"]
 # AnyTLS server inbound (`listeners: - type: anytls`): BoringSSL TLS
 # termination, multi-user auth, v1/v2 session routing through the tunnel

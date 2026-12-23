@@ -5,7 +5,7 @@
 # Three mutually exclusive packages, one per cargo bundle of meow-app:
 #   meow-tiny  (tiny)        stock 16 MB flash routers
 #   meow       (lightweight) tiny + anytls/vmess/shadow-tls
-#   meow-full  (full)        everything upstream ships
+#   meow-full  (full)        full protocol set + logbook/traffic-ledger
 # Dev build from this checkout (symlink this dir into an SDK's package/):
 #   make package/meow/compile V=s
 # Size experiments: MEOW_FEATURES / MEOW_EXTRA_RUSTFLAGS / MEOW_BUILD_STD=0 ...
@@ -118,13 +118,14 @@ define Package/meow
   TITLE:=Clash Meta compatible proxy kernel (meow-rs)
   VARIANT:=lightweight
   DEFAULT_VARIANT:=1
-  CONFLICTS:=meow-full
+  CONFLICTS:=meow-tiny meow-full
 endef
 
 define Package/meow-full
   $(call Package/meow/Default)
   TITLE:=Clash Meta compatible proxy kernel (meow-rs), all protocols
   VARIANT:=full
+  CONFLICTS:=meow-tiny meow
 endef
 
 define Package/meow/description/Default
@@ -146,7 +147,7 @@ endef
 
 define Package/meow-full/description
 $(call Package/meow/description/Default)
-  Every protocol, transport and inbound upstream ships.
+  Full meow-rs protocol set plus logbook and traffic ledger.\n  WireGuard outbounds use the kernel module.
 endef
 
 define Build/Prepare

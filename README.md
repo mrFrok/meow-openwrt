@@ -19,7 +19,7 @@ One package per profile. They conflict with each other, so install one.
 |---|---|---|---|---|---|
 | `meow-tiny` | Trojan, VLESS (Vision, Reality), Hysteria2, mux, DoH/DoT, mixed, TProxy and TUN inbounds | 7.8 MB | 9.2 MB | 11.0 MB | 10.5 MB |
 | `meow` | tiny plus Shadowsocks, AnyTLS, VMess, ShadowTLS | 9.0 MB | 9.9 MB | 11.9 MB | 11.3 MB |
-| `meow-full` | everything meow-rs ships, logbook and traffic ledger included | 12.7 MB | 14.7 MB | 18.4 MB | 16.5 MB |
+| `meow-full` | full meow-rs protocol set, logbook and traffic ledger; kernel WireGuard | 12.7 MB | 14.7 MB | 18.4 MB | 16.5 MB |
 | `meow-tiny-upx` | `meow-tiny`, UPX-packed (optional, see below) | 3.8 MB | 3.8 MB | 3.9 MB | 3.6 MB |
 
 The Cortex-A9 builds (`arm_cortex-a9*`) are within 0.1 MB of armv7.

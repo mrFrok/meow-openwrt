@@ -19,7 +19,7 @@ meow-openwrt — неофициальный форк [meow-rs](https://github.co
 |---|---|---|---|---|---|
 | `meow-tiny` | Trojan, VLESS (Vision, Reality), Hysteria2, mux, DoH/DoT, входы mixed, TProxy и TUN | 7,8 МБ | 9,2 МБ | 11,0 МБ | 10,5 МБ |
 | `meow` | tiny плюс Shadowsocks, AnyTLS, VMess, ShadowTLS | 9,0 МБ | 9,9 МБ | 11,9 МБ | 11,3 МБ |
-| `meow-full` | всё, что есть в meow-rs, вместе с logbook и traffic ledger | 12,7 МБ | 14,7 МБ | 18,4 МБ | 16,5 МБ |
+| `meow-full` | полный набор протоколов meow-rs, logbook и traffic ledger; WireGuard через модуль ядра | 12,7 МБ | 14,7 МБ | 18,4 МБ | 16,5 МБ |
 | `meow-tiny-upx` | `meow-tiny`, сжатый UPX (опционально, см. ниже) | 3,8 МБ | 3,8 МБ | 3,9 МБ | 3,6 МБ |
 
 Сборки для Cortex-A9 (`arm_cortex-a9*`) отличаются от armv7 меньше чем на
