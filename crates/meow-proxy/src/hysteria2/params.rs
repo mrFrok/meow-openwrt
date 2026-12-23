@@ -40,11 +40,15 @@ pub(super) fn resolve_windows(
     mem_total: Option<u64>,
     connections: usize,
 ) -> Windows {
-    let auto_conn = mem_total.map_or(MAX_CONN_WINDOW, |m| {
+    let budget = mem_total.map_or(MAX_CONN_WINDOW, |m| {
         (m / 16).clamp(MIN_AUTO_CONN_WINDOW, MAX_CONN_WINDOW)
     });
-    let auto_conn = (auto_conn / connections.max(1) as u64).max(MIN_AUTO_CONN_WINDOW / 2);
-    let max_conn = cfg.max_conn.unwrap_or(auto_conn);
+    // Share the RAM budget across parallel connections, with a 1 MiB floor
+    // (64 MB fused into 4 connections stays at the 4 MiB total budget).
+    // Explicit values are clamped too: a provider payload must not be able
+    // to request an unbounded receive window and defeat the RAM scaling.
+    let per_conn = (budget / connections.max(1) as u64).max(MIN_AUTO_CONN_WINDOW / 4);
+    let max_conn = cfg.max_conn.unwrap_or(per_conn).min(per_conn);
     // An explicit `max_stream` is clamped too: conn >= stream always holds.
     let max_stream = cfg.max_stream.unwrap_or(MAX_STREAM_WINDOW).min(max_conn);
     Windows {

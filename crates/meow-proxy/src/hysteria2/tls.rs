@@ -276,7 +276,7 @@ mod tests {
                 }
             );
         }
-        // Configured values win over the RAM scaling.
+        // Configured values are honored only within the RAM-scaled cap.
         let cfg = super::super::ReceiveWindows {
             max_conn: Some(32 * M),
             initial_stream: Some(M),
@@ -285,8 +285,14 @@ mod tests {
         let w = resolve_windows(cfg, Some(64 * M), 1);
         assert_eq!(
             (w.initial_stream, w.max_stream, w.max_conn),
-            (M, 16 * M, 32 * M)
+            (M, 4 * M, 4 * M)
         );
+        let huge = super::super::ReceiveWindows {
+            max_conn: Some(u64::MAX),
+            max_stream: Some(u64::MAX),
+            ..Default::default()
+        };
+        assert_eq!(resolve_windows(huge, Some(64 * M), 1).max_conn, 4 * M);
         // An explicit max_stream above max_conn clamps to the ceiling —
         // the advertised conn ≥ stream invariant holds either way.
         let cfg = super::super::ReceiveWindows {
@@ -309,14 +315,16 @@ mod tests {
             (w.max_conn, w.initial_conn, w.max_stream),
             (6 * M, 6 * M, 6 * M)
         );
-        // A 64 MB router's 4 MiB never drops below 2 MiB a connection.
-        assert_eq!(auto(Some(64 * M), 4).max_conn, 2 * M);
-        // A configured window is per connection and is not split.
+        // A 64 MB router's 4 MiB budget is shared across four connections
+        // (1 MiB floor): 4 × 1 MiB, not 4 × 2 MiB.
+        assert_eq!(auto(Some(64 * M), 4).max_conn, M);
+        // A configured window cannot exceed the per-connection share.
         let cfg = super::super::ReceiveWindows {
             max_conn: Some(32 * M),
             ..Default::default()
         };
-        assert_eq!(resolve_windows(cfg, None, 4).max_conn, 32 * M);
+        assert_eq!(resolve_windows(cfg, Some(64 * M), 4).max_conn, M);
+        assert_eq!(resolve_windows(cfg, None, 4).max_conn, 6 * M);
     }
 
     #[test]

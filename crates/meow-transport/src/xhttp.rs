@@ -330,7 +330,7 @@ impl XhttpLayer {
         Ok(Box::new(SplitStream {
             download,
             upload: Upload::Stream(H2Stream::send_only(send)),
-            drain: Some(DrainGuard(drain.abort_handle())),
+            _drain: Some(DrainGuard(drain.abort_handle())),
         }))
     }
 
@@ -352,7 +352,7 @@ impl XhttpLayer {
         Ok(Box::new(SplitStream {
             download,
             upload: Upload::Packets(PipeWriter(pipe)),
-            drain: None,
+            _drain: None,
         }))
     }
 }
@@ -588,7 +588,7 @@ struct SplitStream {
     download: H2Stream,
     upload: Upload,
     /// Stream-up upload-response drain task; aborted with the tunnel.
-    drain: Option<DrainGuard>,
+    _drain: Option<DrainGuard>,
 }
 
 struct DrainGuard(tokio::task::AbortHandle);
