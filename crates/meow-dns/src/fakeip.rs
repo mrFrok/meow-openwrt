@@ -30,7 +30,7 @@ use meow_trie::DomainTrie;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -200,6 +200,15 @@ struct PersistedSnapshot {
 pub struct FileStore {
     path: PathBuf,
     state: Arc<Mutex<PersistedSnapshot>>,
+    /// Optional mapping cap (the same RAM-scaled budget as
+    /// [`MemoryStore`]): without it a persistent store on a 64 MB router
+    /// could retain the whole /16 range (~65k hosts, two maps plus a JSON
+    /// snapshot) in RAM. FIFO eviction mirrors the pool's own oldest-first
+    /// rotation.
+    cap: Option<usize>,
+    /// Insertion order for cap eviction; stale entries are skipped when
+    /// compared against the live `state.entries` mapping.
+    order: Mutex<VecDeque<(String, IpAddr)>>,
     /// In-memory reverse map rebuilt from `state.entries` at load time and
     /// kept in sync on mutation. Kept separate so `Store::get_by_ip` is O(1).
     reverse: Mutex<HashMap<IpAddr, SmolStr>>,
@@ -223,7 +232,14 @@ impl FileStore {
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
         let snapshot = load_snapshot(&path);
-        Ok(Self::from_snapshot(path, snapshot))
+        Ok(Self::from_snapshot(path, snapshot, None))
+    }
+
+    /// Open with a RAM-scaled mapping cap (production config path).
+    pub fn open_capped(path: impl Into<PathBuf>, cap: usize) -> io::Result<Self> {
+        let path = path.into();
+        let snapshot = load_snapshot(&path);
+        Ok(Self::from_snapshot(path, snapshot, Some(cap.max(1))))
     }
 
     /// Async opener for Tokio config-load paths. Snapshot read and JSON parse
@@ -237,14 +253,40 @@ impl FileStore {
         })
         .await
         .map_err(|e| io::Error::other(format!("fakeip snapshot load task failed: {e}")))?;
-        Ok(Self::from_snapshot(path, snapshot))
+        Ok(Self::from_snapshot(path, snapshot, None))
     }
 
-    fn from_snapshot(path: PathBuf, snapshot: PersistedSnapshot) -> Self {
+    /// Async capped opener for Tokio config-load paths.
+    pub async fn open_capped_async(path: impl Into<PathBuf>, cap: usize) -> io::Result<Self> {
+        let path = path.into();
+        let snapshot = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || load_snapshot(&path)
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("fakeip snapshot load task failed: {e}")))?;
+        Ok(Self::from_snapshot(path, snapshot, Some(cap.max(1))))
+    }
+
+    fn from_snapshot(path: PathBuf, mut snapshot: PersistedSnapshot, cap: Option<usize>) -> Self {
+        if let Some(cap) = cap {
+            if snapshot.entries.len() > cap {
+                let drop_n = snapshot.entries.len() - cap;
+                let stale: Vec<String> = snapshot.entries.keys().take(drop_n).cloned().collect();
+                for host in stale {
+                    snapshot.entries.remove(&host);
+                }
+            }
+        }
         let reverse = snapshot
             .entries
             .iter()
             .map(|(h, ip)| (*ip, SmolStr::from(h.as_str())))
+            .collect();
+        let order: VecDeque<(String, IpAddr)> = snapshot
+            .entries
+            .iter()
+            .map(|(h, ip)| (h.clone(), *ip))
             .collect();
 
         let state = Arc::new(Mutex::new(snapshot));
@@ -262,6 +304,8 @@ impl FileStore {
 
         Self {
             path,
+            cap,
+            order: Mutex::new(order),
             state,
             reverse: Mutex::new(reverse),
             dirty,
@@ -416,9 +460,36 @@ impl Store for FileStore {
     }
     fn put(&self, host: &str, ip: IpAddr) {
         self.reverse.lock().insert(ip, SmolStr::from(host));
-        let mut s = self.state.lock();
-        s.entries.insert(host.to_string(), ip);
-        drop(s);
+        let evicted = {
+            let mut order = self.order.lock();
+            let mut s = self.state.lock();
+            s.entries.insert(host.to_string(), ip);
+            let mut evicted = Vec::new();
+            if let Some(cap) = self.cap {
+                order.push_back((host.to_string(), ip));
+                while s.entries.len() > cap {
+                    let Some((old_host, old_ip)) = order.pop_front() else {
+                        break;
+                    };
+                    if s.entries.get(&old_host) == Some(&old_ip) {
+                        s.entries.remove(&old_host);
+                        evicted.push((old_host, old_ip));
+                    }
+                }
+            }
+            evicted
+        };
+        if !evicted.is_empty() {
+            let mut reverse = self.reverse.lock();
+            for (old_host, old_ip) in evicted {
+                if reverse
+                    .get(&old_ip)
+                    .is_some_and(|mapped| mapped.as_str() == old_host)
+                {
+                    reverse.remove(&old_ip);
+                }
+            }
+        }
         self.mark_dirty();
     }
     fn del_by_ip(&self, ip: IpAddr) {
@@ -447,6 +518,7 @@ impl Store for FileStore {
     }
     fn flush(&self) {
         self.reverse.lock().clear();
+        self.order.lock().clear();
         let mut s = self.state.lock();
         s.entries.clear();
         s.offset = None;
@@ -1019,6 +1091,37 @@ mod tests {
         assert_eq!(s.get_by_ip(ip3).as_deref(), Some("a"));
         assert_eq!(s.get_by_host("b"), Some(ip2));
         assert_eq!(s.get_by_ip(ip2).as_deref(), Some("b"));
+    }
+
+    #[tokio::test]
+    async fn file_store_cap_evicts_oldest_mappings() {
+        let tmp = tempdir();
+        let path = tmp.join("fakeip-cap.json");
+        let s = FileStore::open_capped(&path, 3).unwrap();
+        let ip = |n: u8| IpAddr::V4(Ipv4Addr::new(10, 0, 0, n));
+        for (host, n) in [("a.example", 1), ("b.example", 2), ("c.example", 3)] {
+            s.put(host, ip(n));
+        }
+        assert_eq!(s.get_by_host("a.example"), Some(ip(1)));
+        s.put("d.example", ip(4));
+        assert!(s.get_by_host("a.example").is_none());
+        assert!(s.get_by_ip(ip(1)).is_none(), "reverse entry evicted too");
+        assert_eq!(s.get_by_host("b.example"), Some(ip(2)));
+        assert_eq!(s.get_by_host("d.example"), Some(ip(4)));
+        assert_eq!(s.get_by_ip(ip(4)).as_deref(), Some("d.example"));
+        drop(s);
+        // A capped reopen truncates an oversized snapshot rather than
+        // loading it unbounded.
+        let snap = PersistedSnapshot {
+            entries: (1..=10).map(|n| (format!("h{n}.example"), ip(n))).collect(),
+            offset: None,
+            cycle: false,
+        };
+        fs::write(&path, serde_json::to_vec(&snap).unwrap()).unwrap();
+        let reopened = FileStore::open_capped(&path, 3).unwrap();
+        assert!(reopened.state.lock().entries.len() <= 3);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
