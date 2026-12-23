@@ -1354,7 +1354,7 @@ async fn reset_aborted_driver_releases_udp_close_barrier() {
 }
 
 /// `DriverSocket::Io` semantics at the seam: `send_to` ignores `dest` on a
-/// bound endpoint and `recv_from`/`try_recv_from` report the association
+/// bound endpoint and `recv_gro`/`try_recv_from` report the association
 /// peer — never a per-packet source.
 #[tokio::test]
 async fn io_socket_reports_the_bound_peer() {
@@ -1384,12 +1384,13 @@ async fn io_socket_reports_the_bound_peer() {
 
     // Inbound: every datagram reports the bound peer as `from`.
     sink.send_to(b"pong", conn_addr).await.unwrap();
-    let (n, from) = timeout(TEST_TIMEOUT, socket.recv_from(&mut buf))
+    let (n, from, seg) = timeout(TEST_TIMEOUT, socket.recv_gro(&mut buf))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(&buf[..n], b"pong");
     assert_eq!(from, peer_addr);
+    assert_eq!(seg, None);
 
     // …and the next queued datagram surfaces through the drain pass.
     sink.send_to(b"pong2", conn_addr).await.unwrap();

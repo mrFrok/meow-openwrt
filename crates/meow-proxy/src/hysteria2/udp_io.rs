@@ -93,6 +93,17 @@ mod sys {
         Ok(())
     }
 
+    /// Awaited receive of one (possibly GRO-coalesced) read: bytes, source,
+    /// and the segment size when the read holds several datagrams.
+    pub(in super::super) async fn recv_gro(
+        socket: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, Option<usize>)> {
+        socket
+            .async_io(Interest::READABLE, || recvmsg_gro(socket.as_raw_fd(), buf))
+            .await
+    }
+
     /// Non-blocking receive of one (possibly GRO-coalesced) read: bytes,
     /// source, and the segment size when the read holds several datagrams.
     pub(in super::super) fn try_recv_gro(
@@ -163,6 +174,13 @@ mod sys {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
+    pub(in super::super) async fn recv_gro(
+        socket: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, Option<usize>)> {
+        socket.recv_from(buf).await.map(|(n, from)| (n, from, None))
+    }
+
     pub(in super::super) fn try_recv_gro(
         socket: &UdpSocket,
         buf: &mut [u8],
@@ -171,7 +189,7 @@ mod sys {
     }
 }
 
-pub(super) use sys::{enable_gro, send_segments, try_recv_gro};
+pub(super) use sys::{enable_gro, recv_gro, send_segments, try_recv_gro};
 
 /// Whether GSO sends are possible at all on this target.
 pub(super) const GSO_SUPPORTED: bool = cfg!(target_os = "linux");

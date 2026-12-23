@@ -513,6 +513,7 @@ mod tests {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            header_write_pending: false,
         };
         (VisionConn::new(vless, UUID), server)
     }
@@ -831,6 +832,7 @@ mod tests {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            header_write_pending: false,
         };
         let mut conn = VisionConn::new(vless, UUID);
 

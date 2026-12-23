@@ -334,21 +334,26 @@ pub(crate) enum DriverSocket {
 }
 
 impl DriverSocket {
-    /// Await one datagram. `Raw` reports the real source; `Io` reports the
-    /// association's bound peer — its reads are connected-mode and carry
-    /// no source address.
-    async fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+    /// Awaited receive that keeps the GRO segment size, so a coalesced run is
+    /// split back into QUIC datagrams instead of handed to quiche as one
+    /// oversized packet (which would silently drop every segment after the
+    /// first). `Raw` reports the real source; `Io` reports the association's
+    /// bound peer — its reads are connected-mode and carry no source address.
+    async fn recv_gro(
+        &mut self,
+        buf: &mut [u8],
+    ) -> std::io::Result<(usize, SocketAddr, Option<usize>)> {
         match self {
-            Self::Raw(socket) => socket.recv_from(buf).await,
+            Self::Raw(socket) => udp_io::recv_gro(socket, buf).await,
             Self::Io { io, peer } => {
                 let mut rb = ReadBuf::new(buf);
                 std::future::poll_fn(|cx| io.poll_recv(cx, &mut rb)).await?;
-                Ok((rb.filled().len(), *peer))
+                Ok((rb.filled().len(), *peer, None))
             }
         }
     }
 
-    /// Non-blocking companion to [`Self::recv_from`], for the drain pass
+    /// Non-blocking companion to [`Self::recv_gro`], for the drain pass
     /// after the select arm's awaited read. `Ok(None)` ends the batch.
     fn try_recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
         match self {
@@ -609,10 +614,10 @@ async fn run(
         let mut woke_on_cmd = false;
         let mut woke_on_notify = false;
         tokio::select! {
-            r = st.socket.recv_from(&mut buf) => {
+            r = st.socket.recv_gro(&mut buf) => {
                 match r {
-                    Ok((n, from)) => {
-                        received = accept(&mut st, &mut conn, &mut buf[..n], from);
+                    Ok((n, from, seg)) => {
+                        received = accept_run(&mut st, &mut conn, &mut buf, n, from, seg);
                         match recv_batch(&mut st, &mut conn, &mut buf) {
                             Ok(more) => received += more,
                             Err(e) => {
@@ -1303,31 +1308,39 @@ async fn flush_batch(st: &mut State) -> std::io::Result<()> {
     result
 }
 
-/// Feed one received datagram to quiche, undoing obfs and port-hopping.
-/// Returns 1 when quiche accepted it (counts toward ACK coalescing), 0 when
-/// the datagram was rejected.
-fn accept(st: &mut State, conn: &mut super::QuicConn, pkt: &mut [u8], from: SocketAddr) -> u32 {
+/// Feed one receive (possibly a GRO-coalesced run) to quiche, splitting it by
+/// the kernel's segment size and undoing obfs and port-hopping.
+/// Returns how many datagrams quiche accepted (ACK coalescing counts them).
+fn accept_run(
+    st: &mut State,
+    conn: &mut super::QuicConn,
+    buf: &mut [u8],
+    n: usize,
+    from: SocketAddr,
+    seg: Option<usize>,
+) -> u32 {
     let from = st.hop.as_ref().map_or(from, |h| h.normalize_source(from));
     let info = quiche::RecvInfo { from, to: st.local };
-    let accepted = match st.obfs.as_mut() {
-        Some(obfs) => match obfs.decode(pkt, from) {
-            Some(mut dgram) => conn.recv(&mut dgram, info),
-            None => return 0,
-        },
-        None => conn.recv(pkt, info),
-    };
-    match accepted {
-        Ok(_) => 1,
-        Err(e) => {
-            tracing::debug!("hysteria2 could not receive QUIC packet: {e}");
-            0
+    let mut accepted = 0u32;
+    for datagram in buf[..n].chunks_mut(seg.unwrap_or(n.max(1))) {
+        let received = match st.obfs.as_mut() {
+            Some(obfs) => match obfs.decode(datagram, from) {
+                Some(mut dgram) => conn.recv(&mut dgram, info),
+                None => continue,
+            },
+            None => conn.recv(datagram, info),
+        };
+        match received {
+            Ok(_) => accepted += 1,
+            Err(e) => tracing::debug!("hysteria2 could not receive QUIC packet: {e}"),
         }
     }
+    accepted
 }
 
-/// Feed the datagrams queued on the socket to quiche, at most
+/// Feed the datagrams already queued on the socket to quiche, at most
 /// [`RECV_BATCH`] reads of them (each read a GRO run of several when the
-/// kernel coalesced them), undoing obfs and port-hopping.
+/// kernel coalesced them).
 /// Returns how many datagrams quiche accepted (ACK coalescing counts them).
 fn recv_batch(st: &mut State, conn: &mut super::QuicConn, buf: &mut [u8]) -> std::io::Result<u32> {
     let mut accepted = 0u32;
@@ -1335,21 +1348,7 @@ fn recv_batch(st: &mut State, conn: &mut super::QuicConn, buf: &mut [u8]) -> std
         let Some((n, from, seg)) = st.socket.try_recv_gro(buf)? else {
             return Ok(accepted);
         };
-        let from = st.hop.as_ref().map_or(from, |h| h.normalize_source(from));
-        let info = quiche::RecvInfo { from, to: st.local };
-        for datagram in buf[..n].chunks_mut(seg.unwrap_or(n.max(1))) {
-            let received = match st.obfs.as_mut() {
-                Some(obfs) => match obfs.decode(datagram, from) {
-                    Some(mut dgram) => conn.recv(&mut dgram, info),
-                    None => continue,
-                },
-                None => conn.recv(datagram, info),
-            };
-            match received {
-                Ok(_) => accepted += 1,
-                Err(e) => tracing::debug!("hysteria2 could not receive QUIC packet: {e}"),
-            }
-        }
+        accepted += accept_run(st, conn, buf, n, from, seg);
     }
     Ok(accepted)
 }

@@ -1624,6 +1624,7 @@ mod tests {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            header_write_pending: false,
         };
         let mut client = VisionConn::new(vless, UUID);
         let mut server = VisionServerConn::new(Box::new(server_inner), UUID, VisionServerMode::Tcp);
@@ -1653,6 +1654,7 @@ mod tests {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            header_write_pending: false,
         };
         let mut client = VisionConn::new(vless, UUID);
         let mut server = VisionServerConn::new(Box::new(server_inner), UUID, VisionServerMode::Tcp);
@@ -1689,6 +1691,7 @@ mod tests {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            header_write_pending: false,
         };
         let mut client = VisionConn::new(vless, UUID);
         let counters = Arc::new(VisionRawSwitchCounters::default());
