@@ -871,10 +871,10 @@ mod tun_startup {
 
     fn startup_tun(raw: &RwLock<RawConfig>) -> meow_config::TunConfig {
         let guard = raw.read();
-        meow_config::parse_tun_config(
+        meow_config::parse_tun_config_with_dns(
             guard.tun.as_ref(),
             guard.max_connections,
-            guard.fake_ip_range(),
+            guard.dns.as_ref(),
         )
         .unwrap()
     }
@@ -904,6 +904,31 @@ mod tun_startup {
         publish_tun_if_committed(&tunnel, &raw, &startup, handle).await;
         assert!(tunnel.has_tun(), "matching committed config → stored");
 
+        tunnel.stop_tun().await;
+    }
+
+    #[tokio::test]
+    async fn publishes_when_explicit_nftset_normalizes_route_address_dns() {
+        let tunnel = test_tunnel();
+        let raw = raw_with_tun(
+            "dns:\n  enable: true\n  nftset:\n    ipv4: inet#meow#custom4\n\
+             tun:\n  enable: true\n  auto-route: true\n  auto-redirect: true\n  \
+             route-address-dns: true\n",
+        );
+        let startup = startup_tun(&raw);
+        assert!(
+            !startup
+                .auto_redirect
+                .as_ref()
+                .is_some_and(|ar| ar.route_address_dns),
+            "explicit dns.nftset must normalize the auto-redirect narrowing off"
+        );
+        let (handle, _drop_rx) = pending_handle();
+        publish_tun_if_committed(&tunnel, &raw, &startup, handle).await;
+        assert!(
+            tunnel.has_tun(),
+            "the ready listener must be stored when the committed config matches"
+        );
         tunnel.stop_tun().await;
     }
 

@@ -2484,10 +2484,10 @@ async fn publish_tun_if_committed(
     let still_current = {
         let committed = raw_config.read();
         committed.tun.as_ref().is_some_and(|t| t.enable)
-            && meow_config::parse_tun_config(
+            && meow_config::parse_tun_config_with_dns(
                 committed.tun.as_ref(),
                 committed.max_connections,
-                committed.fake_ip_range(),
+                committed.dns.as_ref(),
             )
             .is_ok_and(|c| c == *startup_tun)
     };
