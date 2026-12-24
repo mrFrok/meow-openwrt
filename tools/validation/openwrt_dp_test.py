@@ -3,7 +3,7 @@
 import os, sys, time, subprocess, json, signal
 from pathlib import Path
 from validation_common import (
-    WORK_ROOT, SHARE_DIR, RELEASE_DIST, VERSION, PASS, FAIL, BLOCKED, SKIP,
+    WORK_ROOT, SHARE_DIR, RELEASE_DIST, HTTP_PORT, VERSION, PASS, FAIL, BLOCKED, SKIP,
     tool, write_results_report, cli_report_path,
 )
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -14,6 +14,7 @@ NET_GUEST = tool("nettool-linux-arm64")
 SHARE = str(SHARE_DIR)
 PKG_DIR = Path(os.environ.get("MEOW_PKG_DIR", str(RELEASE_DIST)))
 PKG_VERSION = os.environ.get("MEOW_PKG_VERSION", VERSION)
+GUEST_HTTP = f"http://10.0.2.2:{HTTP_PORT}"
 RES = []
 procs = []
 def rec(name, ok, detail=""):
@@ -52,8 +53,8 @@ def main():
                         os.remove(dst)
                     dst.symlink_to(src.resolve())
             for fn, dst, url in [
-                ("kmods.tar.gz", "/tmp/kmods.tar.gz", f"http://10.0.2.2:18080/kmods-{release}-armsr-armv8.tar.gz"),
-                (pkg_file, pkg_dst, f"http://10.0.2.2:18080/{pkg_file}"),
+                ("kmods.tar.gz", "/tmp/kmods.tar.gz", f"{GUEST_HTTP}/kmods-{release}-armsr-armv8.tar.gz"),
+                (pkg_file, pkg_dst, f"{GUEST_HTTP}/{pkg_file}"),
             ]:
                 rc, out = run(f"wget -qO {dst} '{url}'; ls -l {dst}", timeout=90)
                 rec(f"download_{fn}", rc == 0 and "No such" not in out and "failed" not in out.lower(), out[-200:])
@@ -61,7 +62,7 @@ def main():
             netname = "nettool-linux-arm64"
             if not os.path.exists(f"{SHARE_DIR}/{netname}"):
                 os.symlink(NET_GUEST, f"{SHARE_DIR}/{netname}")
-            rc, out = run(f"wget -qO /tmp/nettool http://10.0.2.2:18080/{netname} && chmod +x /tmp/nettool && /tmp/nettool --help >/dev/null && echo NETTOOL_OK", timeout=60)
+            rc, out = run(f"wget -qO /tmp/nettool {GUEST_HTTP}/{netname} && chmod +x /tmp/nettool && /tmp/nettool --help >/dev/null && echo NETTOOL_OK", timeout=60)
             rec("upload_nettool", "NETTOOL_OK" in out, out[-200:])
             # install kmods
             rc, out = run("rm -rf /tmp/kmods && mkdir -p /tmp/kmods && tar -xzf /tmp/kmods.tar.gz -C /tmp/kmods && ls /tmp/kmods | wc -l", timeout=60)
@@ -129,7 +130,7 @@ start_service() {
                 f.write(cfg)
             with open(f"{SHARE_DIR}/dp-init.sh", "w") as f:
                 f.write(init)
-            rc, out = run("mkdir -p /etc/meow; wget -qO /etc/meow/config.yaml http://10.0.2.2:18080/dp-config.yaml && wget -qO /etc/init.d/meowtest http://10.0.2.2:18080/dp-init.sh && chmod 755 /etc/init.d/meowtest && echo WROTE", timeout=30)
+            rc, out = run(f"mkdir -p /etc/meow; wget -qO /etc/meow/config.yaml {GUEST_HTTP}/dp-config.yaml && wget -qO /etc/init.d/meowtest {GUEST_HTTP}/dp-init.sh && chmod 755 /etc/init.d/meowtest && echo WROTE", timeout=30)
             rec("write_config_init", "WROTE" in out, out[-200:])
             run("chmod 755 /etc/init.d/meowtest; /etc/init.d/meowtest enable 2>/dev/null || true", timeout=30)
             rc, out = run("/etc/init.d/meowtest start; sleep 2; rc=$?; pidof meow; echo RC=$rc", timeout=60)

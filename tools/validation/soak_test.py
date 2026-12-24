@@ -39,6 +39,7 @@ NNODES = 5
 procs = {}
 stop_flag = threading.Event()
 errors = []
+error_total = 0
 reloads_ok = 0
 reloads_fail = 0
 restarts = 0
@@ -46,7 +47,9 @@ restart_windows = []
 reload_windows = []
 
 def notify_error(msg):
-    if len(errors) < 500:
+    global error_total
+    error_total += 1
+    if len(errors) < 5000:
         errors.append({"t": time.time(), "msg": msg[:500]})
 
 def wait_tcp(host, port, timeout=10):
@@ -456,7 +459,7 @@ def main():
         summary = {"duration_s": time.time() - start, "exit_rc": rc, "stats": stats, "reloads_ok": reloads_ok,
                    "reloads_fail": reloads_fail, "restarts": restarts, "restart_windows": restart_windows,
                    "reload_windows": reload_windows, "samples": len(samples),
-                   "errors": errors[:100], "error_count": len(errors),
+                   "errors": errors[:100], "error_count": error_total,
                    "meow_log_tail": open(f"{ROOT}/meow.log", errors="ignore").read()[-3000:]}
         # Classify every error without dropping it: errors inside an
         # intentional restart or cold-reload window are expected transients;
@@ -476,8 +479,11 @@ def main():
         counts_by_class = {"restart_window": 0, "reload_window": 0, "unexplained": 0}
         for e in classified:
             counts_by_class[e["class_"]] += 1
+        # Errors beyond the stored detail cap are never silently dropped:
+        # count them as unexplained so the verdict fails closed.
+        counts_by_class["unexplained"] += max(0, error_total - len(classified))
         summary["error_classes"] = counts_by_class
-        summary["error_count"] = len(classified)
+        summary["error_count"] = error_total
 
         def traffic_row(name: str, workers: int, ok: int, fail: int) -> dict:
             if workers == 0:
@@ -509,7 +515,7 @@ def main():
         ]
         metadata = {
             "duration_s": summary["duration_s"], "stats": stats, "reloads_ok": reloads_ok,
-            "reloads_fail": reloads_fail, "restarts": restarts, "error_count": len(classified),
+            "reloads_fail": reloads_fail, "restarts": restarts, "error_count": error_total,
             "error_classes": counts_by_class, "errors": classified[:100], "samples": len(samples),
             "restart_windows": restart_windows, "reload_windows": reload_windows,
         }

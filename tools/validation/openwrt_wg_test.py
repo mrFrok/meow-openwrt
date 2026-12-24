@@ -16,6 +16,7 @@ PKG_DIR = Path(os.environ.get("MEOW_PKG_DIR", str(RELEASE_DIST)))
 PKG_VERSION = os.environ.get("MEOW_PKG_VERSION", VERSION)
 GUEST_HTTP = f"http://10.0.2.2:{HTTP_PORT}"
 NET = tool("nettool-linux-amd64")
+NET_G = tool("nettool-linux-arm64")
 
 def rec(name, ok, detail=""):
     RES.append((name, ok, detail))
@@ -50,11 +51,12 @@ def main():
     SHARE_DIR.mkdir(parents=True, exist_ok=True)
     missing = []
     for name, src in (("wireguard-go", Path(WG)), ("nettool", Path(NET)),
-                      ("package", PKG_DIR / pkg), ("kmods", kmods_dir / kmods)):
+                      ("nettool-guest", Path(NET_G)), ("package", PKG_DIR / pkg),
+                      ("kmods", kmods_dir / kmods)):
         if not src.is_file():
             missing.append(f"{name}: {src}")
             continue
-        if src.name in (pkg, kmods):
+        if src.name in (pkg, kmods) or name == "nettool-guest":
             dst = SHARE_DIR / src.name
             if os.path.lexists(dst): os.remove(dst)
             dst.symlink_to(src.resolve())
@@ -110,7 +112,7 @@ def main():
             rec("install_pkgs", "R1=0" in out and "R2=0" in out, out[-200:])
             rc, out = run("modprobe wireguard; ls /sys/module/wireguard >/dev/null && echo WG_MOD_OK; /usr/bin/meow -v", timeout=60)
             rec("kmod_wireguard", "WG_MOD_OK" in out and "Meow Meta" in out, out[-200:])
-            rc, out = run(f"wget -qO /tmp/nettool {GUEST_HTTP}/nettool-linux-arm64 && chmod +x /tmp/nettool && echo NET_OK", timeout=90)
+            rc, out = run(f"wget -qO /tmp/nettool {GUEST_HTTP}/{Path(NET_G).name} && chmod +x /tmp/nettool && echo NET_OK", timeout=90)
             cfgtext = """mixed-port: 17890
 mode: rule
 log-level: info

@@ -35,7 +35,7 @@ from validation_common import (
 SERVER_ARCH = {
     "x86_64": "x86_64",
     "aarch64": "aarch64",
-    "armv7": "armv7",
+    "armv7": "arm",
     "mipsel": "mipsel",
     "mips": "mips",
 }
