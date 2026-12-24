@@ -135,7 +135,7 @@ def main():
             expect(vm, "opkg_metadata_arch", f"tar -xzOf /tmp/{files['tiny']} ./control.tar.gz | tar -xzOf - ./control | head -20", "Architecture: aarch64_generic")
         else:
             expect(vm, "apk_metadata",
-                   f"apk info --allow-untrusted -a /tmp/{files['tiny']} 2>&1 | head -20",
+                   f"apk add --simulate --allow-untrusted /tmp/{files['tiny']} 2>&1",
                    "meow-tiny", timeout=30)
     fails = [r for r in RESULTS if not r[1]]
     print(f"\nSUMMARY {tag}: PASS={len(RESULTS)-len(fails)} FAIL={len(fails)}")

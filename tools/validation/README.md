@@ -96,7 +96,10 @@ For per-harness options see the docstring at the top of each script.
   `apictl delay Auto` check to pass the controlled local `/generate_204` URL
   (the upstream helper otherwise defaults to `www.google.com`), verifies the
   exact patched line before running the suite, stops the suite on patch failure
-  and returns exit 2 when blocked.
+  and returns exit 2 when blocked. `openwrt_wg_test.py` needs host
+  `CAP_NET_ADMIN` for `wireguard-go`; run it in a throwaway user+net+mount
+  namespace with a writable `/run` overlay if not running as root, e.g.
+  `unshare -Urnm sh -c 'mount --bind /tmp/wgrun /run; ip link set lo up; exec python3 tools/validation/openwrt_wg_test.py'`.
 
 ## Typical runs
 

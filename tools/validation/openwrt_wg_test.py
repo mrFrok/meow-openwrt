@@ -176,7 +176,8 @@ rules:
             rc, out = run("echo NETBEGIN; ls /sys/class/net | tr '\\n' ' '; echo; echo NETEND; grep -i -E 'mwg|wireguard' /tmp/meow.log | tail -10", timeout=30)
             net_part = out[:out.rfind("NETEND")] if "NETEND" in out else out
             net_part = net_part.rsplit("NETBEGIN", 1)[-1]
-            rec("kernel_wg_link_present", "mwg" in net_part.split(), out[-300:])
+            rec("kernel_wg_link_present",
+                any(name.startswith("mwg") for name in net_part.split()), out[-300:])
             # UAPI stats
             state = uapi_get(sock_path)
             sec = 0; tx = 0; rx = 0; ep = None
