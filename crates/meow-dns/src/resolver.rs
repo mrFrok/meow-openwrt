@@ -540,8 +540,8 @@ impl Resolver {
 
     pub(crate) fn response_fake_ip(&self, host: &str, qtype: u16) -> Option<IpAddr> {
         match qtype {
-            1 => self.fakeip_v4.as_ref().map(|pool| pool.lookup(host)),
-            28 if self.ipv6 => self.fakeip_v6.as_ref().map(|pool| pool.lookup(host)),
+            1 => self.fakeip_v4.as_ref().and_then(|pool| pool.lookup(host)),
+            28 if self.ipv6 => self.fakeip_v6.as_ref().and_then(|pool| pool.lookup(host)),
             _ => None,
         }
     }
@@ -2357,10 +2357,15 @@ impl Resolver {
         if self.mode == DnsMode::FakeIp {
             if let Some(pool) = &self.fakeip_v4 {
                 if !self.skipper_bypasses(host) {
-                    return LocalLookup::Decided(AddressLookupResult::Answer(
-                        AnswerIps::from_slice(&[pool.lookup(host)]),
-                        self.fakeip_ttl,
-                    ));
+                    return LocalLookup::Decided(match pool.lookup(host) {
+                        Some(ip) => AddressLookupResult::Answer(
+                            AnswerIps::from_slice(&[ip]),
+                            self.fakeip_ttl,
+                        ),
+                        // Frozen by shutdown: never synthesise an unpersisted
+                        // allocation; answer NODATA instead.
+                        None => AddressLookupResult::NoData,
+                    });
                 }
             }
         }
@@ -2442,10 +2447,13 @@ impl Resolver {
         if self.mode == DnsMode::FakeIp {
             if let Some(pool) = &self.fakeip_v6 {
                 if !self.skipper_bypasses(host) {
-                    return LocalLookup::Decided(AddressLookupResult::Answer(
-                        AnswerIps::from_slice(&[pool.lookup(host)]),
-                        self.fakeip_ttl,
-                    ));
+                    return LocalLookup::Decided(match pool.lookup(host) {
+                        Some(ip) => AddressLookupResult::Answer(
+                            AnswerIps::from_slice(&[ip]),
+                            self.fakeip_ttl,
+                        ),
+                        None => AddressLookupResult::NoData,
+                    });
                 }
             } else if self.fakeip_v4.is_some() && !self.skipper_bypasses(host) {
                 // v4-only fake-ip config: suppress AAAA so clients fall back.
@@ -3244,6 +3252,46 @@ impl Resolver {
         match first_error {
             Some(e) => Err(e),
             None => Ok(()),
+        }
+    }
+
+    /// Claim the persistent backing paths for this resolver's fake-IP pools.
+    /// Must run when the generation becomes live (startup or reload commit),
+    /// not while it is merely a candidate.
+    pub fn activate_fake_ip_persistence(&self) {
+        for pool in [self.fakeip_v4.as_ref(), self.fakeip_v6.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            pool.activate_persistence();
+        }
+    }
+
+    /// Retire fake-IP pools from a replaced resolver generation after `keep`
+    /// has activated its own pools. Shared pools (config reloads that reuse
+    /// the live mapping table) stay alive; every other old pool is shut down:
+    /// on a different path it writes its final snapshot, on the same path the
+    /// new owner already claimed persistence so it cannot overwrite the new
+    /// generation's file.
+    pub fn retire_replaced_fake_ip(&self, keep: Option<&Resolver>) {
+        for pool in [self.fakeip_v4.as_ref(), self.fakeip_v6.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let reused = keep.is_some_and(|kept| {
+                kept.fakeip_v4
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, pool))
+                    || kept
+                        .fakeip_v6
+                        .as_ref()
+                        .is_some_and(|p| Arc::ptr_eq(p, pool))
+            });
+            if !reused {
+                if let Err(e) = pool.shutdown() {
+                    tracing::warn!("fakeip: retiring replaced generation failed: {e}");
+                }
+            }
         }
     }
 
@@ -5174,7 +5222,7 @@ mod tests {
         resolver
             .cache
             .put("shadow.test", &[cached_ip], Duration::from_secs(300));
-        let fake_ip = pool.lookup("faked.test");
+        let fake_ip = pool.lookup("faked.test").unwrap();
 
         assert_eq!(
             resolver.resolve_ips_local("shadow.test"),
@@ -6576,6 +6624,14 @@ mod tests {
 
     #[tokio::test]
     async fn bootstrap_socket_uses_global_only_scope_before_pool_reuse() {
+        let _lock = crate::system::HOST_TEST.lock().await;
+        struct RestoreFactory;
+        impl Drop for RestoreFactory {
+            fn drop(&mut self) {
+                crate::client::reset_socket_factory();
+            }
+        }
+        let _restore = RestoreFactory;
         let factory = Arc::new(DialerOptsCaptureFactory::default());
         if crate::set_socket_factory(Arc::clone(&factory) as Arc<dyn crate::SocketFactory>).is_err()
         {

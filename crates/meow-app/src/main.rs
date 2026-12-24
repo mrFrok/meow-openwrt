@@ -700,7 +700,7 @@ fn run_application_inner(
     }
     let runtime = runtime_builder.build()?;
 
-    runtime.block_on(async move {
+    let mutation_guard = runtime.block_on(async move {
         let early_binding: EarlyOutboundBinding;
         // --config-string replaces the config file as the source (mihomo
         // behavior); the flag overrides below apply on top of either source.
@@ -872,7 +872,13 @@ fn run_application_inner(
             reclaimer,
         )
         .await
-    })
+    })?;
+    // Keep the config-mutation lane held while the Tokio runtime tears down:
+    // a reload/save request queued during the DNS drain must be cancelled with
+    // the runtime, not resume after the final fake-IP persist.
+    drop(runtime);
+    drop(mutation_guard);
+    Ok(())
 }
 
 fn read_api_secret(path: &Path) -> Result<String> {
@@ -1247,8 +1253,11 @@ async fn run(
     on_ready: Option<ReadyCallback>,
     early_binding: EarlyOutboundBinding,
     reclaimer: Option<meow_app::memory_reclaim::MemoryReclaimer>,
-) -> Result<()> {
+) -> Result<Option<tokio::sync::MutexGuard<'static, ()>>> {
     let raw_config = Arc::new(RwLock::new(config.raw.clone()));
+    // Startup is the first live generation: claim persistent fake-IP paths
+    // (candidate builds stay unclaimed until install/publish).
+    config.dns.resolver.activate_fake_ip_persistence();
 
     let proxy_providers: Arc<DashMap<String, Arc<ProxyProvider>>> = {
         let map = DashMap::new();
@@ -2342,7 +2351,7 @@ async fn run(
     // active query tasks before freezing fake-IP persistence. Otherwise a
     // query completing after the snapshot could mutate the FileStore and be
     // lost when the runtime drops, or race the final persist's rename.
-    let _mutation = meow_api::routes::CONFIG_MUTATION.lock().await;
+    let mutation = meow_api::routes::CONFIG_MUTATION.lock().await;
     {
         let old_dns = dns_server_handle.write().take();
         if let Some(mut handle) = old_dns {
@@ -2381,7 +2390,8 @@ async fn run(
     #[cfg(all(feature = "wireguard-kernel", target_os = "linux"))]
     meow_proxy::wireguard_kernel::cleanup_all();
 
-    Ok(())
+    // Caller keeps this guard until the runtime itself is dropped.
+    Ok(Some(mutation))
 }
 
 /// Tell `meow-cli` where this meow's API is, in a file only this user can

@@ -5895,9 +5895,16 @@ mod tests {
         assert!(msg.metadata.truncation);
         assert_eq!(msg.metadata.response_code, ResponseCode::Refused);
         assert!(msg.additionals.len() < 1200);
+        // Emulated QEMU-user runs are CPU-bound; keep the regression guard
+        // while allowing the slower TCG budget. Native runs keep 75 ms.
+        let budget = if std::env::var_os("MEOW_QEMU_TEST").is_some() {
+            std::time::Duration::from_secs(2)
+        } else {
+            std::time::Duration::from_millis(75)
+        };
         assert!(
-            elapsed < std::time::Duration::from_millis(75),
-            "fitting took {elapsed:?}; record-at-a-time re-encoding is quadratic"
+            elapsed < budget,
+            "fitting took {elapsed:?} (budget {budget:?}); record-at-a-time re-encoding is quadratic"
         );
     }
 

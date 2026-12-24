@@ -3266,7 +3266,15 @@ pub fn install_resolver_everywhere(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
     );
+    let previous = tunnel.resolver();
+    // Claim persistence for the incoming generation before retiring the old
+    // one: on a shared path the old store then sees it is no longer owner and
+    // cannot overwrite the new snapshot from its debounce task or Drop.
+    dns.resolver.activate_fake_ip_persistence();
     tunnel.set_resolver(Arc::clone(&dns.resolver), dns.enabled);
+    if !Arc::ptr_eq(&previous, &dns.resolver) {
+        previous.retire_replaced_fake_ip(Some(dns.resolver.as_ref()));
+    }
 
     // Bind the dns-outbound indirection to the tunnel's live slot
     // (issue #974): `type: dns` leaves parsed under this or any earlier

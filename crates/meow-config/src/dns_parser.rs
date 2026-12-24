@@ -854,7 +854,7 @@ async fn install_fakeip(
             let fakeip_cap = fakeip_memory_cap(&prefix, meow_common::sysmem::mem_total());
             let store: Arc<dyn Store> = match wanted_store_path {
                 Some(path) => {
-                    let p = FileStore::open_capped_async(path.clone(), fakeip_cap)
+                    let p = FileStore::open_capped_deferred_async(path.clone(), fakeip_cap)
                         .await
                         .map_err(|e| {
                             let disp = path.display();
@@ -2597,11 +2597,11 @@ mod tests {
                 .resolver
                 .fakeip_pool_over(range)
                 .expect("both address-family pools must be installed");
-            let ip = pool.lookup("dual.example");
+            let ip = pool.lookup("dual.example").unwrap();
             assert_eq!(pool.look_back(ip).as_deref(), Some("dual.example"));
             let carried = next.resolver.fakeip_pool_over(range).unwrap();
             assert!(Arc::ptr_eq(&pool, &carried));
-            assert_eq!(carried.lookup("dual.example"), ip);
+            assert_eq!(carried.lookup("dual.example").unwrap(), ip);
         }
     }
 
@@ -2735,7 +2735,7 @@ mod tests {
         .unwrap();
         let range: ipnet::IpNet = "198.18.0.1/16".parse().unwrap();
         let old_pool = cfg.resolver.fakeip_pool_over(range).unwrap();
-        let ip = old_pool.lookup("a.example");
+        let ip = old_pool.lookup("a.example").unwrap();
         assert_eq!(old_pool.look_back(ip).as_deref(), Some("a.example"));
 
         // Reload with a different nameserver: same fake-ip range → the
@@ -2760,8 +2760,8 @@ mod tests {
         assert_eq!(new_pool.look_back(ip).as_deref(), Some("a.example"));
         // Cursor carried too: the next allocation must not reissue
         // a.example's address.
-        assert_ne!(new_pool.lookup("b.example"), ip);
-        assert_eq!(new_pool.lookup("a.example"), ip);
+        assert_ne!(new_pool.lookup("b.example").unwrap(), ip);
+        assert_eq!(new_pool.lookup("a.example").unwrap(), ip);
     }
 
     /// Same reload, but the fake-ip range changed: a fresh pool must be
@@ -2789,7 +2789,7 @@ mod tests {
             .resolver
             .fakeip_pool_over("198.18.0.1/16".parse().unwrap())
             .unwrap();
-        let ip = old_pool.lookup("a.example");
+        let ip = old_pool.lookup("a.example").unwrap();
 
         let raw2: RawConfig = serde_saphyr::from_str(&yaml("198.19.0.1/16")).unwrap();
         let cfg2 = parse_dns(
@@ -2893,7 +2893,7 @@ mod tests {
         .unwrap();
         let old_pool = cfg.resolver.fakeip_pool_over(range).unwrap();
         assert!(old_pool.is_persistent());
-        let ip = old_pool.lookup("a.example");
+        let ip = old_pool.lookup("a.example").unwrap();
 
         // persist → persist: same pool object — no second FileStore
         // opened on fakeip-v4.json.
@@ -2962,7 +2962,7 @@ mod tests {
             .resolver
             .fakeip_pool_over("198.18.0.0/16".parse().unwrap())
             .unwrap();
-        let ip = pool_v4.lookup("a.example");
+        let ip = pool_v4.lookup("a.example").unwrap();
 
         // Same network+prefix, different spelling → same pool object.
         let raw2: RawConfig = serde_saphyr::from_str(&yaml("198.18.0.0/16")).unwrap();
@@ -3021,12 +3021,83 @@ mod tests {
         .unwrap();
         let v6: ipnet::IpNet = "fc00::/64".parse().unwrap();
         let pool_v6 = cfg4.resolver.fakeip_pool_over(v6).unwrap();
-        assert!(matches!(pool_v6.lookup("a.example"), IpAddr::V6(_)));
+        assert!(matches!(pool_v6.lookup("a.example"), Some(IpAddr::V6(_))));
         assert!(
             cfg4.resolver
                 .fakeip_pool_over("198.18.0.0/15".parse().unwrap())
                 .is_none(),
             "a v6-range resolver must not expose a v4 pool"
+        );
+    }
+
+    #[tokio::test]
+    async fn fakeip_reload_range_change_old_generation_cannot_overwrite_new_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_v16: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  store-fake-ip: true\n  nameserver:\n    - 1.1.1.1\n",
+        )
+        .unwrap();
+        let cfg = parse_dns(
+            &raw_v16,
+            None,
+            Some(dir.path()),
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let pool16 = cfg
+            .resolver
+            .fakeip_pool_over("198.18.0.1/16".parse().unwrap())
+            .unwrap();
+        let old_ip = pool16.lookup("old.test").unwrap();
+        assert!(old_ip.to_string().starts_with("198.18."));
+
+        // Reload changes the range: the new generation opens the same
+        // fakeip-v4.json file while the old resolver (held by startup Config)
+        // is still alive.
+        let raw_v15: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.0/15\n  store-fake-ip: true\n  nameserver:\n    - 1.1.1.1\n",
+        )
+        .unwrap();
+        let cfg2 = parse_dns(
+            &raw_v15,
+            None,
+            Some(dir.path()),
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            Some(cfg.resolver.as_ref()),
+        )
+        .await
+        .unwrap();
+        let pool15 = cfg2
+            .resolver
+            .fakeip_pool_over("198.18.0.0/15".parse().unwrap())
+            .unwrap();
+        assert!(!Arc::ptr_eq(&pool16, &pool15));
+
+        // Commit: activate new ownership, then retire old generation (as
+        // install_resolver_everywhere does), mutate and persist new snapshot.
+        cfg2.resolver.activate_fake_ip_persistence();
+        cfg.resolver
+            .retire_replaced_fake_ip(Some(cfg2.resolver.as_ref()));
+        let new_ip = pool15.lookup("new.test").unwrap();
+        assert!(new_ip.to_string().starts_with("198.18."));
+        cfg2.resolver.shutdown_fake_ip().unwrap();
+
+        // Dropping old generation last must not overwrite the new file.
+        drop(cfg);
+        drop(cfg2);
+        let path = dir.path().join("fakeip-v4.json");
+        let snap: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(snap["entries"].get("new.test").is_some());
+        assert!(
+            snap["entries"].get("old.test").is_none(),
+            "old generation overwrote the new snapshot: {snap}"
         );
     }
 
@@ -3054,7 +3125,7 @@ mod tests {
         .await
         .unwrap();
         let old_pool = cfg.resolver.fakeip_pool_over(range).unwrap();
-        let ip = old_pool.lookup("a.example");
+        let ip = old_pool.lookup("a.example").unwrap();
         let path_a = dir_a.path().join("fakeip-v4.json");
         assert_eq!(old_pool.store_path(), Some(path_a.as_path()));
 
@@ -3111,7 +3182,7 @@ mod tests {
         .await
         .unwrap();
         let old_pool = cfg.resolver.fakeip_pool_over(range).unwrap();
-        let ip = old_pool.lookup("a.example");
+        let ip = old_pool.lookup("a.example").unwrap();
 
         // Same file, spelled via a `sub/..` indirection: lexical paths
         // differ, canonical paths are equal → reuse, one writer.

@@ -23,6 +23,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex as AsyncMutex;
 
 use meow_common::atomic::{AtomicU, Uint};
+use parking_lot::RwLock as SyncRwLock;
 use std::sync::atomic::Ordering;
 
 #[cfg(feature = "encrypted")]
@@ -267,26 +268,36 @@ impl SocketFactory for DefaultSocketFactory {
     }
 }
 
-static SOCKET_FACTORY: OnceLock<Arc<dyn SocketFactory>> = OnceLock::new();
-static DEFAULT_FACTORY: DefaultSocketFactory = DefaultSocketFactory;
+static SOCKET_FACTORY: SyncRwLock<Option<Arc<dyn SocketFactory>>> = SyncRwLock::new(None);
+static DEFAULT_FACTORY: OnceLock<Arc<dyn SocketFactory>> = OnceLock::new();
 
 /// Install a custom [`SocketFactory`]. Can only be called once; subsequent
 /// calls return the supplied factory unchanged so the caller can detect the
 /// programming error. A UDP exchange already in flight keeps its original
 /// factory for any TCP fallback.
 pub fn set_socket_factory(factory: Arc<dyn SocketFactory>) -> Result<(), Arc<dyn SocketFactory>> {
-    SOCKET_FACTORY.set(factory)
+    let mut slot = SOCKET_FACTORY.write();
+    if slot.is_some() {
+        return Err(factory);
+    }
+    *slot = Some(factory);
+    Ok(())
 }
 
 pub(crate) fn has_custom_socket_factory() -> bool {
-    SOCKET_FACTORY.get().is_some()
+    SOCKET_FACTORY.read().is_some()
 }
 
-fn factory() -> &'static dyn SocketFactory {
-    match SOCKET_FACTORY.get() {
-        Some(f) => f.as_ref(),
-        None => &DEFAULT_FACTORY,
+#[cfg(test)]
+pub(crate) fn reset_socket_factory() {
+    *SOCKET_FACTORY.write() = None;
+}
+
+fn factory() -> Arc<dyn SocketFactory> {
+    if let Some(factory) = SOCKET_FACTORY.read().clone() {
+        return factory;
     }
+    Arc::clone(DEFAULT_FACTORY.get_or_init(|| Arc::new(DefaultSocketFactory)))
 }
 
 /// All errors produced by the internal DNS client.
@@ -1694,7 +1705,8 @@ impl DnsClient {
         // Captured before the socket exists: a reset racing the connect
         // must retire this stream too (issue #695).
         let generation = self.tcp_pool.generation();
-        let mut stream = factory().connect_tcp(addr).await?;
+        let socket_factory = factory();
+        let mut stream = socket_factory.connect_tcp(addr).await?;
         let response = tcp_message_exchange(&mut stream, wire, expected).await?;
         self.tcp_pool
             .push(PoolEntry {
@@ -1827,7 +1839,8 @@ impl DnsClient {
             // v4-mapped `tls://`/`https://` upstream is dialed as plain
             // IPv4 — the mapped form fails connect() on a v6-only socket.
             let addr = meow_common::canonical_socket_addr(self.transport.dial_addr());
-            let tcp = factory().connect_tcp(addr).await?;
+            let socket_factory = factory();
+            let tcp = socket_factory.connect_tcp(addr).await?;
             Ok(Box::new(tcp))
         }
     }
@@ -4063,15 +4076,23 @@ mod tests {
     #[cfg(feature = "encrypted")]
     #[tokio::test]
     async fn doh_response_chunk_size_overflow_is_rejected() {
-        for raw in [
+        // Build target-width-aware `usize::MAX` declarations: hard-coded
+        // 16-hex-digit values overflow the parser on 32-bit targets before
+        // reaching the `size > MAX_DOH_RESPONSE_BYTES` arithmetic guards.
+        let max = format!("{:x}", usize::MAX);
+        let max_minus_1 = format!("{:x}", usize::MAX - 1);
+        let cases = [
             // First chunk declares usize::MAX.
-            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nB"[..],
+            format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{max}\r\nB"),
             // A prior chunk makes `body.len() + size` the wrap site.
-            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\nffffffffffffffff\r\nB"[..],
+            format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n{max}\r\nB"),
             // usize::MAX - 1 keeps `size + 2` on the wrap boundary too.
-            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\nfffffffffffffffe\r\nB"[..],
-        ] {
-            match doh_response(raw).await {
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n{max_minus_1}\r\nB"
+            ),
+        ];
+        for raw in cases {
+            match doh_response(raw.as_bytes()).await {
                 Err(ClientError::Protocol("doh: response exceeds maximum size")) => {}
                 other => panic!("expected oversized-chunk rejection, got {other:?}"),
             }
