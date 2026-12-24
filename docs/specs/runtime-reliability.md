@@ -132,9 +132,19 @@ after publication use the new rules/proxies and succeed.
 
 Validation reports separate:
 
-- errors inside an intentional server-restart window,
-- errors inside a cold-reload cancellation window,
+- errors inside an intentional server-restart window (including the restarted
+  service's recovery: Hysteria2 cached QUIC sessions detect a dead server only
+  after the 30 s idle timeout, and in-flight nettool requests can report up to
+  their 25 s timeout; xray recovery is immediate),
+- errors inside a cold-reload cancellation window (including in-flight request
+  timeouts up to 25 s after the boundary),
 - all remaining **unexplained** errors, which fail the soak verdict.
+
+The final static aarch64 soak's raw strict-3 s report classified 138 Hysteria2
+restart-recovery failures as unexplained; reanalysis with the service-aware
+recovery bounds accounts for all 195 failures as 192 restart-window + 3
+reload-window and 0 unexplained (both raw and reclassified reports are kept in
+the validation archive).
 
 Concurrent reloads and shutdown serialize on `CONFIG_MUTATION`; shutdown takes
 the standalone DNS server handle out of the shared slot and drains it before

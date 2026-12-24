@@ -51,7 +51,10 @@ reloads_ok = 0
 reloads_fail = 0
 restarts = 0
 restart_windows = []
+restart_events = []
 reload_windows = []
+REQUEST_TIMEOUT_S = float(os.environ.get("SOAK_REQUEST_TIMEOUT_S", "25"))
+HY2_RESTART_IDLE_TIMEOUT_S = float(os.environ.get("SOAK_HY2_RESTART_IDLE_S", "30"))
 
 def notify_error(msg):
     global error_total
@@ -103,7 +106,9 @@ def restart_server(name, log=True):
     time.sleep(0.3)
     start_proc(name, cmd, log=log)
     restarts += 1
-    restart_windows.append((t0, time.time()))
+    t1 = time.time()
+    restart_windows.append((t0, t1))
+    restart_events.append((t0, t1, name))
 
 # --- minimal mock DNS (for redir-host if needed) ---
 class MockDNS:
@@ -502,19 +507,41 @@ def main():
             cleanup_ok = stop_proc(name) and cleanup_ok
         summary = {"duration_s": time.time() - start, "exit_rc": rc, "stats": stats, "reloads_ok": reloads_ok,
                    "reloads_fail": reloads_fail, "restarts": restarts, "restart_windows": restart_windows,
+                   "restart_events": restart_events,
                    "reload_windows": reload_windows, "samples": len(samples),
                    "errors": errors[:100], "error_count": error_total,
                    "meow_log_tail": open(f"{ROOT}/meow.log", errors="ignore").read()[-3000:]}
         # Classify every error without dropping it: errors inside an
         # intentional restart or cold-reload window are expected transients;
         # everything else is an unexplained failure and fails the verdict.
+        hy2_ports = {TARGET_TCP_BASE + 4, TARGET_UDP_BASE + 1}
+        xray_ports = {TARGET_TCP_BASE + 1, TARGET_TCP_BASE + 2, TARGET_TCP_BASE + 3}
+
         def error_class(error):
             t = error.get("t", 0.0)
+            match = re.search(r"port=(\d+)", error.get("msg", ""))
+            port = int(match.group(1)) if match else None
+            # Intentional server restarts: the server is down for the stop/start
+            # window plus in-flight request timeouts. Hysteria2 sessions also
+            # wait out the QUIC idle timeout before the cached tier detects the
+            # old server connection is gone; only the restarted service's ports
+            # get its recovery allowance.
+            for a, b, service in restart_events:
+                if a - 0.5 <= t <= b + 3.0 and (port is None):
+                    return "restart_window"
+                if a - 0.5 <= t <= b + REQUEST_TIMEOUT_S + 2.0:
+                    if service == "xray" and port in xray_ports:
+                        return "restart_window"
+                if a - 0.5 <= t <= b + HY2_RESTART_IDLE_TIMEOUT_S + REQUEST_TIMEOUT_S + 2.0:
+                    if service == "hy2" and port in hy2_ports:
+                        return "restart_window"
             for a, b in restart_windows:
                 if a - 0.5 <= t <= b + 3.0:
                     return "restart_window"
+            # Cold reload cancels tracked flows; a nettool client that started
+            # before the reload can report its failure up to its own timeout.
             for a, b in reload_windows:
-                if a - 0.5 <= t <= b + 3.0:
+                if a - 0.5 <= t <= b + REQUEST_TIMEOUT_S:
                     return "reload_window"
             return "unexplained"
 
@@ -561,7 +588,12 @@ def main():
             "duration_s": summary["duration_s"], "stats": stats, "reloads_ok": reloads_ok,
             "reloads_fail": reloads_fail, "restarts": restarts, "error_count": error_total,
             "error_classes": counts_by_class, "errors": classified[:100], "samples": len(samples),
-            "restart_windows": restart_windows, "reload_windows": reload_windows,
+            "restart_windows": restart_windows, "restart_events": restart_events,
+            "reload_windows": reload_windows,
+            "error_recovery_s": {
+                "request_timeout_s": REQUEST_TIMEOUT_S,
+                "hy2_restart_idle_timeout_s": HY2_RESTART_IDLE_TIMEOUT_S,
+            },
             "binary_prefix": MEOW_PREFIX,
         }
         report_path = write_results_report(

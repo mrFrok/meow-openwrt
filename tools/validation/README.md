@@ -56,11 +56,14 @@ For per-harness options see the docstring at the top of each script.
 - **`ci_smoke.py`** — fast CI gate; compiles all harness scripts, checks path
   parameterisation and report statuses (including rejecting unknown statuses),
   and verifies every listed P0/P1 regression test is present and not ignored.
-- **`soak_test.py`** — native local soak: TCP/UDP churn,
+- **`soak_test.py`** — native/static local soak: TCP/UDP churn,
   DNS Fake-IP, VLESS gRPC, XHTTP stream-up + packet-up, Hysteria2, periodic
   cold config reloads and intentional server restarts, RSS/PSS/FD/socket
-  sampling, graceful SIGTERM. Reports restart-window, reload-window and
-  unexplained error counts separately.
+  sampling, graceful SIGTERM. Reports immediate restart-window, service-aware
+  restart recovery (Hysteria2 QUIC idle timeout + request timeout), reload
+  window (in-flight timeout) and unexplained error counts separately.
+  `MEOW_BINARY_PREFIX` runs a foreign-arch static release binary through
+  `qemu-*` while SHA-256 metadata binds the real binary.
 - **`qemu_user_matrix.py`** — QEMU user-mode functional matrix over static
   release binaries (`arch` × `profile`), with local mock DNS and target servers.
   No external internet.
