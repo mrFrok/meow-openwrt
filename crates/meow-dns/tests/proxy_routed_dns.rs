@@ -1,4 +1,5 @@
 //! Integration test for DNS-via-proxy (issue #67 phase 2, ADR-0012).
+#![cfg(target_endian = "little")] // TLS stubs use the BoringSSL-only test dev-dependency
 //!
 //! Sets up tiny in-process upstreams — a plain RFC-7766 TCP DNS stub, a
 //! DoT stub (boring `SslAcceptor` + `rcgen` chain) and a DoH stub —

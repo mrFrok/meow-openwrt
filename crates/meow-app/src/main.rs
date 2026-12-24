@@ -1382,6 +1382,7 @@ async fn run(
             .bind()
             .await
             .map_err(|e| anyhow::anyhow!("dns.listen {listen_addr}: {e}"))?;
+        let shutdown = bound.shutdown_handle();
         let socket = bound.socket_weak();
         let task = tokio::spawn(async move {
             if let Err(e) = bound.run().await {
@@ -1393,6 +1394,7 @@ async fn run(
             task,
             resolver_slot: slot,
             socket: Some(socket),
+            shutdown: Some(shutdown),
         });
     }
 
@@ -2336,10 +2338,40 @@ async fn run(
     let by = shutdown.wait().await?;
     info!("Shutting down ({by})...");
     ntp_supervisor.shutdown().await;
-    // Persist pending debounced fake-IP mappings before returning: the global
-    // host-resolver hook holds an Arc at this resolver, so the FileStore's
-    // Drop flush would not run before process exit.
-    tunnel.resolver().persist_fake_ip();
+    // Serialize with config reloads, stop accepting DNS queries, and drain
+    // active query tasks before freezing fake-IP persistence. Otherwise a
+    // query completing after the snapshot could mutate the FileStore and be
+    // lost when the runtime drops, or race the final persist's rename.
+    let _mutation = meow_api::routes::CONFIG_MUTATION.lock().await;
+    {
+        let old_dns = dns_server_handle.write().take();
+        if let Some(mut handle) = old_dns {
+            if let Some(stop) = &handle.shutdown {
+                stop.stop();
+            } else {
+                handle.task.abort();
+            }
+            const DNS_SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+            if tokio::time::timeout(DNS_SHUTDOWN_WAIT, &mut handle.task)
+                .await
+                .is_err()
+            {
+                warn!(
+                    "DNS server did not finish graceful stop within {}s; aborting",
+                    DNS_SHUTDOWN_WAIT.as_secs()
+                );
+                handle.task.abort();
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), &mut handle.task).await;
+            }
+        }
+    }
+    // Global host-resolver hook holds an Arc to this resolver, so FileStore
+    // Drop would not run before process exit. Freeze + persist explicitly
+    // and surface write failures.
+    if let Err(e) = tunnel.resolver().shutdown_fake_ip() {
+        error!("fakeip: final shutdown persist failed: {e}");
+    }
     meow_common::clear_host_resolver();
     meow_common::logbook::engine_stopped(meow_common::logbook::Stop::Requested(by));
     meow_common::traffic_ledger::uninstall();

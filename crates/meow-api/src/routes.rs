@@ -251,6 +251,9 @@ pub struct DnsServerHandle {
     /// strong ref briefly past the task's join. `None` for handles whose
     /// socket never passed through [`meow_dns::BoundDnsServer`].
     pub socket: Option<std::sync::Weak<tokio::net::UdpSocket>>,
+    /// Graceful-stop handle for the serve loop. `None` for test/hand-made
+    /// handles; process shutdown then falls back to aborting the task.
+    pub shutdown: Option<meow_dns::DnsServerShutdown>,
 }
 
 /// A listener [`install_dns_publish`] retired: its task was aborted but
@@ -3411,6 +3414,7 @@ pub fn install_dns_publish(
             }
         }
         DnsListenPlan::Bound(bound, slot) => {
+            let shutdown = bound.shutdown_handle();
             let socket = bound.socket_weak();
             let task = tokio::spawn(async move {
                 if let Err(e) = bound.run().await {
@@ -3422,6 +3426,7 @@ pub fn install_dns_publish(
                 task,
                 resolver_slot: slot,
                 socket: Some(socket),
+                shutdown: Some(shutdown),
             });
             if let Some(old) = old {
                 retire_dns_listener(old);

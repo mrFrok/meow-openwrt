@@ -3222,6 +3222,31 @@ impl Resolver {
         }
     }
 
+    /// Freeze fake-IP mutations and persist the final snapshots. Called after
+    /// DNS intake has stopped and in-flight queries have drained; any error is
+    /// returned so shutdown can report it rather than treating it as success.
+    pub fn shutdown_fake_ip(&self) -> std::io::Result<()> {
+        let mut first_error = None;
+        for pool in [self.fakeip_v4.as_ref(), self.fakeip_v6.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Err(e) = pool.shutdown() {
+                if let Some(existing) = &first_error {
+                    tracing::warn!(
+                        "fakeip: shutdown persist failed: {existing}; additionally: {e}"
+                    );
+                } else {
+                    first_error = Some(e);
+                }
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     /// Fake-IP A/AAAA response TTL (used by the UDP DNS server).
     pub fn fake_ip_ttl(&self) -> Duration {
         self.fakeip_ttl
