@@ -47,6 +47,12 @@ pub struct VlessConn {
     /// Exact coalesced bytes handed to `inner` when the deferred write parked.
     /// `poll_shutdown` retries these even when `inner` does not stash writes.
     pub(crate) pending_coalesced: Option<Bytes>,
+    /// A header-only write (started by `poll_read`/`poll_flush` before any
+    /// payload arrived) parked in `inner`. Stashing transports (gRPC/H2)
+    /// require the exact same buffer on retry, so a later payload write must
+    /// retry this header-only buffer first instead of coalescing and replacing
+    /// it with a different `header + payload` buffer.
+    pub(crate) header_only_pending: bool,
 }
 
 impl VlessConn {
@@ -77,6 +83,7 @@ impl VlessConn {
             header_write_pending: false,
             header_waiters: SmallVec::new(),
             pending_coalesced: None,
+            header_only_pending: false,
         })
     }
 
@@ -106,6 +113,7 @@ impl VlessConn {
             header_write_pending: false,
             header_waiters: SmallVec::new(),
             pending_coalesced: None,
+            header_only_pending: false,
         })
     }
 
@@ -138,6 +146,7 @@ impl VlessConn {
             header_write_pending: false,
             header_waiters: SmallVec::new(),
             pending_coalesced: None,
+            header_only_pending: false,
         })
     }
 
@@ -163,6 +172,7 @@ impl VlessConn {
             header_write_pending: false,
             header_waiters: SmallVec::new(),
             pending_coalesced: None,
+            header_only_pending: false,
         })
     }
 
@@ -179,6 +189,7 @@ impl VlessConn {
         match parked {
             Some(bytes) => {
                 self.header_write_pending = true;
+                self.header_only_pending = false;
                 self.pending_coalesced = Some(bytes);
             }
             None => self.clear_deferred_write_pending(),
@@ -187,8 +198,10 @@ impl VlessConn {
 
     fn clear_deferred_write_pending(&mut self) {
         self.pending_coalesced = None;
-        if self.header_write_pending {
-            self.header_write_pending = false;
+        let was_pending = self.header_write_pending || self.header_only_pending;
+        self.header_write_pending = false;
+        self.header_only_pending = false;
+        if was_pending {
             for waker in self.header_waiters.drain(..) {
                 waker.wake();
             }
@@ -208,6 +221,46 @@ impl VlessConn {
                 return Pin::new(&mut *self.inner).poll_write(cx, buf);
             };
             let header_len = header.len();
+            if self.header_only_pending {
+                // The bare header is already parked in `inner` (gRPC/H2
+                // stashing transports require the exact same buffer on
+                // retry). Finish it verbatim before touching the payload:
+                // coalescing header+payload here would replace the stashed
+                // buffer and abort the stream on the first concurrent
+                // payload write after a read/flush started the header.
+                match Pin::new(&mut *self.inner).poll_write(cx, &header) {
+                    Poll::Pending => {
+                        self.header_pending = Some(header);
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Err(error)) => {
+                        self.clear_deferred_write_pending();
+                        self.header_pending = Some(header);
+                        return Poll::Ready(Err(error));
+                    }
+                    Poll::Ready(Ok(0)) => {
+                        self.clear_deferred_write_pending();
+                        self.header_pending = Some(header);
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "vless: failed to write deferred request header",
+                        )));
+                    }
+                    Poll::Ready(Ok(written)) if written < header_len => {
+                        self.clear_deferred_write_pending();
+                        self.header_pending = Some(header.slice(written..));
+                        continue;
+                    }
+                    Poll::Ready(Ok(_)) => {
+                        self.clear_deferred_write_pending();
+                        self.header_needs_flush = true;
+                        if buf.is_empty() {
+                            return Poll::Ready(Ok(0));
+                        }
+                        continue;
+                    }
+                }
+            }
             let (write_poll, parked) = if buf.is_empty() {
                 (Pin::new(&mut *self.inner).poll_write(cx, &header), None)
             } else if self.inner.is_write_vectored() {
@@ -249,10 +302,18 @@ impl VlessConn {
             };
             match write_poll {
                 Poll::Pending => {
-                    // A non-empty payload means `inner` saw the coalesced
-                    // header+payload buffer and may require it back verbatim;
-                    // keep readers from flushing the header on its own.
-                    self.set_deferred_write_pending(parked);
+                    if buf.is_empty() {
+                        // Bare header parked in `inner`; mark it separately
+                        // so the next payload write retries this exact buffer
+                        // first instead of coalescing into a changed one.
+                        self.header_only_pending = true;
+                    } else {
+                        // A non-empty payload means `inner` saw the coalesced
+                        // header+payload buffer and may require it back
+                        // verbatim; keep readers from flushing the header on
+                        // its own.
+                        self.set_deferred_write_pending(parked);
+                    }
                     self.header_pending = Some(header);
                     return Poll::Pending;
                 }
@@ -305,6 +366,37 @@ impl VlessConn {
                 return Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs);
             };
             let header_len = header.len();
+            if self.header_only_pending {
+                match Pin::new(&mut *self.inner).poll_write(cx, &header) {
+                    Poll::Pending => {
+                        self.header_pending = Some(header);
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Err(error)) => {
+                        self.clear_deferred_write_pending();
+                        self.header_pending = Some(header);
+                        return Poll::Ready(Err(error));
+                    }
+                    Poll::Ready(Ok(0)) => {
+                        self.clear_deferred_write_pending();
+                        self.header_pending = Some(header);
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "vless: failed to write deferred request header",
+                        )));
+                    }
+                    Poll::Ready(Ok(written)) if written < header_len => {
+                        self.clear_deferred_write_pending();
+                        self.header_pending = Some(header.slice(written..));
+                        continue;
+                    }
+                    Poll::Ready(Ok(_)) => {
+                        self.clear_deferred_write_pending();
+                        self.header_needs_flush = true;
+                        continue;
+                    }
+                }
+            }
             let mut slices = [io::IoSlice::new(&[]); 8];
             slices[0] = io::IoSlice::new(&header);
             let mut count = 1;
@@ -337,7 +429,11 @@ impl VlessConn {
             };
             match write_poll {
                 Poll::Pending => {
-                    self.set_deferred_write_pending(parked);
+                    if count == 1 {
+                        self.header_only_pending = true;
+                    } else {
+                        self.set_deferred_write_pending(parked);
+                    }
                     self.header_pending = Some(header);
                     return Poll::Pending;
                 }
@@ -379,8 +475,16 @@ impl VlessConn {
             return Poll::Pending;
         }
         while self.header_pending.is_some() {
-            let written = ready!(self.poll_write_deferred(cx, &[]))?;
-            debug_assert_eq!(written, 0);
+            match self.poll_write_deferred(cx, &[]) {
+                Poll::Pending => {
+                    if self.header_only_pending {
+                        self.park_header_waiter(cx);
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(written)) => debug_assert_eq!(written, 0),
+            }
         }
         if self.header_needs_flush {
             ready!(Pin::new(&mut *self.inner).poll_flush(cx))?;
@@ -2437,6 +2541,78 @@ mod tests {
             std::task::Poll::Ready(Ok(()))
         ));
         assert!(state.lock().unwrap().flush_calls >= 1);
+    }
+
+    #[tokio::test]
+    async fn deferred_header_only_pending_is_not_replaced_by_coalesced_payload() {
+        let state = Arc::new(Mutex::new(StashState::default()));
+        let mut conn = deferred_conn(Arc::clone(&state), false).await;
+        let header = expected_header_and_payload(b"");
+        let payload = b"first-payload";
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Server-first read flushes the bare request header before any payload.
+        // The stashing inner parks that exact 26-byte header write.
+        let mut read_buf = [0u8; 4];
+        let mut rb = ReadBuf::new(&mut read_buf);
+        assert!(matches!(
+            Pin::new(&mut conn).poll_read(&mut cx, &mut rb),
+            std::task::Poll::Pending
+        ));
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.stashed.as_deref(), Some(header.as_slice()));
+            assert!(s.wire.is_empty());
+        }
+
+        // Payload arrives while the bare header is still parked in inner.
+        // Coalescing header+payload here would hand inner a changed buffer
+        // (GunStream/H2Stream reject that, resetting the tunnel). The parked
+        // header-only write must be retried verbatim, then the payload is
+        // written separately.
+        assert!(matches!(
+            Pin::new(&mut conn).poll_write(&mut cx, payload),
+            std::task::Poll::Pending
+        ));
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(
+                s.wire.as_slice(),
+                header.as_slice(),
+                "header-only parked write must complete before payload"
+            );
+            assert_eq!(
+                s.stashed.as_deref(),
+                Some(payload.as_slice()),
+                "payload must not replace the stashed header buffer"
+            );
+        }
+
+        assert!(matches!(
+            Pin::new(&mut conn).poll_write(&mut cx, payload),
+            std::task::Poll::Ready(Ok(n)) if n == payload.len()
+        ));
+        {
+            let s = state.lock().unwrap();
+            let mut expected = header.clone();
+            expected.extend_from_slice(payload);
+            assert_eq!(s.wire, expected);
+            assert!(s.stashed.is_none());
+        }
+
+        state
+            .lock()
+            .unwrap()
+            .response
+            .extend([0x00, 0x00, b'o', b'k']);
+        let mut out = [0u8; 4];
+        let mut rb = ReadBuf::new(&mut out);
+        assert!(matches!(
+            Pin::new(&mut conn).poll_read(&mut cx, &mut rb),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb.filled(), b"ok");
     }
 
     // ─────────────────────────────────────────────────────────────────────────────

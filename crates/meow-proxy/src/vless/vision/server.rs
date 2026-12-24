@@ -1627,6 +1627,7 @@ mod tests {
             header_write_pending: false,
             header_waiters: smallvec::SmallVec::new(),
             pending_coalesced: None,
+            header_only_pending: false,
         };
         let mut client = VisionConn::new(vless, UUID);
         let mut server = VisionServerConn::new(Box::new(server_inner), UUID, VisionServerMode::Tcp);
@@ -1659,6 +1660,7 @@ mod tests {
             header_write_pending: false,
             header_waiters: smallvec::SmallVec::new(),
             pending_coalesced: None,
+            header_only_pending: false,
         };
         let mut client = VisionConn::new(vless, UUID);
         let mut server = VisionServerConn::new(Box::new(server_inner), UUID, VisionServerMode::Tcp);
@@ -1698,6 +1700,7 @@ mod tests {
             header_write_pending: false,
             header_waiters: smallvec::SmallVec::new(),
             pending_coalesced: None,
+            header_only_pending: false,
         };
         let mut client = VisionConn::new(vless, UUID);
         let counters = Arc::new(VisionRawSwitchCounters::default());
