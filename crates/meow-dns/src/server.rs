@@ -5074,7 +5074,7 @@ mod tests {
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
-            let n = dropped.load(std::sync::atomic::Ordering::Relaxed);
+            let n = u64::from(dropped.load(std::sync::atomic::Ordering::Relaxed));
             if n == u64::from(OVER) {
                 break;
             }
