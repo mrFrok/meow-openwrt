@@ -2597,7 +2597,7 @@ mod tests {
         ));
         {
             let s = state.lock().unwrap();
-            let mut expected = header.clone();
+            let mut expected = header;
             expected.extend_from_slice(payload);
             assert_eq!(s.wire, expected);
             assert!(s.stashed.is_none());

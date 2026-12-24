@@ -1604,8 +1604,8 @@ mod tests {
         let tmp = tempdir();
         let path = tmp.join("fakeip-v4.json");
         let net = IpNet::from_str("198.18.0.0/16").unwrap();
-        let store = Arc::new(FileStore::open(&path).unwrap());
-        let pool = Pool::new(net, store.clone()).unwrap();
+        let store: Arc<dyn Store> = Arc::new(FileStore::open(&path).unwrap());
+        let pool = Pool::new(net, Arc::clone(&store)).unwrap();
         let ip = pool.lookup("shutdown.test");
         assert!(
             !path.exists(),
