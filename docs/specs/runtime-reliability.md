@@ -143,29 +143,42 @@ The packet-up transport had one leaked socket per completed test. Packet-up
 has separate upload POST requests and one long-lived download GET; after the
 inbound client closes, the upload pipe closes (half-close) while the download
 GET has no end-of-stream marker in the protocol. The relay's documented
-`RELAY_HALF_CLOSE_LINGER` (30 s) therefore keeps the relay future and both
-64 KiB upgraded relay scratch buffers alive for 30 s. At the soak churn rate
-(~35 packet-up connections/s in isolation, ~1/5 of mixed churn) this pins
-approximately `rate × 30 s` connections; the 1251 sockets × ~139 KiB mirrors
-the measured RSS. This is explicit per-connection memory, not a Rust heap
-leak and not primarily glibc fragmentation. The 30 s linger is intentional
-for TCP half-close; shortening it or changing packet-up close semantics needs
-an external-peer reference check first, so the policy is left unchanged.
+`RELAY_HALF_CLOSE_LINGER` (30 s) therefore keeps the relay future alive for
+30 s; directions that relayed at least 32 KiB have upgraded to owned 64 KiB
+scratch buffers (a direction's shorter traffic stays on its 4 KiB borrowed
+buffer), so a lingering connection pins up to two 64 KiB buffers plus its
+future/connection overhead. At the soak churn rate (~35 packet-up
+connections/s in isolation, ~1/5 of mixed churn) this pins approximately
+`rate × 30 s` connections; the 1251 open sockets at 174 MiB RSS are consistent
+with per-connection buffers plus the ~20 MiB base process RSS (an average
+upper bound near 120–140 KiB per socket rather than a uniform 139 KiB; some
+short transfers never upgrade). This is explicit per-connection memory, not a
+Rust heap leak and not primarily glibc fragmentation. The 30 s linger is
+intentional for TCP half-close; shortening it or changing packet-up close
+semantics needs an external-peer reference check first, so the policy is left
+unchanged.
 
 The same packet-up-only run against the static `meow-full-aarch64` release
 binary under `qemu-aarch64` (25 s) reached 168.1 MiB host `/proc/<pid>/status`
 RSS with 1150 open sockets; host qemu RSS includes emulator overhead, but the
 per-connection growth matches the native result, confirming the cause is the
 static release's explicit connection buffers rather than glibc-specific
-behaviour.
+behaviour. The packet-up close semantics/linger risk remains unchanged on
+64–128 MB routers because the static RAM matrix does not exercise packet-up.
 
 Allocator effect is secondary: a 120 s mixed run rose to 133 MiB with the
 default glibc arenas and to 100 MiB with `MALLOC_ARENA_MAX=2`, while the
 packet-up workload's explicit buffers dominate whenever packet-up is active.
 The static OpenWrt RAM matrix (direct TCP/UDP/DNS, no packet-up) measured
 6.8–15.1 MiB RSS across 12 runs with zero OOM and successful FileStore
-shutdown persistence. Therefore `mimalloc` remains opt-in (as recorded in
-`openwrt-fork/PLAN.md` and `BENCHMARKS.md`: musl mallocng idles at ~5–7 MiB
-vs mimalloc's much larger idle footprint); changing allocator policy is not
-justified by the measured RSS cause and should only be attempted as a
-separate commit with equivalent-build measurements.
+shutdown persistence. Therefore `mimalloc` remains opt-in: the fork's earlier
+measurements are platform-specific (`openwrt-fork/PLAN.md` reports musl
+mallocng idle ~5.2–5.5 MiB with startup peak ~7 MiB vs mimalloc 34–50 MiB,
+or 9.7 MiB with tuning; `openwrt-fork/BENCHMARKS.md` reports a qemu-aarch64
+`RssAnon` check of 46 052 KiB vs musl 27 364 KiB, +18.3 MiB, and 39 556 KiB
+with `low_memory`, +11.9 MiB). Both support keeping `mimalloc` opt-in, and
+changing allocator policy is not justified by the measured RSS cause; it
+should only be attempted as a separate commit with equivalent-build
+measurements. Note the default non-mimalloc build has no memory reclaimer
+(`malloc_trim` is gated on `alloc-mimalloc`), which is why the secondary
+glibc-arena retention above has no mitigation there.
