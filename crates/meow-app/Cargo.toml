@@ -33,9 +33,10 @@ logbook = ["meow-common/logbook"]
 traffic-ledger = ["meow-common/traffic-ledger"]
 # Heap profiling via dhat crate — swaps global allocator; never enable in production.
 dhat-heap = ["dhat"]
-# mimalloc global allocator — opt-in on every target. meow-openwrt: upstream
-# forces it on musl/gnu Linux; here it stays a choice (a memory/CPU trade-off
-# measured in openwrt-fork/PLAN.md: 34-50 MB idle RSS vs musl's ~5 MB).
+# mimalloc global allocator — opt-in (Linux/Android dependency target-gated
+# below). meow-openwrt: upstream forces it on musl/gnu Linux; here it stays a
+# choice (a memory/CPU trade-off measured in openwrt-fork/PLAN.md: 34-50 MB
+# idle RSS vs musl's ~5 MB). Enabling this feature on other targets is a no-op.
 # Mutually exclusive with dhat-heap by cfg in main.rs.
 alloc-mimalloc = ["dep:mimalloc"]
 # The fork's earlier name for the same feature (ci/build.sh EXTRA_FEATURES).

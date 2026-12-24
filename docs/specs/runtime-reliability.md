@@ -16,18 +16,27 @@ invariants across `Poll::Pending`, cancellation and half-close:
   exact stashed buffer (gRPC `GunStream`, H2 `H2Stream` reject changed
   buffers).
 - A parked **header + payload** write (`header_write_pending`,
-  `pending_coalesced`) is replayed with the exact coalesced bytes. A same-buffer
-  retry receives credit only for the payload bytes accepted; a different
-  buffer after cancellation replays the parked bytes once and then writes the
-  new payload instead of tripping the stashing transport's `InvalidInput`.
-- Concurrent read/flush tasks never emit the bare header over a parked
-  header+payload write; they park and are woken through a shared proxy waker
-  (`HeaderWaiters`) so a secondary poll cannot overwrite the original writer's
-  waker. No task is stranded.
+  `pending_coalesced`, `pending_payload`) is replayed with the exact coalesced
+  bytes. Partial `Ready(Ok(n))` writes slice the remaining tail instead of
+  dropping it; an error/`WriteZero` preserves the tail for a retry. A
+  same-buffer retry receives credit for all payload bytes already accepted
+  (including bytes a concurrent read/flush delivered); a different buffer after
+  cancellation replays the parked frame to completion before writing the new
+  payload, instead of tripping the stashing transport's `InvalidInput`.
+- Concurrent read/flush/shutdown tasks drive a parked header+payload write
+  through the shared proxy waker (`HeaderWaiters`) instead of spinning or
+  waiting for a cancelled writer. A payload delivered by a non-writer is
+  recorded in `consumed_payload`, so a late same-buffer writer retry returns
+  the correct count without sending duplicate bytes. Every `inner.poll_flush` /
+  `inner.poll_write` / final `poll_shutdown` in the deferred path uses the
+  shared proxy waker, preventing one task's waker from overwriting another's.
 - `poll_shutdown` replays all parked bytes to completion even on non-stashing
-  inner streams (plain TCP/WS), including partial writes, before flush and
-  socket shutdown. A second shutdown is a no-op once the pending data is
-  drained.
+  inner streams (plain TCP/WS), including partial writes and transient write
+  errors, before flush and socket shutdown. A second shutdown is a no-op once
+  the pending data is drained.
+- `poll_write_vectored` routes through the deferred state machine whenever a
+  header or parked write is pending (including after partial shutdown drain),
+  preserving tail ordering before new vectored data.
 - `poll_read` with a zero-capacity `ReadBuf` returns `Ready(Ok(()))` without
   touching the deferred header or response bytes.
 - Response-header consumption stays cancel-safe (position/addon progress
@@ -35,7 +44,10 @@ invariants across `Poll::Pending`, cancellation and half-close:
   `response_pos = 2` so subsequent polls report the same error.
 
 Deterministic tests live in `crates/meow-proxy/src/vless/conn.rs`
-(`deferred_pending_write_*`, `deferred_header_only_*`,
+(`deferred_pending_write_*`, `cancelled_pending_write_*`,
+`partial_parked_write_then_different_buffer_*`,
+`shutdown_error_preserves_parked_tail_*`,
+`vectored_write_after_partial_shutdown_*`, `deferred_header_only_*`,
 `deferred_pending_shutdown_*`, `deferred_pending_write_after_cancel_*`,
 `zero_capacity_read_*`, `fast_path_version_mismatch_*`).
 
@@ -50,16 +62,27 @@ mutations (`meow_api::routes::CONFIG_MUTATION`):
    and TCP clients are tracked in `JoinSet`s and drained up to a bounded
    deadline; remaining async work is aborted before shutdown returns. UDP and
    TCP sockets are released when the server task completes.
-3. Freeze persistence: `Resolver::shutdown_fake_ip` takes each `FileStore`'s
-   lifecycle write lock (`closed = true`), rejecting all later
-   `put`/`del_by_ip`/`flush`/`put_state` mutations. In-flight mutations finish
-   before the lock is acquired.
+3. Freeze persistence: `Resolver::shutdown_fake_ip` takes each `Pool` mutex
+   and each `FileStore` lifecycle write lock (`closed = true`). The pool freeze
+   is atomic with allocation (`del_by_ip`/`put`/`put_state` can no longer be
+   split by shutdown); existing mappings remain readable, while a lookup for an
+   unmapped host returns `None`/NODATA instead of creating an unpersisted
+   mapping. In-flight mutations finish before the lock is acquired.
 4. Persist the final snapshot: the background debounce task is aborted and any
    in-flight persist is awaited through `persist_lock`; dirty state is
    serialized and written to a unique sibling temp file, `fsync`ed, atomically
    renamed over the target, then the parent directory is `fsync`ed.
 5. Release resources: `Drop` is idempotent, retries a previously failed final
    persist, and always drops the debounce task handle.
+
+Single-writer ownership: every `fakeip-{v4,v6}.json` path has one active
+`FileStore` generation. Candidate configs open stores unclaimed; the path is
+claimed when the resolver generation is installed (`run()` startup or
+`install_resolver_everywhere`) or on first mutation. On a reload that changes
+the fake-IP range/store path, the incoming generation claims its path before
+the old generation is retired (`retire_replaced_fake_ip`); the old store's
+debounce task/`Drop` cannot overwrite the new snapshot. A rejected candidate
+never claims ownership from the live generation.
 
 Error handling:
 
@@ -74,8 +97,10 @@ Error handling:
 - Corrupt snapshots warn and start from an empty state; a read-only open does
   not overwrite the corrupt file. A later mutation atomically replaces it.
 
-Tests: `crates/meow-dns/src/fakeip.rs` shutdown/freeze/failure/corrupt/race
-tests and `crates/meow-dns/src/server_admission_tests.rs`
+Tests: `crates/meow-dns/src/fakeip.rs` shutdown/freeze/failure/corrupt/race/
+ownership tests, `crates/meow-config/src/dns_parser.rs`
+`fakeip_reload_range_change_old_generation_cannot_overwrite_new_snapshot`, and
+`crates/meow-dns/src/server_admission_tests.rs`
 `graceful_stop_releases_sockets_and_drains_idle_tcp_clients`.
 
 ## Hysteria2 UDP_GRO review (commit `4230c9a6`)
@@ -113,8 +138,10 @@ Validation reports separate:
 
 Concurrent reloads and shutdown serialize on `CONFIG_MUTATION`; shutdown takes
 the standalone DNS server handle out of the shared slot and drains it before
-freezing fake-IP persistence. Invalid configs return 400 without cancelling
-the active routing; reloading the unchanged config is idempotent.
+freezing fake-IP persistence, and keeps the mutation guard through Tokio
+runtime teardown so a queued reload/save cannot resume after the final persist.
+Invalid configs return 400 without cancelling the active routing; reloading
+the unchanged config is idempotent.
 
 ## RSS investigation: XHTTP packet-up half-close linger vs allocator
 
@@ -181,4 +208,8 @@ changing allocator policy is not justified by the measured RSS cause; it
 should only be attempted as a separate commit with equivalent-build
 measurements. Note the default non-mimalloc build has no memory reclaimer
 (`malloc_trim` is gated on `alloc-mimalloc`), which is why the secondary
-glibc-arena retention above has no mitigation there.
+glibc-arena retention above has no mitigation there. On Linux,
+`PR_SET_THP_DISABLE` is applied by default for every non-dhat build (even
+without `alloc-mimalloc`) unless `MIMALLOC_ALLOW_THP=1` is set; OpenWrt
+profiles do not enable `alloc-mimalloc`, so tiny/lightweight/full/full-be all
+use musl mallocng with THP disabled by default.
