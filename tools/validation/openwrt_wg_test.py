@@ -4,15 +4,15 @@ import os, sys, time, base64, socket, subprocess, threading, json, http.server, 
 from pathlib import Path
 from validation_common import (
     WORK_ROOT, SHARE_DIR, RELEASE_DIST, HTTP_PORT, VERSION, PASS, FAIL, BLOCKED,
-    tool, write_results_report, cli_report_path,
+    tool, write_results_report, cli_report_path, ensure_dirs, publish_share,
 )
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qvm import VM
+from qvm import VM, PrerequisiteError, validate_prerequisites
 
 RES = []
-WG = os.environ.get("MEOW_WG_GO", tool("wireguard-go"))
+WG = os.path.expanduser(os.environ.get("MEOW_WG_GO", tool("wireguard-go")))
 SHARE = str(SHARE_DIR)
-PKG_DIR = Path(os.environ.get("MEOW_PKG_DIR", str(RELEASE_DIST)))
+PKG_DIR = Path(os.environ.get("MEOW_PKG_DIR", str(RELEASE_DIST))).expanduser()
 PKG_VERSION = os.environ.get("MEOW_PKG_VERSION", VERSION)
 GUEST_HTTP = f"http://10.0.2.2:{HTTP_PORT}"
 NET = tool("nettool-linux-amd64")
@@ -43,23 +43,26 @@ def uapi_get(sock_path):
 
 def main():
     work = os.path.join(str(WORK_ROOT), "wgtest")
+    ensure_dirs()
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work, exist_ok=True)
     pkg = f"meow-full_{PKG_VERSION}-1_aarch64_generic.ipk"
     kmods = "kmods-24.10.5-armsr-armv8.tar.gz"
-    kmods_dir = Path(os.environ.get("MEOW_KMODS_DIR", str(PKG_DIR)))
+    kmods_dir = Path(os.environ.get("MEOW_KMODS_DIR", str(PKG_DIR))).expanduser()
     SHARE_DIR.mkdir(parents=True, exist_ok=True)
-    missing = []
-    for name, src in (("wireguard-go", Path(WG)), ("nettool", Path(NET)),
-                      ("nettool-guest", Path(NET_G)), ("package", PKG_DIR / pkg),
-                      ("kmods", kmods_dir / kmods)):
-        if not src.is_file():
+    missing = list(validate_prerequisites("aarch64", "24.10.5"))
+    for name, src, need_exec in (
+        ("wireguard-go", Path(WG), True),
+        ("nettool", Path(NET), True),
+        ("nettool-guest", Path(NET_G), False),
+        ("package", PKG_DIR / pkg, False),
+        ("kmods", kmods_dir / kmods, False),
+    ):
+        if not src.is_file() or (need_exec and not os.access(src, os.X_OK)):
             missing.append(f"{name}: {src}")
             continue
         if src.name in (pkg, kmods) or name == "nettool-guest":
-            dst = SHARE_DIR / src.name
-            if os.path.lexists(dst): os.remove(dst)
-            dst.symlink_to(src.resolve())
+            publish_share(src)
     if missing:
         write_results_report(cli_report_path("openwrt-wg"), "openwrt-wg",
                              [{"name": "prerequisite: binaries/packages", "status": BLOCKED, "detail": "; ".join(missing)}],
@@ -83,7 +86,25 @@ def main():
         time.sleep(0.1)
     rec("wireguard_go_socket", os.path.exists(sock_path), sock_path)
     if not os.path.exists(sock_path):
-        print(open(f"{work}/wireguard-go.log").read()[-1000:])
+        try:
+            print(open(f"{work}/wireguard-go.log").read()[-1000:])
+        except OSError:
+            pass
+        for p in (wgp,):
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except Exception:
+                    p.kill(); p.wait()
+        wg_log.close()
+        httpd.shutdown()
+        httpd.server_close()
+        cleanup_ok = wgp.poll() is not None
+        rec("cleanup_processes", cleanup_ok, f"live={0 if cleanup_ok else 1}")
+        write_results_report(cli_report_path("openwrt-wg"), "openwrt-wg", RES,
+                             target="armsr-armv8", profile="full",
+                             metadata={"version": VERSION, "package": pkg})
         sys.exit(1)
     server_priv = "CD/ldcCRQNt6GU7VWBLmb8V6KDaEFdwK0bnEf74miVA="
     client_pub = "RbRDuz1NsTwpUhkV65XUZ00VfLr/9o3pVdCkRWSX7yA="
@@ -152,8 +173,10 @@ rules:
             rec("kernel_wg_tcp", ok, last)
             rc, out = run("/tmp/nettool udp-test --proxy socks5://127.0.0.1:17890 --target 10.66.66.1:19092 --count 10 --sizes 64,512 --seed 42 --require-all --timeout 8s", timeout=40)
             rec("kernel_wg_udp", rc == 0 and "PASS" in out, out[-300:])
-            rc, out = run("ls /sys/class/net | tr '\\n' ' '; echo; grep -i -E 'mwg|wireguard' /tmp/meow.log | tail -10", timeout=30)
-            rec("kernel_wg_link_present", "mwg" in out, out[-300:])
+            rc, out = run("echo NETBEGIN; ls /sys/class/net | tr '\\n' ' '; echo; echo NETEND; grep -i -E 'mwg|wireguard' /tmp/meow.log | tail -10", timeout=30)
+            net_part = out[:out.rfind("NETEND")] if "NETEND" in out else out
+            net_part = net_part.rsplit("NETBEGIN", 1)[-1]
+            rec("kernel_wg_link_present", "mwg" in net_part.split(), out[-300:])
             # UAPI stats
             state = uapi_get(sock_path)
             sec = 0; tx = 0; rx = 0; ep = None
@@ -179,6 +202,10 @@ rules:
                     except Exception: pass
         httpd.shutdown()
         httpd.server_close()
+        try:
+            wg_log.close()
+        except Exception:
+            pass
     cleanup_ok = all(p.poll() is not None for p in [t1, t2, wgp])
     rec("cleanup_processes", cleanup_ok, f"live={sum(1 for p in [t1, t2, wgp] if p.poll() is None)}")
     with open(f"{work}/result.json", "w") as f:

@@ -12,15 +12,18 @@ from validation_common import (
     NOT_APPLICABLE, tool, sha256_file, write_results_report, cli_report_path,
 )
 
-DIST = os.environ.get("MEOW_RELEASE_DIST", str(RELEASE_DIST))
-SRV = os.environ.get("MEOW_HARNESS_SERVERS", str(SERVERS_DIR))
+DIST = os.path.expanduser(os.environ.get("MEOW_RELEASE_DIST", str(RELEASE_DIST)))
+SRV = os.path.expanduser(os.environ.get("MEOW_HARNESS_SERVERS", str(SERVERS_DIR)))
 NET = tool("nettool-linux-amd64")
-WORK = os.environ.get("MEOW_QEMU_WORK", os.path.join(str(WORK_ROOT), "qemu-user-work"))
+WORK = os.path.expanduser(os.environ.get("MEOW_QEMU_WORK", os.path.join(str(WORK_ROOT), "qemu-user-work")))
 TIMEOUT_SCALE = float(os.environ.get("MEOW_TCG_TIMEOUT_SCALE", "1.0"))
 os.makedirs(WORK, exist_ok=True)
 
 def scaled(value):
     return max(1.0, value * TIMEOUT_SCALE)
+
+def scaled_timeout_arg(seconds):
+    return f"{max(1, int(round(seconds * TIMEOUT_SCALE)))}s"
 
 PORT_MIXED = 18200
 PORT_API = 19100
@@ -63,7 +66,7 @@ def stop_bg():
     return ok
 
 def wait_tcp(host, port, timeout=10):
-    end = time.time() + timeout
+    end = time.time() + scaled(timeout)
     while time.time() < end:
         try:
             with socket.create_connection((host, port), 0.2):
@@ -164,7 +167,7 @@ def dns_query(port, name, qid=0x1234, timeout=2.0):
         q += bytes([len(l)]) + l.encode()
     q += b"\x00" + struct.pack("!HH", 1, 1)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.settimeout(timeout)
+    s.settimeout(scaled(timeout))
     try:
         s.sendto(q, ("127.0.0.1", port))
         data, _ = s.recvfrom(512)
@@ -219,7 +222,7 @@ class MeowProc:
     def runner(self):
         return RUNNERS[self.arch] + [self.binary()]
     def validate(self):
-        r = subprocess.run(self.runner() + ["-d", self.home, "-f", self.cfg, "-t"], capture_output=True, text=True, timeout=60)
+        r = subprocess.run(self.runner() + ["-d", self.home, "-f", self.cfg, "-t"], capture_output=True, text=True, timeout=scaled(60))
         return r.returncode, (r.stdout + r.stderr)
     def start(self, wait_port=PORT_MIXED, timeout=12):
         os.makedirs(self.home, exist_ok=True)
@@ -228,7 +231,7 @@ class MeowProc:
         env["RUST_LOG"] = "warn"
         self.p = subprocess.Popen(self.runner() + ["-d", self.home, "-f", self.cfg], stdout=self.lf, stderr=subprocess.STDOUT, env=env)
         if wait_port:
-            end = time.time() + timeout
+            end = time.time() + scaled(timeout)
             while time.time() < end:
                 if self.p.poll() is not None:
                     return False
@@ -245,7 +248,7 @@ class MeowProc:
             if self.p.poll() is None:
                 self.p.send_signal(sig)
                 try:
-                    rc = self.p.wait(timeout=10)
+                    rc = self.p.wait(timeout=scaled(10))
                 except subprocess.TimeoutExpired:
                     self.p.kill(); rc = self.p.wait()
             else:
@@ -283,7 +286,7 @@ def test_core(arch, profile):
     ok_bin = os.path.exists(binary)
     if not ok_bin:
         record("binary_present", False, binary, arch=arch, profile=profile, status=BLOCKED); return
-    r = subprocess.run(RUNNERS[arch] + [binary, "-v"], capture_output=True, text=True, timeout=30)
+    r = subprocess.run(RUNNERS[arch] + [binary, "-v"], capture_output=True, text=True, timeout=scaled(30))
     record("version", r.returncode == 0 and f"Meow Meta {VERSION}" in (r.stdout + r.stderr), (r.stdout+r.stderr)[-120:], arch=arch, profile=profile)
     home = f"{WORK}/{arch}-{profile}-core"
     shutil.rmtree(home, ignore_errors=True)
@@ -292,7 +295,7 @@ def test_core(arch, profile):
     # invalid config
     bad = f"{WORK}/{arch}-{profile}-bad.yaml"
     write_file(bad, "mixed-port: not-a-port\nbogus: true\n")
-    r = subprocess.run(RUNNERS[arch] + [binary, "-d", home, "-f", bad, "-t"], capture_output=True, text=True, timeout=60)
+    r = subprocess.run(RUNNERS[arch] + [binary, "-d", home, "-f", bad, "-t"], capture_output=True, text=True, timeout=scaled(60))
     record("invalid_config_rejected", r.returncode != 0, (r.stdout+r.stderr)[-160:], arch=arch, profile=profile)
     m = MeowProc(arch, profile, home, cfg, "core")
     try:
@@ -301,28 +304,28 @@ def test_core(arch, profile):
         record("start_mixed", True, "mixed+api up", arch=arch, profile=profile)
         # HTTP proxy origin
         rc, out = nettool("http-client", "--proxy", f"http://127.0.0.1:{PORT_MIXED}",
-                          "--url", f"http://127.0.0.1:{TARGET_HTTP}/data?size=20000&seed=42", "--timeout", "20s")
+                          "--url", f"http://127.0.0.1:{TARGET_HTTP}/data?size=20000&seed=42", "--timeout", scaled_timeout_arg(20))
         record("http_proxy", rc == 0 and "PASS" in out, out[-220:], arch=arch, profile=profile)
         # SOCKS TCP bidir
         rc, out = nettool("tcp-test", "--proxy", f"socks5://127.0.0.1:{PORT_MIXED}",
                           "--target", f"127.0.0.1:{TARGET_TCP}", "--send-size", "65536", "--seed", "42",
-                          "--bidir", "--timeout", "20s")
+                          "--bidir", "--timeout", scaled_timeout_arg(20))
         record("socks_tcp", rc == 0 and "PASS" in out, out[-220:], arch=arch, profile=profile)
         # UDP relay
         rc, out = nettool("udp-test", "--proxy", f"socks5://127.0.0.1:{PORT_MIXED}",
                           "--target", f"127.0.0.1:{TARGET_UDP}", "--count", "10", "--sizes", "64,512,1200",
-                          "--seed", "42", "--require-all", "--timeout", "6s")
+                          "--seed", "42", "--require-all", "--timeout", scaled_timeout_arg(6))
         record("socks_udp", rc == 0 and "PASS" in out, out[-220:], arch=arch, profile=profile)
         # DNS
         rc, out = nettool("dns-query", "--server", f"127.0.0.1:{PORT_DNS}", "--name", "direct.demo.test",
-                          "--type", "A", "--proto", "udp", "--repeat", "2", "--timeout", "5s")
+                          "--type", "A", "--proto", "udp", "--repeat", "2", "--timeout", scaled_timeout_arg(5))
         record("dns_udp", rc == 0 and "PASS" in out, out[-200:], arch=arch, profile=profile)
         rc, out = nettool("dns-query", "--server", f"127.0.0.1:{PORT_DNS}", "--name", "direct.demo.test",
-                          "--type", "A", "--proto", "tcp", "--repeat", "1", "--timeout", "5s")
+                          "--type", "A", "--proto", "tcp", "--repeat", "1", "--timeout", scaled_timeout_arg(5))
         record("dns_tcp", rc == 0 and "PASS" in out, out[-200:], arch=arch, profile=profile)
         # API + reload
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{PORT_API}/version", timeout=5) as resp:
+            with urllib.request.urlopen(f"http://127.0.0.1:{PORT_API}/version", timeout=scaled(5)) as resp:
                 body = resp.read().decode()
             record("api_version", VERSION in body, body[-120:], arch=arch, profile=profile)
             payload = {"mixed-port": PORT_MIXED, "mode": "rule", "log-level": "warning", "allow-lan": False,
@@ -343,11 +346,11 @@ def test_core(arch, profile):
             req = urllib.request.Request(f"http://127.0.0.1:{PORT_API}/configs",
                                          data=json.dumps({"payload": body_yaml}).encode(),
                                          headers={"Content-Type": "application/json"}, method="PUT")
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
                 rcput = resp.status
             record("api_reload_put", rcput in (200, 204), f"status={rcput}", arch=arch, profile=profile)
             rc, out = nettool("tcp-test", "--proxy", f"socks5://127.0.0.1:{PORT_MIXED}",
-                              "--target", f"127.0.0.1:{TARGET_TCP}", "--send-size", "4096", "--seed", "7", "--timeout", "15s")
+                              "--target", f"127.0.0.1:{TARGET_TCP}", "--send-size", "4096", "--seed", "7", "--timeout", scaled_timeout_arg(15))
             record("after_reload_tcp", rc == 0 and "PASS" in out, out[-200:], arch=arch, profile=profile)
         except Exception as e:
             record("api_reload", False, repr(e), arch=arch, profile=profile)
@@ -451,12 +454,12 @@ proxies:
             size = "131072" if ("grpc" in nname or "xhttp" in nname or "vless" in nname) else "65536"
             rc1, out1 = nettool("tcp-test", "--proxy", f"socks5://127.0.0.1:{PORT_MIXED}",
                                 "--target", f"127.0.0.1:{TARGET_TCP}", "--send-size", size, "--seed", "42",
-                                "--bidir", "--timeout", "30s", timeout=40)
+                                "--bidir", "--timeout", scaled_timeout_arg(30), timeout=40)
             ok1 = rc1 == 0 and "PASS" in out1
             record(f"node_{nname}_tcp", ok1, out1[-250:], arch=arch, profile=profile, group="node")
             rc2, out2 = nettool("udp-test", "--proxy", f"socks5://127.0.0.1:{PORT_MIXED}",
                                 "--target", f"127.0.0.1:{TARGET_UDP}", "--count", "5", "--sizes", "64,512",
-                                "--seed", "42", "--require-all", "--timeout", "5s", timeout=20)
+                                "--seed", "42", "--require-all", "--timeout", scaled_timeout_arg(5), timeout=20)
             ok2 = rc2 == 0 and "PASS" in out2
             record(f"node_{nname}_udp", ok2, out2[-250:], arch=arch, profile=profile, group="node")
         finally:
@@ -500,29 +503,30 @@ def main():
         write_results_report(report_path, "qemu-user-matrix", entries,
                              metadata={"arches": arches, "profiles": profiles})
         sys.exit(2)
-    # start targets
-    start_bg("http-origin", [NET, "http-origin", "--listen", f"127.0.0.1:{TARGET_HTTP}"], log=False)
-    start_bg("tcp-echo", [NET, "tcp-echo", "--listen", f"127.0.0.1:{TARGET_TCP}", "--half-close"], log=False)
-    start_bg("udp-echo", [NET, "udp-echo", "--listen", f"127.0.0.1:{TARGET_UDP}"], log=False)
-    start_bg("xray", [f"{SRV}/bin/xray", "run", "-c", f"{SRV}/configs/xray-server.json"])
-    start_bg("singbox", [f"{SRV}/bin/sing-box", "run", "-c", f"{SRV}/configs/sing-box-server.json"])
-    start_bg("ssserver", [f"{SRV}/bin/ssserver", "-c", f"{SRV}/configs/ssserver.json"])
-    start_bg("hy2", [f"{SRV}/bin/hysteria", "server", "--disable-update-check", "-c", f"{SRV}/configs/hysteria2.yaml"])
-    start_bg("hy2-salamander", [f"{SRV}/bin/hysteria", "server", "--disable-update-check", "-c", f"{SRV}/configs/hysteria2-salamander.yaml"])
-    start_bg("hy2-gecko", [f"{SRV}/bin/hysteria", "server", "--disable-update-check", "-c", f"{SRV}/configs/hysteria2-gecko.yaml"])
-    wait_tcp("127.0.0.1", TARGET_HTTP, 5)
-    wait_tcp("127.0.0.1", TARGET_TCP, 5)
-    wait_tcp("127.0.0.1", 10443, 10)
-    wait_tcp("127.0.0.1", 28443, 10)
-    wait_tcp("127.0.0.1", 18388, 10)
-    time.sleep(1.5)
-    mdns = MockDNS(MOCK_DNS_PORT)
-    nodes = load_nodes()
-    tiny_nodes = ["vless-grpc-tls", "vless-xhttp-stream-up", "vless-xhttp-packet-up", "trojan-tls", "hy2"]
-    light_nodes = tiny_nodes + ["ss-aead", "vmess-tcp", "anytls"]
-    full_nodes = [n for n in nodes if n != "wireguard"]
+    mdns = None
     cleanup_ok = True
     try:
+        # start targets
+        start_bg("http-origin", [NET, "http-origin", "--listen", f"127.0.0.1:{TARGET_HTTP}"], log=False)
+        start_bg("tcp-echo", [NET, "tcp-echo", "--listen", f"127.0.0.1:{TARGET_TCP}", "--half-close"], log=False)
+        start_bg("udp-echo", [NET, "udp-echo", "--listen", f"127.0.0.1:{TARGET_UDP}"], log=False)
+        start_bg("xray", [f"{SRV}/bin/xray", "run", "-c", f"{SRV}/configs/xray-server.json"])
+        start_bg("singbox", [f"{SRV}/bin/sing-box", "run", "-c", f"{SRV}/configs/sing-box-server.json"])
+        start_bg("ssserver", [f"{SRV}/bin/ssserver", "-c", f"{SRV}/configs/ssserver.json"])
+        start_bg("hy2", [f"{SRV}/bin/hysteria", "server", "--disable-update-check", "-c", f"{SRV}/configs/hysteria2.yaml"])
+        start_bg("hy2-salamander", [f"{SRV}/bin/hysteria", "server", "--disable-update-check", "-c", f"{SRV}/configs/hysteria2-salamander.yaml"])
+        start_bg("hy2-gecko", [f"{SRV}/bin/hysteria", "server", "--disable-update-check", "-c", f"{SRV}/configs/hysteria2-gecko.yaml"])
+        wait_tcp("127.0.0.1", TARGET_HTTP, 5)
+        wait_tcp("127.0.0.1", TARGET_TCP, 5)
+        wait_tcp("127.0.0.1", 10443, 10)
+        wait_tcp("127.0.0.1", 28443, 10)
+        wait_tcp("127.0.0.1", 18388, 10)
+        time.sleep(1.5)
+        mdns = MockDNS(MOCK_DNS_PORT)
+        nodes = load_nodes()
+        tiny_nodes = ["vless-grpc-tls", "vless-xhttp-stream-up", "vless-xhttp-packet-up", "trojan-tls", "hy2"]
+        light_nodes = tiny_nodes + ["ss-aead", "vmess-tcp", "anytls"]
+        full_nodes = [n for n in nodes if n != "wireguard"]
         for arch in arches:
             for profile in profiles:
                 print(f"===== {arch} / {profile} =====", flush=True)
@@ -533,8 +537,11 @@ def main():
                     test_nodes(arch, profile, nodes, light_nodes)
                 elif profile == "full":
                     test_nodes(arch, profile, nodes, full_nodes)
+    except Exception as exc:
+        record("harness_exception", False, repr(exc), group="harness")
     finally:
-        mdns.close()
+        if mdns is not None:
+            mdns.close()
         cleanup_ok = stop_bg()
     record("cleanup_processes", cleanup_ok, f"live_spawned={len(procs)}", group="harness", status=PASS if cleanup_ok else FAIL)
     fails = [r for r in res if r["status"] == FAIL]

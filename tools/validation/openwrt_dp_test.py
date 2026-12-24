@@ -4,15 +4,16 @@ import os, sys, time, subprocess, json, signal
 from pathlib import Path
 from validation_common import (
     WORK_ROOT, SHARE_DIR, RELEASE_DIST, HTTP_PORT, VERSION, PASS, FAIL, BLOCKED, SKIP,
-    tool, write_results_report, cli_report_path,
+    tool, write_results_report, cli_report_path, ensure_dirs, publish_share,
+    ensure_share_server,
 )
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qvm import VM
+from qvm import VM, PrerequisiteError, validate_prerequisites
 
 NET = tool("nettool-linux-amd64")
 NET_GUEST = tool("nettool-linux-arm64")
 SHARE = str(SHARE_DIR)
-PKG_DIR = Path(os.environ.get("MEOW_PKG_DIR", str(RELEASE_DIST)))
+PKG_DIR = Path(os.environ.get("MEOW_PKG_DIR", str(RELEASE_DIST))).expanduser()
 PKG_VERSION = os.environ.get("MEOW_PKG_VERSION", VERSION)
 GUEST_HTTP = f"http://10.0.2.2:{HTTP_PORT}"
 RES = []
@@ -29,6 +30,26 @@ def start_bg(cmd):
 def main():
     release = sys.argv[1] if len(sys.argv) > 1 else "24.10.5"
     tag = f"aarch64-{release}"
+    ensure_dirs()
+    ensure_share_server()
+    pkg_file = (f"meow-full-{PKG_VERSION}-r1_aarch64_generic.apk" if release.startswith("25.")
+                else f"meow-full_{PKG_VERSION}-1_aarch64_generic.ipk")
+    kmods_dir = Path(os.environ.get("MEOW_KMODS_DIR", str(PKG_DIR))).expanduser()
+    kmods_name = f"kmods-{release}-armsr-armv8.tar.gz"
+    missing = []
+    for name, src in (("nettool", Path(NET)), ("nettool-guest", Path(NET_GUEST)),
+                      ("package", PKG_DIR / pkg_file), ("kmods", kmods_dir / kmods_name)):
+        if not (src.is_file() and (name.startswith("package") or name.startswith("kmods") or os.access(src, os.X_OK))):
+            missing.append(f"{name}: {src}")
+    missing.extend(validate_prerequisites("aarch64", release))
+    if missing:
+        write_results_report(cli_report_path(f"openwrt-dp-{tag}"), "openwrt-dp",
+                             [{"name": "prerequisite: data-plane inputs", "status": BLOCKED,
+                               "detail": "; ".join(missing)}],
+                             target="armsr-armv8", profile="full",
+                             metadata={"release": release, "version": VERSION})
+        print("BLOCKED", missing, flush=True)
+        sys.exit(2)
     # host targets bound to all interfaces so guest reaches them via 10.0.2.2
     start_bg([NET, "tcp-echo", "--listen", "0.0.0.0:19181", "--half-close"])
     start_bg([NET, "udp-echo", "--listen", "0.0.0.0:19182"])
@@ -41,17 +62,10 @@ def main():
                 rc, out = vm.run(cmd, timeout=timeout)
                 return rc, out
             # Upload tools and packages
-            pkg_file = (f"meow-full-{PKG_VERSION}-r1_aarch64_generic.apk" if release.startswith("25.")
-                        else f"meow-full_{PKG_VERSION}-1_aarch64_generic.ipk")
             pkg_dst = "/tmp/meow-full.apk" if release.startswith("25.") else "/tmp/meow-full.ipk"
             SHARE_DIR.mkdir(parents=True, exist_ok=True)
-            kmods_dir = Path(os.environ.get("MEOW_KMODS_DIR", str(PKG_DIR)))
-            for src in (PKG_DIR / pkg_file, kmods_dir / f"kmods-{release}-armsr-armv8.tar.gz"):
-                if src.is_file():
-                    dst = SHARE_DIR / src.name
-                    if os.path.lexists(dst):
-                        os.remove(dst)
-                    dst.symlink_to(src.resolve())
+            for src in (PKG_DIR / pkg_file, kmods_dir / kmods_name):
+                publish_share(src)
             for fn, dst, url in [
                 ("kmods.tar.gz", "/tmp/kmods.tar.gz", f"{GUEST_HTTP}/kmods-{release}-armsr-armv8.tar.gz"),
                 (pkg_file, pkg_dst, f"{GUEST_HTTP}/{pkg_file}"),
@@ -60,8 +74,7 @@ def main():
                 rec(f"download_{fn}", rc == 0 and "No such" not in out and "failed" not in out.lower(), out[-200:])
             # upload nettool arm64 via HTTP share symlink
             netname = "nettool-linux-arm64"
-            if not os.path.exists(f"{SHARE_DIR}/{netname}"):
-                os.symlink(NET_GUEST, f"{SHARE_DIR}/{netname}")
+            publish_share(NET_GUEST, netname)
             rc, out = run(f"wget -qO /tmp/nettool {GUEST_HTTP}/{netname} && chmod +x /tmp/nettool && /tmp/nettool --help >/dev/null && echo NETTOOL_OK", timeout=60)
             rec("upload_nettool", "NETTOOL_OK" in out, out[-200:])
             # install kmods
@@ -131,10 +144,11 @@ start_service() {
             with open(f"{SHARE_DIR}/dp-init.sh", "w") as f:
                 f.write(init)
             rc, out = run(f"mkdir -p /etc/meow; wget -qO /etc/meow/config.yaml {GUEST_HTTP}/dp-config.yaml && wget -qO /etc/init.d/meowtest {GUEST_HTTP}/dp-init.sh && chmod 755 /etc/init.d/meowtest && echo WROTE", timeout=30)
-            rec("write_config_init", "WROTE" in out, out[-200:])
+            rec("write_config_init", rc == 0 and "WROTE" in out, out[-200:])
             run("chmod 755 /etc/init.d/meowtest; /etc/init.d/meowtest enable 2>/dev/null || true", timeout=30)
-            rc, out = run("/etc/init.d/meowtest start; sleep 2; rc=$?; pidof meow; echo RC=$rc", timeout=60)
-            rec("procd_start", "RC=0" in out and any(c.isdigit() for c in out.split("RC=")[0]), out[-300:])
+            rc, out = run("/etc/init.d/meowtest start; src=$?; sleep 2; pidof meow; echo RC=$src", timeout=60)
+            pid_lines = [l.strip() for l in out.replace("\r", "").splitlines() if "RC=" not in l and l.strip()]
+            rec("procd_start", "RC=0" in out and any(any(c.isdigit() for c in l) for l in pid_lines), out[-300:])
             # wait API
             rc, out = run("i=0; while [ $i -lt 30 ]; do wget -qO- --header='Authorization: Bearer test-secret' http://127.0.0.1:19090/version >/tmp/ver 2>/dev/null && break; sleep 1; i=$((i+1)); done; cat /tmp/ver 2>/dev/null", timeout=45)
             rec("api_up", VERSION in out, out[-200:])
@@ -169,8 +183,9 @@ start_service() {
             rc, out = run("/tmp/nettool tcp-test --target 10.0.2.2:19181 --send-size 4096 --seed 5 --timeout 10s", timeout=20)
             rec("post_stop_direct", "PASS" in out and rc == 0, out[-200:])
             # restart via procd, kill -9, ensure respawn / cleanup
-            rc, out = run("/etc/init.d/meowtest start; sleep 2; pidof meow", timeout=45)
-            rec("procd_restart", rc == 0 and any(c.isdigit() for c in out.splitlines()[-1] if c.isdigit()), out[-200:])
+            rc, out = run("/etc/init.d/meowtest start; src=$?; sleep 2; pidof meow; echo RC=$src", timeout=45)
+            pid_lines = [l.strip() for l in out.replace("\r", "").splitlines() if "RC=" not in l and l.strip()]
+            rec("procd_restart", rc == 0 and "RC=0" in out and any(any(c.isdigit() for c in l) for l in pid_lines), out[-200:])
             rc, out = run("p=$(pidof meow | awk '{print $1}'); kill -9 $p; sleep 7; pidof meow", timeout=30)
             rec("procd_respawn_after_sigkill", rc == 0 and any(c.isdigit() for c in out.splitlines()[-1] if c.isdigit()), out[-200:])
             rc, out = run("/etc/init.d/meowtest stop; sleep 2; pidof meow >/dev/null 2>&1 && echo STILL || echo STOPPED", timeout=45)

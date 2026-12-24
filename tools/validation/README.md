@@ -47,14 +47,15 @@ deleted from the error list.
 | `MEOW_REPORT` | Explicit JSON report output path | harness-specific under work root |
 | `MEOW_DURATION` | Local soak duration in seconds | `3600` |
 | `MEOW_TCG_TIMEOUT_SCALE` | Scale QEMU-user test timeouts when running under TCG | `1.0` |
+| `MEOW_QEMU_TEST` | Set by `openwrt-fork/ci/build.sh MEOW_TEST=...`; relaxes emulated timing thresholds (hosted native tests keep strict bounds) | unset |
 
 For per-harness options see the docstring at the top of each script.
 
 ## Harnesses
 
 - **`ci_smoke.py`** — fast CI gate; compiles all harness scripts, checks path
-  parameterisation and report statuses, and verifies P0/P1 regression tests are
-  present and not ignored.
+  parameterisation and report statuses (including rejecting unknown statuses),
+  and verifies every listed P0/P1 regression test is present and not ignored.
 - **`soak_test.py`** — native local soak: TCP/UDP churn,
   DNS Fake-IP, VLESS gRPC, XHTTP stream-up + packet-up, Hysteria2, periodic
   cold config reloads and intentional server restarts, RSS/PSS/FD/socket
@@ -66,24 +67,36 @@ For per-harness options see the docstring at the top of each script.
 - **`qemu_arm_nofpu.py`** — transparent wrapper that clears `HWCAP_NEON` before
   running an armv7-sf binary under `qemu-arm -cpu cortex-a9,vfp=off` (QEMU 11.x
   otherwise leaves the NEON capability bit set with `vfp=off`).
-- **`qvm.py`** — QEMU system-mode OpenWrt guest helper. Serial markers detect
-  command completion; echoed serial command lines are stripped before parsing;
-  SIGTERM/cleanup releases instance images and spawned processes.
+- **`qvm.py`** — QEMU system-mode OpenWrt guest helper. Missing images,
+  kernels or QEMU binaries raise `PrerequisiteError` so harnesses emit a
+  BLOCKED report instead of a traceback. Guest serial echo is disabled with
+  `stty -echo` before commands run (long wrapped command lines cannot leak into
+  output and create false marker matches); markers still return the shell
+  status. Concurrent base-image decompression uses unique temp files and checks
+  `gzip`'s exit status. SIGTERM/SIGINT, atexit and boot-failure paths stop QEMU
+  and remove owned instance images. Scripts publish guest downloads through
+  atomic `publish_share()` symlink replacement; the RAM matrix gives each job
+  its own share directory and removes it after exit.
 - **`openwrt_dp_test.py`, `openwrt_arch_smoke.py`, `pkg_lifecycle_test.py`,
   `openwrt_wg_test.py`, `openwrt_autoredirect_test.py`** — OpenWrt system-mode
   data-plane, package lifecycle, kernel WireGuard, auto-redirect and arch
   package smoke tests.
 - **`openwrt_ram_test.py` + `run_ram_matrix.py`** — RAM-limited matrix
   (64 MiB mipsel; 128/256/512 MiB aarch64 × tiny/lightweight/full). Reports
-  idle/peak RSS, VmHWM, MemAvailable, OOM, DNS, FileStore SIGTERM flush,
-  threads/FDs, per-stage load statistics and cleanup. PSS is recorded only
-  when the guest exposes `smaps_rollup`; missing PSS is NOT APPLICABLE, never
-  substituted with RSS. Loadgen concurrency and timeouts adapt to TCG/slirp;
-  failures/timeouts are appended to errors and fail the run.
+  idle/peak RSS, VmHWM, MemAvailable, OOM (sum of dmesg + logread counts), DNS
+  init/stage success counts (failures fail the stage/run), FileStore SIGTERM
+  flush, threads/FDs, per-stage load statistics, VM instance-image removal and
+  share-dir cleanup. PSS is recorded only when the guest exposes
+  `smaps_rollup`; missing PSS is NOT APPLICABLE, never substituted with RSS.
+  Loadgen concurrency and timeouts adapt to TCG/slirp; failures/timeouts are
+  appended to errors and fail the run.
 - **`run_clashwrt_vm.py`** — boots a throwaway OpenWrt guest with an offline
-  ClashWrt bundle. It patches the guest `apictl delay Auto` check to pass the
-  controlled local `/generate_204` URL (the upstream helper otherwise defaults
-  to `www.google.com`) and verifies the local patch before running the suite.
+  ClashWrt bundle. The host HTTP server serves only the bundle file and
+  `/generate_204` (no directory listing or sibling files). It patches the guest
+  `apictl delay Auto` check to pass the controlled local `/generate_204` URL
+  (the upstream helper otherwise defaults to `www.google.com`), verifies the
+  exact patched line before running the suite, stops the suite on patch failure
+  and returns exit 2 when blocked.
 
 ## Typical runs
 

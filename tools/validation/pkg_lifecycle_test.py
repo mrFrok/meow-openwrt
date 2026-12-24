@@ -4,12 +4,13 @@ import os, sys, time, json
 from pathlib import Path
 from validation_common import (
     WORK_ROOT, SHARE_DIR, RELEASE_DIST, HTTP_PORT, VERSION, PASS, FAIL, BLOCKED,
-    write_results_report, cli_report_path,
+    write_results_report, cli_report_path, ensure_dirs, publish_share,
+    ensure_share_server,
 )
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qvm import VM
+from qvm import VM, PrerequisiteError, validate_prerequisites
 
-PKG_DIR = Path(os.environ.get("MEOW_PKG_DIR", str(RELEASE_DIST)))
+PKG_DIR = Path(os.environ.get("MEOW_PKG_DIR", str(RELEASE_DIST))).expanduser()
 PKG_VERSION = os.environ.get("MEOW_PKG_VERSION", VERSION)
 GUEST_HTTP = f"http://10.0.2.2:{HTTP_PORT}"
 RESULTS = []
@@ -49,16 +50,15 @@ def main():
             "upx": f"meow-tiny-upx-{PKG_VERSION}-r1_aarch64_generic.apk",
             "tiny2": f"meow-tiny-{PKG_VERSION}-r2_aarch64_generic.apk",
         }
-    SHARE_DIR.mkdir(parents=True, exist_ok=True)
-    missing = []
+    ensure_dirs()
+    ensure_share_server()
+    missing = validate_prerequisites("aarch64", release)
     for fn in files.values():
         src = PKG_DIR / fn
         if not src.is_file():
             missing.append(str(src))
         else:
-            dst = SHARE_DIR / fn
-            if os.path.lexists(dst): os.remove(dst)
-            dst.symlink_to(src.resolve())
+            publish_share(src)
     if missing:
         write_results_report(cli_report_path(f"pkg-{tag}"), "pkg-lifecycle",
                              [{"name": "prerequisite: packages", "status": BLOCKED, "detail": "; ".join(missing)}],
@@ -134,7 +134,9 @@ def main():
         if not use_apk:
             expect(vm, "opkg_metadata_arch", f"tar -xzOf /tmp/{files['tiny']} ./control.tar.gz | tar -xzOf - ./control | head -20", "Architecture: aarch64_generic")
         else:
-            expect(vm, "apk_metadata", f"apk info --allow-untrusted -a /tmp/{files['tiny']} 2>&1 | head -10; true", timeout=30)
+            expect(vm, "apk_metadata",
+                   f"apk info --allow-untrusted -a /tmp/{files['tiny']} 2>&1 | head -20",
+                   "meow-tiny", timeout=30)
     fails = [r for r in RESULTS if not r[1]]
     print(f"\nSUMMARY {tag}: PASS={len(RESULTS)-len(fails)} FAIL={len(fails)}")
     write_results_report(os.environ.get("MEOW_REPORT", cli_report_path(f"pkg-{tag}")),

@@ -4,12 +4,13 @@ import os, sys, time, base64, json
 from pathlib import Path
 from validation_common import (
     WORK_ROOT, SHARE_DIR, RELEASE_DIST, HTTP_PORT, VERSION, PASS, FAIL, BLOCKED,
-    tool, write_results_report, cli_report_path,
+    tool, write_results_report, cli_report_path, ensure_dirs, publish_share,
+    ensure_share_server,
 )
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qvm import VM
+from qvm import VM, PrerequisiteError, validate_prerequisites
 
-PKG_DIR = Path(os.environ.get("MEOW_PKG_DIR", str(RELEASE_DIST)))
+PKG_DIR = Path(os.environ.get("MEOW_PKG_DIR", str(RELEASE_DIST))).expanduser()
 PKG_VERSION = os.environ.get("MEOW_PKG_VERSION", VERSION)
 GUEST_HTTP = f"http://10.0.2.2:{HTTP_PORT}"
 RES=[]
@@ -25,16 +26,15 @@ def main():
     else:
         pkg=f"meow-full-{PKG_VERSION}-r1_aarch64_generic.apk"; dst="/tmp/meow-full.apk"; inst="apk add --allow-untrusted /tmp/meow-full.apk"
     kmods = f"kmods-{release}-armsr-armv8.tar.gz"
-    kmods_dir = Path(os.environ.get("MEOW_KMODS_DIR", str(PKG_DIR)))
-    SHARE_DIR.mkdir(parents=True, exist_ok=True)
-    missing = []
+    kmods_dir = Path(os.environ.get("MEOW_KMODS_DIR", str(PKG_DIR))).expanduser()
+    ensure_dirs()
+    ensure_share_server()
+    missing = validate_prerequisites("aarch64", release)
     for src in (PKG_DIR / pkg, kmods_dir / kmods):
         if not src.is_file():
             missing.append(str(src))
         else:
-            link = SHARE_DIR / src.name
-            if os.path.lexists(link): os.remove(link)
-            link.symlink_to(src.resolve())
+            publish_share(src)
     # Small text/binary fixture files used by the auto-redirect checks.
     fixture_dir = Path(__file__).resolve().with_name("fixtures")
     for name in ("ar-legacy.nft", "ar-foreign.nft", "ar-unreadable.nft"):
@@ -42,9 +42,7 @@ def main():
         if not src.is_file():
             missing.append(str(src))
             continue
-        link = SHARE_DIR / name
-        if os.path.lexists(link): os.remove(link)
-        link.symlink_to(src)
+        publish_share(src, name)
     if missing:
         write_results_report(cli_report_path(f"openwrt-autoredirect-{tag}"), "openwrt-autoredirect",
                              [{"name": "prerequisite: packages", "status": BLOCKED, "detail": "; ".join(missing)}],
@@ -116,7 +114,7 @@ start_service() {
         inc="/etc/nftables.d/0-meow-auto-redirect.nft"
         marker="# meow: managed fw4 accept include (removed on shutdown)"
         def start_svc():
-            return run("/etc/init.d/meowtest start; sleep 4; rc=$?; pidof meow; echo RC=$rc", timeout=60)
+            return run("/etc/init.d/meowtest start; src=$?; sleep 4; pidof meow; echo RC=$src", timeout=60)
         def stop_svc():
             return run("/etc/init.d/meowtest stop; sleep 3; pidof meow >/dev/null 2>&1 && echo STILL || echo STOPPED", timeout=60)
         # Scenario 1: normal managed include lifecycle
@@ -146,7 +144,8 @@ start_service() {
         run(f"mkdir -p /etc/nftables.d; wget -qO {inc} {GUEST_HTTP}/ar-legacy.nft && echo LEGACY_WRITTEN", timeout=30)
         rc,out=start_svc(); time.sleep(2)
         rc2,o2=run(f"head -1 {inc}; grep -c 'accept traffic from tun' {inc} 2>/dev/null || true", timeout=30)
-        rec("legacy_migrated", rc==0 and marker in o2 and "2" in o2, (out+o2)[-300:])
+        count_lines = [l.strip() for l in o2.replace("\r", "").splitlines() if l.strip().isdigit()]
+        rec("legacy_migrated", rc==0 and "RC=0" in out and marker in o2 and "2" in count_lines, (out+o2)[-300:])
         rc,out=stop_svc()
         rc2,o2=run(f"test -f {inc} && echo EXISTS || echo GONE", timeout=30)
         rec("legacy_removed_after_stop", "STOPPED" in out and "GONE" in o2, (out+o2)[-200:])

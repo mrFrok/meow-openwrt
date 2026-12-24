@@ -8,7 +8,7 @@ from validation_common import (
 )
 
 HARNESS = str(Path(__file__).resolve().with_name("openwrt_ram_test.py"))
-OUT = os.environ.get("MEOW_RAM_MATRIX_DIR", str(Path(WORK_ROOT) / "ram-matrix"))
+OUT = os.path.expanduser(os.environ.get("MEOW_RAM_MATRIX_DIR", str(Path(WORK_ROOT) / "ram-matrix")))
 Path(OUT).mkdir(parents=True, exist_ok=True)
 
 # arch, profile, mem_mib, stages
@@ -37,11 +37,17 @@ def launch(arch, profile, mem, stages):
     try: os.remove(json_path)
     except FileNotFoundError: pass
     # Isolated netns: fixed hostfwd/target ports are safe per instance.
+    # A per-job SHARE_DIR avoids concurrent symlink/replace races between
+    # parallel RAM matrix jobs.
     http_port = os.environ.get("MEOW_HTTP_PORT", "18080")
+    share_dir = Path(OUT) / f"share-{tag}"
+    shutil.rmtree(share_dir, ignore_errors=True)
+    share_dir.mkdir(parents=True, exist_ok=True)
     script = (
         "ip link set lo up; "
-        f"{shlex.quote(sys.executable)} -m http.server {int(http_port)} --directory {shlex.quote(str(SHARE_DIR))} >/dev/null 2>&1 & H=$!; "
+        f"{shlex.quote(sys.executable)} -m http.server {int(http_port)} --directory {shlex.quote(str(share_dir))} >/dev/null 2>&1 & H=$!; "
         f"RAM_ARCH={shlex.quote(arch)} MEOW_RAM_RESULT={shlex.quote(json_path)} "
+        f"MEOW_SHARE_DIR={shlex.quote(str(share_dir))} "
         f"{shlex.quote(sys.executable)} {shlex.quote(HARNESS)} {shlex.quote(profile)} {mem} {shlex.quote(stages)}; rc=$?; "
         "kill $H 2>/dev/null; exit $rc"
     )
@@ -51,13 +57,15 @@ def launch(arch, profile, mem, stages):
                          start_new_session=True)
     return {"tag": tag, "arch": arch, "profile": profile, "mem": mem,
             "stages": stages, "p": p, "log": lf, "log_path": log,
-            "json_path": json_path, "t0": time.time(), "timed_out": False}
+            "json_path": json_path, "share_dir": share_dir,
+            "t0": time.time(), "timed_out": False}
 
 def reap(job):
     rc = job["p"].poll()
     if rc is None:
         return False
     job["log"].close()
+    shutil.rmtree(job.get("share_dir", ""), ignore_errors=True)
     job["rc"] = rc
     job["elapsed"] = round(time.time() - job["t0"], 1)
     res = None
@@ -145,6 +153,12 @@ def main():
             })[:1800],
             "raw": row,
         })
+    share_cleaned = all(not job["share_dir"].exists() for job in done)
+    report_rows.append({
+        "name": "cleanup-share-dirs",
+        "status": PASS if share_cleaned else FAIL,
+        "detail": f"remaining={[job['tag'] for job in done if job['share_dir'].exists()]}",
+    })
     legacy_path = Path(OUT) / "summary-legacy.json"
     legacy_path.write_text(json.dumps(summary, indent=2))
     report_path = write_results_report(

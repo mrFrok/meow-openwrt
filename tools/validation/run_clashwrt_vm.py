@@ -19,8 +19,10 @@ import time
 from pathlib import Path
 
 from validation_common import (
-    WORK_ROOT, PASS, FAIL, BLOCKED, VERSION, sha256_file, write_results_report, cli_report_path,
+    WORK_ROOT, PASS, FAIL, BLOCKED, VERSION, sha256_file, write_results_report,
+    cli_report_path, ensure_dirs,
 )
+from qvm import PrerequisiteError, validate_prerequisites
 
 BUNDLE = Path(os.environ.get(
     "MEOW_CLASHWRT_BUNDLE",
@@ -30,8 +32,8 @@ BUNDLE_SHA256 = os.environ.get("MEOW_CLASHWRT_BUNDLE_SHA256")
 HTTP_PORT = int(os.environ.get("MEOW_CLASHWRT_HTTP_PORT", "18081"))
 ARCH = os.environ.get("MEOW_CLASHWRT_ARCH", "aarch64")
 RELEASE = os.environ.get("MEOW_CLASHWRT_RELEASE", "24.10.5")
-LOG_DIR = Path(os.environ.get("MEOW_CLASHWRT_DIR", WORK_ROOT / "clashwrt"))
-REPORT_PATH = Path(os.environ.get("MEOW_REPORT", cli_report_path("clashwrt")))
+LOG_DIR = Path(os.environ.get("MEOW_CLASHWRT_DIR", WORK_ROOT / "clashwrt")).expanduser()
+REPORT_PATH = Path(os.environ.get("MEOW_REPORT", cli_report_path("clashwrt"))).expanduser()
 RESULTS: list[dict] = []
 
 
@@ -40,20 +42,38 @@ def record(name: str, status: str, detail: str = "") -> None:
     print(f"[{status}] {name}: {detail[-300:]}", flush=True)
 
 
-class _Handler(http.server.SimpleHTTPRequestHandler):
+class _Handler(http.server.BaseHTTPRequestHandler):
+    """Serve exactly the bundle file and /generate_204; no directory listing."""
+
     def log_message(self, fmt: str, *args: object) -> None:
         pass
 
     def do_GET(self) -> None:  # noqa: N802
-        if self.path.split("?", 1)[0] == "/generate_204":
+        path = self.path.split("?", 1)[0]
+        if path == "/generate_204":
             self.send_response(204)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        super().do_GET()
+        if path != f"/{BUNDLE.name}":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        try:
+            size = BUNDLE.stat().st_size
+            self.send_response(200)
+            self.send_header("Content-Type", "application/gzip")
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            with BUNDLE.open("rb") as f:
+                shutil.copyfileobj(f, self.wfile)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 def main() -> int:
+    ensure_dirs()
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     if not BUNDLE.is_file():
         record("prerequisite: clashwrt bundle", BLOCKED, f"missing: {BUNDLE}")
@@ -67,9 +87,15 @@ def main() -> int:
         write_results_report(REPORT_PATH, "clashwrt", RESULTS,
                              metadata={"bundle": str(BUNDLE), "bundle_sha256": actual})
         return 2
+    missing = validate_prerequisites(ARCH, RELEASE)
+    if missing:
+        record("prerequisite: qemu/image", BLOCKED, "; ".join(missing))
+        write_results_report(REPORT_PATH, "clashwrt", RESULTS,
+                             metadata={"bundle": str(BUNDLE), "bundle_sha256": actual})
+        return 2
     record("prerequisite: clashwrt bundle", PASS, f"{BUNDLE} sha256={actual}")
 
-    handler = functools.partial(_Handler, directory=str(BUNDLE.parent))
+    handler = functools.partial(_Handler)
     httpd = http.server.ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -90,9 +116,11 @@ def main() -> int:
             # endpoint already served by the guest test harness (no internet).
             ("local_delay_patch",
              "f=/tmp/clashwrt-harness/guest/test-api.sh; "
-             "if grep -q 'delay Auto \"\\$PROBE_URL\"' \"$f\"; then echo LOCAL_OK; else "
-             "sed -i 's|delay Auto 2>&1|delay Auto \"$PROBE_URL\" 2>\\&1|' \"$f\"; fi; "
-             "grep -n 'apictl.sh\" delay Auto' \"$f\"", 30),
+             "if ! grep -q 'delay Auto \"\\$PROBE_URL\"' \"$f\"; then "
+             "sed -i 's|delay Auto 2>&1|delay Auto \"$PROBE_URL\" 2>\\&1|' \"$f\" || exit 1; "
+             "fi; "
+             "if grep -q 'apictl.sh\" delay Auto \"\\$PROBE_URL\"' \"$f\"; then "
+             "echo LOCAL_OK; else echo LOCAL_MISSING; exit 1; fi", 30),
             ("run-all", "sh /tmp/clashwrt-harness/guest/run-all.sh", 360),
         ]
         for name, command, timeout in steps:
@@ -103,18 +131,20 @@ def main() -> int:
                 break
             (LOG_DIR / f"vm-{name}.log").write_text(out)
             print(f"=== {name} rc={rc} ===\n{out[-6000:]}", flush=True)
+            lines = [line.strip() for line in out.replace("\r", "").splitlines()]
             if name == "local_delay_patch":
-                ok = rc == 0 and ("delay Auto \"$PROBE_URL\"" in out or "LOCAL_OK" in out)
+                ok = (rc == 0 and "LOCAL_OK" in lines
+                      and "LOCAL_MISSING" not in lines)
                 record(name, PASS if ok else FAIL, out[-500:])
             elif name == "run-all":
-                ok = rc == 0 and "ALL HARNESS CHECKS PASSED" in out and "FAIL:" not in out
+                ok = rc == 0 and "ALL HARNESS CHECKS PASSED" in lines and "FAIL:" not in out
                 record(name, PASS if ok else FAIL, out[-2000:])
             elif name == "install":
                 ok = rc == 0 and "/usr/bin/meow" in out
                 record(name, PASS if ok else FAIL, out[-800:])
             else:
                 record(name, PASS if rc == 0 else FAIL, out[-500:])
-            if rc != 0 and name in ("download", "extract", "install"):
+            if rc != 0 and name in ("download", "extract", "install", "local_delay_patch"):
                 break
         # Verify the guest suite saw no external-network dependency by checking
         # the local patch actually remained in the executed test file.
@@ -123,9 +153,14 @@ def main() -> int:
                 "grep -q 'delay Auto \"\\$PROBE_URL\"' /tmp/clashwrt-harness/guest/test-api.sh && echo LOCAL_PRESENT",
                 timeout=20,
             )
-            record("local_delay_endpoint_verified", PASS if rc == 0 and "LOCAL_PRESENT" in out else FAIL, out[-200:])
+            present = [line.strip() for line in out.replace("\r", "").splitlines()]
+            record("local_delay_endpoint_verified",
+                   PASS if rc == 0 and "LOCAL_PRESENT" in present else FAIL, out[-200:])
     except Exception as exc:
-        record("vm-execution", BLOCKED if "missing OpenWrt image" in str(exc) or "not found" in str(exc) else FAIL, repr(exc))
+        blocked = isinstance(exc, PrerequisiteError) or any(
+            token in str(exc) for token in ("missing OpenWrt image", "missing OpenWrt kernel", "not found")
+        )
+        record("vm-execution", BLOCKED if blocked else FAIL, repr(exc))
     finally:
         if vm is not None:
             try:
@@ -135,11 +170,16 @@ def main() -> int:
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=3)
-        record("cleanup-host-http", PASS, "local HTTP server stopped")
+        record("cleanup-host-http", PASS if not thread.is_alive() else FAIL,
+               "local HTTP server stopped")
     write_results_report(REPORT_PATH, "clashwrt", RESULTS,
                          metadata={"bundle": str(BUNDLE), "bundle_sha256": actual,
                                    "arch": ARCH, "release": RELEASE, "version": VERSION})
-    return 0 if all(r["status"] != FAIL for r in RESULTS) else 1
+    if any(r["status"] == FAIL for r in RESULTS):
+        return 1
+    if any(r["status"] == BLOCKED for r in RESULTS):
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

@@ -86,6 +86,7 @@ jobs:
             --test yaml_backend_test --test yaml_boundary_test
           cargo test -p meow-api --test api_test
           cargo test -p meow-dns --tests
+          cargo test -p meow-dns --tests --features quic-dns
           cargo test -p meow-transport --features xhttp --test xhttp_test
           cargo test -p meow-listener --all-features --lib udp_port_53
           cargo test -p meow-config --no-default-features --features ss --lib

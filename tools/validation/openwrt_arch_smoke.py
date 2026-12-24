@@ -3,10 +3,11 @@ import os, sys, time, json
 from pathlib import Path
 from validation_common import (
     WORK_ROOT, SHARE_DIR, RELEASE_DIST, HTTP_PORT, VERSION, PASS, FAIL, BLOCKED,
-    tool, write_results_report, cli_report_path,
+    tool, write_results_report, cli_report_path, ensure_dirs, publish_share,
+    ensure_share_server,
 )
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qvm import VM
+from qvm import VM, PrerequisiteError, validate_prerequisites
 
 ARCH = sys.argv[1]
 REL = sys.argv[2] if len(sys.argv) > 2 else "24.10.5"
@@ -22,7 +23,7 @@ else:
     raise SystemExit("arch?")
 NET_NAME = NET
 NET = tool(NET_NAME)
-PKG_DIR = Path(os.environ.get("MEOW_PKG_DIR", str(RELEASE_DIST)))
+PKG_DIR = Path(os.environ.get("MEOW_PKG_DIR", str(RELEASE_DIST))).expanduser()
 PKG_VERSION = os.environ.get("MEOW_PKG_VERSION", VERSION)
 GUEST_HTTP = f"http://10.0.2.2:{HTTP_PORT}"
 
@@ -47,12 +48,16 @@ def main():
             "upx": f"meow-tiny-upx-{PKG_VERSION}-r1_{OARCH}.apk",
         }
         pkgcmd = "apk"
+    ensure_dirs()
+    ensure_share_server()
     missing = []
     if not (os.path.isfile(NET) and os.access(NET, os.X_OK)):
         missing.append(("prerequisite: nettool", BLOCKED, f"not executable: {NET}"))
     for fn in pkgs.values():
         if not (PKG_DIR / fn).is_file():
             missing.append((f"prerequisite: package {fn}", BLOCKED, f"missing: {PKG_DIR / fn}"))
+    for miss in validate_prerequisites(ARCH, REL):
+        missing.append(("prerequisite: qemu/image", BLOCKED, miss))
     if missing:
         write_results_report(cli_report_path(f"smoke-{tag}"), "openwrt-arch-smoke",
                              [{"name": n, "status": s, "detail": d} for n, s, d in missing],
@@ -62,10 +67,7 @@ def main():
     SHARE_DIR.mkdir(parents=True, exist_ok=True)
     # publish nettool + packages into the shared HTTP directory
     for src in [Path(NET)] + [PKG_DIR / fn for fn in pkgs.values()]:
-        dst = SHARE_DIR / src.name
-        if os.path.lexists(dst):
-            os.remove(dst)
-        dst.symlink_to(src.resolve())
+        publish_share(src)
     # publish simple config
     cfg = "mixed-port: 17890\nmode: rule\nlog-level: info\nipv6: false\nallow-lan: false\nrules:\n  - MATCH,DIRECT\n"
     with open(f"{SHARE_DIR}/smoke-{tag}.yaml", "w") as f:
@@ -78,13 +80,13 @@ def main():
         rec("os_release", ("arm_cortex-a15" in out) or (ARCH in out) or ("mips" in out) or ("aarch64" in out), out[-200:])
         # upload nettool
         rc, out = run(f"wget -qO /tmp/nettool {GUEST_HTTP}/{NET_NAME} && chmod +x /tmp/nettool && /tmp/nettool --help >/dev/null && echo NET_OK", timeout=120)
-        rec("upload_nettool", "NET_OK" in out, out[-200:])
+        rec("upload_nettool", rc == 0 and "NET_OK" in out, out[-200:])
         rc, out = run(f"wget -qO /tmp/smoke.yaml {GUEST_HTTP}/smoke-{tag}.yaml && echo CFG_OK", timeout=60)
-        rec("upload_cfg", "CFG_OK" in out, out[-100:])
+        rec("upload_cfg", rc == 0 and "CFG_OK" in out, out[-100:])
         labels = []
         for k, fn in pkgs.items():
             rc, out = run(f"wget -qO /tmp/{fn} {GUEST_HTTP}/{fn} && echo DL_{k}_OK", timeout=120)
-            rec(f"download_{k}", f"DL_{k}_OK" in out, out[-150:])
+            rec(f"download_{k}", rc == 0 and f"DL_{k}_OK" in out, out[-150:])
         def install(k):
             fn = pkgs[k]
             if pkgcmd == "opkg":

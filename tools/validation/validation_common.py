@@ -14,8 +14,12 @@ servers live outside the repository under `MEOW_VALIDATION_ROOT` (default
 """
 from __future__ import annotations
 
+import atexit
 import dataclasses
+import errno
+import functools
 import hashlib
+import http.server
 import json
 import os
 import platform
@@ -23,6 +27,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Iterable
@@ -74,7 +79,7 @@ def tool(name: str) -> str:
     """Resolve a third-party test tool (nettool, xray, ss, hysteria, ...)."""
     env_key = "MEOW_" + name.upper().replace("-", "_").replace(".", "_")
     if os.environ.get(env_key):
-        return os.environ[env_key]
+        return str(Path(os.environ[env_key]).expanduser())
     for candidate in (TOOLS_DIR / name, TOOLS_DIR / "bin" / name):
         if candidate.is_file():
             return str(candidate)
@@ -354,6 +359,52 @@ def prune_old_work(root: Path, *, max_age_hours: float = 24.0) -> None:
             pass
 
 
+_SHARE_SERVER: Any = None
+
+
+def ensure_share_server() -> None:
+    """Serve SHARE_DIR on HTTP_PORT for guest slirp downloads if not already.
+
+    An externally started server on the same port is reused (bind EADDRINUSE)
+    so scripts and run_ram_matrix can run standalone without double-serving.
+    """
+    global _SHARE_SERVER
+    if _SHARE_SERVER is not None:
+        return
+    SHARE_DIR.mkdir(parents=True, exist_ok=True)
+
+    class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            pass
+
+    handler = functools.partial(_QuietHandler, directory=str(SHARE_DIR))
+    try:
+        httpd = http.server.ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), handler)
+    except OSError as exc:
+        if exc.errno in (errno.EADDRINUSE, errno.EACCES):
+            return
+        raise
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    def close() -> None:
+        try:
+            httpd.shutdown()
+        except Exception:
+            pass
+        try:
+            httpd.server_close()
+        except Exception:
+            pass
+        try:
+            thread.join(timeout=3)
+        except Exception:
+            pass
+
+    atexit.register(close)
+    _SHARE_SERVER = close
+
+
 def ensure_dirs() -> None:
     for p in (VALIDATION_ROOT, WORK_ROOT, SHARE_DIR, VM_ROOT):
         p.mkdir(parents=True, exist_ok=True)
@@ -362,8 +413,20 @@ def ensure_dirs() -> None:
 def cli_report_path(default_name: str) -> Path:
     env = os.environ.get("MEOW_REPORT")
     if env:
-        return Path(env)
+        return Path(env).expanduser()
     return WORK_ROOT / f"{default_name}.json"
+
+
+def publish_share(src: str | os.PathLike[str], name: str | None = None) -> Path:
+    """Atomically publish a host file into SHARE_DIR for guest HTTP downloads."""
+    SHARE_DIR.mkdir(parents=True, exist_ok=True)
+    source = Path(src).expanduser().resolve()
+    name = name or source.name
+    dst = SHARE_DIR / name
+    tmp = SHARE_DIR / f".{name}.{os.getpid()}.{int(time.time() * 1e6)}.tmp"
+    os.symlink(source, tmp)
+    os.replace(tmp, dst)
+    return dst
 
 
 def write_results_report(
@@ -383,10 +446,13 @@ def write_results_report(
             status = item.get("status")
             if not status:
                 status = PASS if item.get("ok") else FAIL
+            status = str(status).upper()
+            if status not in STATUSES:
+                raise ValueError(f"invalid status {status!r} in result {item.get('name', 'unnamed')!r}")
             records.append(
                 {
                     "name": str(item.get("name", "unnamed")),
-                    "status": str(status).upper(),
+                    "status": status,
                     "detail": str(item.get("detail", ""))[:2000],
                     **{
                         k: v
@@ -409,7 +475,7 @@ def write_results_report(
             records.append({"name": str(item), "status": FAIL, "detail": "unrecognized result"})
     counts = {s: 0 for s in STATUSES}
     for r in records:
-        counts[r["status"]] = counts.get(r["status"], 0) + 1
+        counts[r["status"]] += 1
     if counts[FAIL]:
         verdict = FAIL
     elif counts[BLOCKED]:

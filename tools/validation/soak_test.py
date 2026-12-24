@@ -6,18 +6,25 @@ variables; no artefacts are written inside the repository.  Error counts are
 split into intentional restart windows, intentional cold-reload cancellation
 windows, and unexplained failures (which fail the run).
 """
-import os, sys, time, socket, struct, subprocess, threading, json, shutil, signal, urllib.request, re, random
+import os, sys, time, socket, struct, subprocess, threading, json, shutil, signal, urllib.request, re, random, shlex
 from validation_common import (
     REPO_ROOT, SERVERS_DIR, WORK_ROOT, VERSION, PASS, FAIL, BLOCKED, SKIP,
     NOT_APPLICABLE, sha256_file, tool, write_results_report,
 )
 
-ROOT = os.environ.get("MEOW_SOAK_DIR", os.path.join(WORK_ROOT, "soak"))
-SRV = os.environ.get("MEOW_HARNESS_SERVERS", str(SERVERS_DIR))
+ROOT = os.path.expanduser(os.environ.get("MEOW_SOAK_DIR", os.path.join(WORK_ROOT, "soak")))
+SRV = os.path.expanduser(os.environ.get("MEOW_HARNESS_SERVERS", str(SERVERS_DIR)))
 NET = tool("nettool-linux-amd64")
-MEOW = os.environ.get("MEOW_BINARY") or (sys.argv[1] if len(sys.argv) > 1 else str(REPO_ROOT / "target/release/meow"))
+MEOW = os.path.expanduser(
+    os.environ.get("MEOW_BINARY")
+    or (sys.argv[1] if len(sys.argv) > 1 else str(REPO_ROOT / "target/release/meow"))
+)
+# Optional exec prefix for foreign-arch static release binaries, e.g.
+# MEOW_BINARY_PREFIX="qemu-aarch64 -cpu cortex-a53". The SHA-256 binding and
+# metadata still hash the real MEOW binary, not an emulator wrapper.
+MEOW_PREFIX = shlex.split(os.environ.get("MEOW_BINARY_PREFIX", ""))
 DURATION = int(os.environ.get("MEOW_DURATION", sys.argv[2] if len(sys.argv) > 2 else "3600"))
-REPORT_PATH = os.environ.get("MEOW_REPORT", os.path.join(ROOT, "summary.json"))
+REPORT_PATH = os.path.expanduser(os.environ.get("MEOW_REPORT", os.path.join(ROOT, "summary.json")))
 os.makedirs(ROOT, exist_ok=True)
 
 MIXED = 17890
@@ -333,40 +340,76 @@ def main():
     shutil.rmtree(ROOT)
     os.makedirs(ROOT, exist_ok=True)
     home = f"{ROOT}/home"; os.makedirs(home, exist_ok=True)
-    # start servers/targets
-    for i in range(NNODES):
-        start_proc(f"tcp-echo-{i}", [NET, "tcp-echo", "--listen", f"127.0.0.1:{TARGET_TCP_BASE+i}", "--half-close"], log=False)
-    for i in range(2):
-        start_proc(f"udp-echo-{i}", [NET, "udp-echo", "--listen", f"127.0.0.1:{TARGET_UDP_BASE+i}"], log=False)
-    xray_cmd = [f"{SRV}/bin/xray", "run", "-c", f"{SRV}/configs/xray-server.json"]
-    hy2_cmd = [f"{SRV}/bin/hysteria", "server", "--disable-update-check", "-c", f"{SRV}/configs/hysteria2.yaml"]
-    start_proc("xray", xray_cmd)
-    start_proc("hy2", hy2_cmd)
-    mdns = MockDNS(19353)
-    for _p in (10443, 10444, 10445, 10446, 10447, 10448):
-        wait_tcp("127.0.0.1", _p, 15)
-    time.sleep(1.5)
-    dead = [name for name, (p, _, _) in procs.items() if p.poll() is not None]
-    if dead:
-        detail = f"managed helper exited during startup (port conflict or missing config): {dead}"
-        for name in list(procs.keys()):
-            stop_proc(name)
-        write_results_report(
-            REPORT_PATH, "soak",
-            [{"name": "startup: managed helpers", "status": FAIL, "detail": detail}],
-            binary=MEOW, target=os.environ.get("MEOW_TARGET"), profile=os.environ.get("MEOW_PROFILE"),
-        )
-        print(detail, flush=True)
-        sys.exit(1)
     nodes = load_nodes()
     cfg0 = make_config(nodes, 0)
-    with open(f"{ROOT}/config.yaml", "w") as f: f.write(cfg0)
-    mlog = open(f"{ROOT}/meow.log", "w")
-    meow = subprocess.Popen([MEOW, "-d", home, "-f", f"{ROOT}/config.yaml"], stdout=mlog, stderr=subprocess.STDOUT)
-    ok = wait_tcp("127.0.0.1", MIXED, 15)
-    print(f"soak start: meow pid={meow.pid} mixed_ok={ok} duration={DURATION}s", flush=True)
-    if not ok:
-        print(open(f"{ROOT}/meow.log").read()[-2000:]); sys.exit(1)
+    # start servers/targets
+    mdns = None
+    meow = None
+    mlog = None
+    try:
+        for i in range(NNODES):
+            start_proc(f"tcp-echo-{i}", [NET, "tcp-echo", "--listen", f"127.0.0.1:{TARGET_TCP_BASE+i}", "--half-close"], log=False)
+        for i in range(2):
+            start_proc(f"udp-echo-{i}", [NET, "udp-echo", "--listen", f"127.0.0.1:{TARGET_UDP_BASE+i}"], log=False)
+        xray_cmd = [f"{SRV}/bin/xray", "run", "-c", f"{SRV}/configs/xray-server.json"]
+        hy2_cmd = [f"{SRV}/bin/hysteria", "server", "--disable-update-check", "-c", f"{SRV}/configs/hysteria2.yaml"]
+        start_proc("xray", xray_cmd)
+        start_proc("hy2", hy2_cmd)
+        mdns = MockDNS(19353)
+        for _p in (10443, 10444, 10445, 10446, 10447, 10448):
+            wait_tcp("127.0.0.1", _p, 15)
+        time.sleep(1.5)
+        dead = [name for name, (p, _, _) in procs.items() if p.poll() is not None]
+        if dead:
+            raise RuntimeError(f"managed helper exited during startup (port conflict or missing config): {dead}")
+        with open(f"{ROOT}/config.yaml", "w") as f:
+            f.write(cfg0)
+        mlog = open(f"{ROOT}/meow.log", "w")
+        meow = subprocess.Popen(
+            [*MEOW_PREFIX, MEOW, "-d", home, "-f", f"{ROOT}/config.yaml"],
+            stdout=mlog,
+            stderr=subprocess.STDOUT,
+        )
+        ok = wait_tcp("127.0.0.1", MIXED, 15)
+        print(f"soak start: meow pid={meow.pid} mixed_ok={ok} duration={DURATION}s", flush=True)
+        if not ok:
+            raise RuntimeError("meow mixed listener did not start")
+    except Exception as exc:
+        if meow is not None and meow.poll() is None:
+            meow.terminate()
+            try:
+                meow.wait(timeout=5)
+            except Exception:
+                meow.kill()
+                meow.wait()
+        if mlog is not None:
+            try:
+                mlog.close()
+            except Exception:
+                pass
+        if mdns is not None:
+            mdns.close()
+        cleanup_ok = True
+        for name in list(procs.keys()):
+            cleanup_ok = stop_proc(name) and cleanup_ok
+        try:
+            log_tail = open(f"{ROOT}/meow.log", errors="ignore").read()[-2000:]
+        except Exception:
+            log_tail = ""
+        write_results_report(
+            REPORT_PATH, "soak",
+            [
+                {"name": "startup", "status": FAIL, "detail": repr(exc)},
+                {"name": "cleanup_processes", "status": PASS if cleanup_ok else FAIL,
+                 "detail": f"live_spawned={sum(1 for p, _, _ in procs.values() if p.poll() is None)}"},
+            ],
+            binary=MEOW, target=os.environ.get("MEOW_TARGET"), profile=os.environ.get("MEOW_PROFILE"),
+            metadata={"startup_error": repr(exc), "meow_log_tail": log_tail},
+        )
+        print("SOAK_STARTUP_FAILED", repr(exc), flush=True)
+        if log_tail:
+            print(log_tail, flush=True)
+        sys.exit(1)
     stats = {"tcp_ok": 0, "tcp_fail": 0, "tcp_bytes": 0, "udp_ok": 0, "udp_fail": 0, "udp_bytes": 0,
              "dns_ok": 0, "dns_fail": 0, "abrupt": 0, "err": 0}
     stop = threading.Event()
@@ -426,7 +469,8 @@ def main():
                     # Cold reload cancels tracked TCP flows by design; tag a
                     # short window so unexplained networking errors remain
                     # distinct from expected in-flight cancellation.
-                    reload_windows.append((t0 - 0.5, time.time() + 3.0))
+                    # Store the raw window; error_class applies the tolerance once.
+                    reload_windows.append((t0, time.time()))
                 else:
                     reloads_fail += 1
                 last_reload = elapsed
@@ -518,6 +562,7 @@ def main():
             "reloads_fail": reloads_fail, "restarts": restarts, "error_count": error_total,
             "error_classes": counts_by_class, "errors": classified[:100], "samples": len(samples),
             "restart_windows": restart_windows, "reload_windows": reload_windows,
+            "binary_prefix": MEOW_PREFIX,
         }
         report_path = write_results_report(
             REPORT_PATH, "soak", results, binary=MEOW,

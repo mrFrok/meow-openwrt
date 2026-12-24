@@ -10,15 +10,15 @@ appended to `errors` and fail the run instead of being silently ignored.
 import os, sys, time, json, socket, struct, subprocess, signal, re, threading
 from pathlib import Path
 from validation_common import (
-    WORK_ROOT, SHARE_DIR, RELEASE_DIST, HTTP_PORT, VERSION, tool,
+    WORK_ROOT, SHARE_DIR, RELEASE_DIST, HTTP_PORT, VERSION, tool, publish_share,
     PASS, FAIL, BLOCKED, SKIP, NOT_APPLICABLE, repo_metadata, sha256_file,
-    write_results_report,
+    write_results_report, ensure_share_server,
 )
-from qvm import VM
+from qvm import VM, PrerequisiteError, validate_prerequisites
 
 NET = tool("nettool-linux-amd64")
 NET_G = tool("nettool-linux-arm64")
-PKG_DIR = Path(os.environ.get("MEOW_PKG_DIR", str(RELEASE_DIST)))
+PKG_DIR = Path(os.environ.get("MEOW_PKG_DIR", str(RELEASE_DIST))).expanduser()
 PKG_VERSION = os.environ.get("MEOW_PKG_VERSION", VERSION)
 RAM_ARCH = os.environ.get("RAM_ARCH", "aarch64")
 OARCH = os.environ.get("RAM_OARCH", {
@@ -109,6 +109,7 @@ def main():
               "errors": [], "blocked": [], "results": []}
     pkg_override = os.environ.get("MEOW_PACKAGE_FILE")
     if pkg_override:
+        pkg_override = os.path.expanduser(pkg_override)
         pkg = os.path.basename(pkg_override)
         pkg_src = Path(pkg_override)
     else:
@@ -123,6 +124,8 @@ def main():
             result["blocked"].append(f"missing executable {name}: {path}")
     if not pkg_src.is_file():
         result["blocked"].append(f"missing package {pkg}: {pkg_src}")
+    for miss in validate_prerequisites(RAM_ARCH, "24.10.5"):
+        result["blocked"].append(miss)
     if result["blocked"]:
         out_path = os.environ.get("MEOW_RAM_RESULT", os.path.join(str(WORK_ROOT), f"ram-{tag}.json"))
         Path(out_path).parent.mkdir(parents=True, exist_ok=True)
@@ -137,11 +140,9 @@ def main():
         print("BLOCKED", result["blocked"], flush=True)
         sys.exit(2)
     Path(SHARE_DIR).mkdir(parents=True, exist_ok=True)
-    for link_name, src in ((f"nettool-linux-arm64", NET_G), (pkg, str(pkg_src))):
-        dst = os.path.join(str(SHARE_DIR), link_name)
-        if os.path.lexists(dst):
-            os.remove(dst)
-        os.symlink(os.path.abspath(src), dst)
+    ensure_share_server()
+    for link_name, src in (("nettool-linux-arm64", NET_G), (pkg, str(pkg_src))):
+        publish_share(src, link_name)
     # host targets
     targets = []
     for cmd in [
@@ -151,6 +152,7 @@ def main():
     ]:
         targets.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     time.sleep(0.3)
+    instance_image = None
     try:
         # publish nettool + config
         cfg = """mixed-port: 17890
@@ -176,6 +178,7 @@ rules:
             f.write(cfg)
         with VM(RAM_ARCH, "24.10.5", mem=mem, smp=1, name=f"ram-{RAM_ARCH}-{tag}",
                 hostfwd=[(host_mixed, 17890), (host_dns, 1053)]) as vm:
+            instance_image = vm.image
             vm.wait_net(timeout=180)
             # stop non-essential OpenWrt services so the 64/128 MiB guest can
             # approach the router's minimal footprint (the default armsr image
@@ -209,8 +212,8 @@ rules:
             idle = parse_rss(out)
             result["idle"] = idle
             print(f"[{tag}] idle {idle}", flush=True)
-            # check meminfo/dmesg helper
-            peak = dict(idle)
+            peak = {}
+
             def record_sample(vals):
                 for k, v in vals.items():
                     if k in ("VmRSS", "Pss", "VmHWM") and v > peak.get(k, 0):
@@ -219,6 +222,8 @@ rules:
                         peak["MemAvailableMin"] = v
                     if k in ("Threads", "FDs"):
                         peak[k] = max(peak.get(k, 0), v)
+
+            record_sample(idle)
             # fake-ip churn baseline
             dns_ok = 0
             for i in range(50):
@@ -226,6 +231,8 @@ rules:
                 if rc_ == 0 and ip and ip.startswith("198.18."):
                     dns_ok += 1
             result["dns_init_ok"] = dns_ok
+            if dns_ok != 50:
+                result["errors"].append(f"dns init: {dns_ok}/50 fake-IP queries succeeded")
             stages_res = []
             for n in stages:
                 # Loadgen: N total connections, capped in-flight (TCG/slirp
@@ -267,6 +274,8 @@ rules:
                     rc_, an, ip = dns_query(host_dns, f"s{n}-{i}.ram.test", 0x2000 + n + i)
                     if rc_ == 0 and ip and ip.startswith("198.18."):
                         dns_ok_s += 1
+                if dns_ok_s != 100:
+                    result["errors"].append(f"stage {n}: dns fake-IP {dns_ok_s}/100")
                 rc, out = run_guest(vm, sample_cmd(), timeout=30)
                 post = parse_rss(out); record_sample(post)
                 mpid = re.search(r"(?m)^PID=(\d+)\s*$", out)
@@ -284,6 +293,7 @@ rules:
                     load_error = (f"stage {n}: loadgen rc={lp.returncode} "
                                   f"timeout={load_timeout_s}s summary={summary_line[-240:]}")
                     result["errors"].append(load_error)
+                all_vals = samples + ([post] if post else [])
                 stage_rec = {"n": n, "load_rc": lp.returncode,
                              "load_timeout_s": load_timeout_s,
                              "load_error": load_error,
@@ -291,10 +301,10 @@ rules:
                              "load_stats": stat_m,
                              "load_out": (lout or "")[-400:],
                              "load_err": (lerr or "")[-200:], "samples": len(samples),
-                             "max_rss": max((s.get("VmRSS", 0) for s in samples), default=0),
-                             "max_pss": max((s.get("Pss", 0) for s in samples), default=0),
-                             "pss_available": any("Pss" in s for s in samples),
-                             "min_avail": min((s.get("MemAvailable", 0) for s in samples), default=0),
+                             "max_rss": max((s.get("VmRSS", 0) for s in all_vals), default=0),
+                             "max_pss": max((s.get("Pss", 0) for s in all_vals), default=0),
+                             "pss_available": any("Pss" in s for s in all_vals),
+                             "min_avail": min((s.get("MemAvailable") for s in all_vals if "MemAvailable" in s), default=0),
                              "post": post, "alive": alive, "dns_ok": dns_ok_s}
                 stages_res.append(stage_rec)
                 print(f"[{tag}] stage {n}: rc={lp.returncode} alive={alive} maxRSS={stage_rec['max_rss']}kB maxPSS={stage_rec['max_pss']}kB timeout={load_timeout_s}s minAvail={stage_rec['min_avail']}kB post={post} dns={dns_ok_s}/100", flush=True)
@@ -314,7 +324,7 @@ rules:
             rc, oom = run_guest(vm, "echo DMESG_OOM=$(dmesg | grep -ci -E 'out of memory|oom-kill|killed process'); echo LOG_OOM=$(logread | grep -ci -E 'out of memory|oom-kill|killed process')", timeout=30)
             result["oom"] = oom.strip()[-400:]
             nums = re.findall(r"(?:DMESG_OOM|LOG_OOM)=(\d+)", oom)
-            result["oom_count"] = int(nums[0]) if nums else None
+            result["oom_count"] = sum(int(n) for n in nums) if nums else None
             # check process alive and file store
             rc, out = run_guest(vm, "pidof meow; ls -l /tmp/mhome/fakeip-v4.json 2>/dev/null || echo NO_FILE", timeout=30)
             result["after"] = out.strip()[-300:]
@@ -325,6 +335,9 @@ rules:
             result["filestore_flush_on_sigterm"] = ("FLUSH_OK" in out_lines and "FLUSH_MISSING" not in out_lines)
             print(f"[{tag}] settle {result['settle']} after {result['after']}", flush=True)
             print(f"[{tag}] stop flush={result['filestore_flush_on_sigterm']} oom={result.get('oom_count')}", flush=True)
+    except PrerequisiteError as e:
+        result["blocked"].append(str(e))
+        print(f"[{tag}] BLOCKED {e}", flush=True)
     except Exception as e:
         result["errors"].append(f"exception: {e!r}")
         print(f"[{tag}] ERROR {e!r}", flush=True)
@@ -339,6 +352,8 @@ rules:
                     except Exception: pass
     cleanup_ok = all(t.poll() is not None for t in targets)
     result["cleanup_ok"] = cleanup_ok
+    result["vm_image_cleaned"] = bool(instance_image) and not Path(instance_image).exists()
+    result["vm_instance_created"] = instance_image is not None
     result["binary_package"] = str(pkg_src)
     result["binary_package_sha256"] = sha256_file(pkg_src) if pkg_src.is_file() else None
     result["metadata"] = {
@@ -348,10 +363,20 @@ rules:
         "arch": RAM_ARCH,
         "profile": profile,
     }
-    rows = [{"name": "vm-load-and-dns", "status": PASS if not result["errors"] or all("stage" in e for e in result["errors"]) else FAIL,
-             "detail": "; ".join(e for e in result["errors"] if "stage" not in e)[:1200]}]
+    rows = []
+    if result.get("blocked"):
+        rows = [{"name": f"prerequisite: {b}", "status": BLOCKED, "detail": b}
+                for b in result["blocked"]]
+    else:
+        rows.append({
+            "name": "vm-load-and-dns",
+            "status": PASS if not result["errors"] and result.get("dns_init_ok") == 50 else FAIL,
+            "detail": "; ".join(result["errors"])[:1200]
+            or f"dns_init_ok={result.get('dns_init_ok')}",
+        })
     for s in result.get("stages_res", []):
-        st = PASS if s.get("load_rc") == 0 and s.get("alive") else FAIL
+        st = PASS if (s.get("load_rc") == 0 and s.get("alive")
+                      and not s.get("load_error") and s.get("dns_ok") == 100) else FAIL
         rows.append({"name": f"stage:{s['n']}", "status": st,
                      "detail": json.dumps({
                          "load_rc": s.get("load_rc"), "load_timeout_s": s.get("load_timeout_s"),
@@ -374,10 +399,18 @@ rules:
         rows.append({"name": "filestore-flush-sigterm",
                      "status": PASS if result["filestore_flush_on_sigterm"] else FAIL,
                      "detail": f"flush={result['filestore_flush_on_sigterm']}"})
-    rows.append({"name": "cleanup", "status": PASS if cleanup_ok else FAIL,
-                 "detail": f"targets_alive={sum(1 for t in targets if t.poll() is None)}"})
+    if result.get("blocked"):
+        rows.append({"name": "cleanup", "status": PASS if cleanup_ok else FAIL,
+                     "detail": f"targets_alive={sum(1 for t in targets if t.poll() is None)} "
+                               "vm_instance_created=False"})
+    else:
+        rows.append({"name": "cleanup",
+                     "status": PASS if cleanup_ok and result["vm_image_cleaned"] else FAIL,
+                     "detail": f"targets_alive={sum(1 for t in targets if t.poll() is None)} "
+                               f"vm_image_cleaned={result['vm_image_cleaned']}"})
     result["results"] = rows
-    result["verdict"] = FAIL if any(r["status"] == FAIL for r in rows) else PASS
+    result["verdict"] = (FAIL if any(r["status"] == FAIL for r in rows)
+                         else BLOCKED if any(r["status"] == BLOCKED for r in rows) else PASS)
     out_path = os.environ.get("MEOW_RAM_RESULT", os.path.join(str(WORK_ROOT), f"ram-{tag}.json"))
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "w") as f:
@@ -390,6 +423,8 @@ rules:
     print("RESULT_FILE", out_path, flush=True)
     if result["verdict"] == FAIL:
         sys.exit(1)
+    if result["verdict"] == BLOCKED:
+        sys.exit(2)
 
 if __name__ == "__main__":
     main()
