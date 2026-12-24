@@ -1,5 +1,20 @@
 # meow-openwrt benchmarks
 
+## 2026-12-24 RSS investigation (allocator policy unchanged)
+
+A native `x86_64` glibc soak showed RSS growing 68 → 345 MiB, but isolated
+workloads traced the dominant cause to **XHTTP packet-up half-close linger**,
+not glibc arenas: per-connection relay buffers stay alive for the 30 s
+`RELAY_HALF_CLOSE_LINGER` while the packet-up download GET has no end marker.
+A 25–36 s packet-up-only run reached 174 MiB RSS / 1251 sockets natively and
+168 MiB / 1150 sockets against the static `aarch64` release binary under
+`qemu-aarch64`; all other isolated workloads stayed near 20–40 MiB. Glibc
+arenas added a secondary effect (mixed 120 s: 133 MiB default vs 100 MiB with
+`MALLOC_ARENA_MAX=2`). The static OpenWrt direct TCP/UDP/DNS RAM matrix stayed
+at 6.8–15.1 MiB RSS. `mimalloc` therefore stays opt-in for all OpenWrt
+profiles; see [`docs/specs/runtime-reliability.md`](../docs/specs/runtime-reliability.md)
+for the measurements and shutdown/reload contracts.
+
 ## Binary size, mipsel_24kc (SDK snapshot mt7621, rust 1.96, 2026-11-01)
 
 Built with `bench/size-sdk.sh` (package `openwrt/package/meow`), stripped, opt-level z, LTO, cgu=1.

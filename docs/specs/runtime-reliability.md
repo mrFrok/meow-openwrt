@@ -1,0 +1,171 @@
+# Runtime reliability: VLESS deferred writes, Fake-IP shutdown and reload expectations
+
+Status: Implemented (2026-12-24)
+Owner: engineering
+Scope: `meow-proxy` VLESS, `meow-dns` FileStore/DnsServer, `meow-app` shutdown, `meow-api` reload path.
+
+## VLESS deferred request write
+
+`VlessConn::new_deferred` / `new_mux_deferred` defer the request header until
+the first write so plain TCP coalesces header + first payload and Vision can
+pad the header inside the first record. The connection must preserve these
+invariants across `Poll::Pending`, cancellation and half-close:
+
+- A parked **bare header** (`header_only_pending`) is replayed verbatim before
+  a later payload write; coalescing then would replace a stashing transport's
+  exact stashed buffer (gRPC `GunStream`, H2 `H2Stream` reject changed
+  buffers).
+- A parked **header + payload** write (`header_write_pending`,
+  `pending_coalesced`) is replayed with the exact coalesced bytes. A same-buffer
+  retry receives credit only for the payload bytes accepted; a different
+  buffer after cancellation replays the parked bytes once and then writes the
+  new payload instead of tripping the stashing transport's `InvalidInput`.
+- Concurrent read/flush tasks never emit the bare header over a parked
+  header+payload write; they park and are woken through a shared proxy waker
+  (`HeaderWaiters`) so a secondary poll cannot overwrite the original writer's
+  waker. No task is stranded.
+- `poll_shutdown` replays all parked bytes to completion even on non-stashing
+  inner streams (plain TCP/WS), including partial writes, before flush and
+  socket shutdown. A second shutdown is a no-op once the pending data is
+  drained.
+- `poll_read` with a zero-capacity `ReadBuf` returns `Ready(Ok(()))` without
+  touching the deferred header or response bytes.
+- Response-header consumption stays cancel-safe (position/addon progress
+  survives `Pending`), and a fast-path response version mismatch latches
+  `response_pos = 2` so subsequent polls report the same error.
+
+Deterministic tests live in `crates/meow-proxy/src/vless/conn.rs`
+(`deferred_pending_write_*`, `deferred_header_only_*`,
+`deferred_pending_shutdown_*`, `deferred_pending_write_after_cancel_*`,
+`zero_capacity_read_*`, `fast_path_version_mismatch_*`).
+
+## Fake-IP FileStore graceful shutdown
+
+Shutdown order is intentional and serialized with runtime configuration
+mutations (`meow_api::routes::CONFIG_MUTATION`):
+
+1. Stop accepting new DNS queries: `BoundDnsServer` stop channel stops the UDP
+   receive loop and TCP accept loop; idle TCP clients are closed.
+2. Drain already-accepted DNS work: UDP query tasks, local hook blocking tasks
+   and TCP clients are tracked in `JoinSet`s and drained up to a bounded
+   deadline; remaining async work is aborted before shutdown returns. UDP and
+   TCP sockets are released when the server task completes.
+3. Freeze persistence: `Resolver::shutdown_fake_ip` takes each `FileStore`'s
+   lifecycle write lock (`closed = true`), rejecting all later
+   `put`/`del_by_ip`/`flush`/`put_state` mutations. In-flight mutations finish
+   before the lock is acquired.
+4. Persist the final snapshot: the background debounce task is aborted and any
+   in-flight persist is awaited through `persist_lock`; dirty state is
+   serialized and written to a unique sibling temp file, `fsync`ed, atomically
+   renamed over the target, then the parent directory is `fsync`ed.
+5. Release resources: `Drop` is idempotent, retries a previously failed final
+   persist, and always drops the debounce task handle.
+
+Error handling:
+
+- Write, file fsync, rename, or directory fsync failure returns an error;
+  shutdown logs `errors` and `FileStore` keeps `dirty = true` so a later
+  shutdown/Drop retries.
+- A failed write/rename never deletes the old target snapshot; the temp file
+  is removed. `fsync` on a directory returning `EINVAL`/`ENOTSUP` (e.g. some
+  pseudo filesystems) is treated as unsupported; real I/O errors propagate.
+- Debounce write failures retry after a bounded backoff instead of clearing
+  the dirty flag.
+- Corrupt snapshots warn and start from an empty state; a read-only open does
+  not overwrite the corrupt file. A later mutation atomically replaces it.
+
+Tests: `crates/meow-dns/src/fakeip.rs` shutdown/freeze/failure/corrupt/race
+tests and `crates/meow-dns/src/server_admission_tests.rs`
+`graceful_stop_releases_sockets_and_drains_idle_tcp_clients`.
+
+## Hysteria2 UDP_GRO review (commit `4230c9a6`)
+
+`recvmsg_gro` treats `MSG_TRUNC`/`MSG_CTRUNC`, `n > buf.len()`, and a
+`UDP_GRO` control message with a non-positive/invalid segment size as an
+untrustworthy aggregate: it returns an empty successful receive (`n = 0`) and
+does not pass the cut payload to quiche, letting QUIC retransmit. Valid GRO
+runs are split with `gro_chunk_len`, clamped to at least 1, so a zero segment
+cannot panic `chunks_mut`; plain datagrams without a GRO cmsg stay one packet.
+Loopback runtime tests cover kernel GSO->GRO splitting, plain datagrams,
+truncation drop and socket usability after a drop.
+
+Interaction with the merged upstream PRs `#1240`, `#1241`, `#1242` is clean:
+the merge did not change `crates/meow-proxy/src/hysteria2/driver.rs` or
+`udp_io.rs`, and the VLESS/WireGuard/chained-proxy changes do not touch the
+GRO receive path. Further upstream PRs are not auto-merged; re-review any
+hysteria2 change against the fork's GRO/truncation guards before merging.
+
+## XHTTP and cold config reload expectations
+
+`PUT /configs` is a cold reload: the route table is published atomically and
+tracked TCP flows are cancelled immediately (see
+[api-config-reload.md](api-config-reload.md)). This includes active VLESS
+connections carrying XHTTP `stream-one`, `stream-up` and `packet-up` tunnels.
+An in-flight transfer can therefore see an EOF/reset at the reload boundary;
+that is expected cancellation, not a transport corruption bug. New connections
+after publication use the new rules/proxies and succeed.
+
+Validation reports separate:
+
+- errors inside an intentional server-restart window,
+- errors inside a cold-reload cancellation window,
+- all remaining **unexplained** errors, which fail the soak verdict.
+
+Concurrent reloads and shutdown serialize on `CONFIG_MUTATION`; shutdown takes
+the standalone DNS server handle out of the shared slot and drains it before
+freezing fake-IP persistence. Invalid configs return 400 without cancelling
+the active routing; reloading the unchanged config is idempotent.
+
+## RSS investigation: XHTTP packet-up half-close linger vs allocator
+
+The native soak binary that showed RSS 68→345 MiB was an x86_64 dynamically
+linked glibc PIE with the default `full` feature set: `alloc-mimalloc` and
+`dhat-heap` are opt-in and were not compiled in, so Rust `System`, BoringSSL
+and quiche all used glibc malloc. OpenWrt `tiny`/`lightweight`/`full`/`full-be`
+static musl packages likewise do not enable `alloc-mimalloc`; their Rust and C
+allocations use musl mallocng.
+
+Isolated 25–36 s native runs of the same binary, one workload at a time,
+showed:
+
+| workload | RSS (last sample) | open sockets (last sample) |
+|---|---:|---:|
+| DIRECT TCP churn | 24.4 MiB | 7 |
+| gRPC TCP churn | 38.1 MiB | 56 |
+| XHTTP stream-up | 40.2 MiB | 56 |
+| Hysteria2 TCP | 28.1 MiB | 11 |
+| DIRECT UDP | 22.4 MiB | 7 |
+| Hysteria2 UDP | 24.7 MiB | 11 |
+| DNS fake-IP only | 20.1 MiB | 7 |
+| **XHTTP packet-up** | **174.0 MiB** | **1251** |
+
+The packet-up transport had one leaked socket per completed test. Packet-up
+has separate upload POST requests and one long-lived download GET; after the
+inbound client closes, the upload pipe closes (half-close) while the download
+GET has no end-of-stream marker in the protocol. The relay's documented
+`RELAY_HALF_CLOSE_LINGER` (30 s) therefore keeps the relay future and both
+64 KiB upgraded relay scratch buffers alive for 30 s. At the soak churn rate
+(~35 packet-up connections/s in isolation, ~1/5 of mixed churn) this pins
+approximately `rate × 30 s` connections; the 1251 sockets × ~139 KiB mirrors
+the measured RSS. This is explicit per-connection memory, not a Rust heap
+leak and not primarily glibc fragmentation. The 30 s linger is intentional
+for TCP half-close; shortening it or changing packet-up close semantics needs
+an external-peer reference check first, so the policy is left unchanged.
+
+The same packet-up-only run against the static `meow-full-aarch64` release
+binary under `qemu-aarch64` (25 s) reached 168.1 MiB host `/proc/<pid>/status`
+RSS with 1150 open sockets; host qemu RSS includes emulator overhead, but the
+per-connection growth matches the native result, confirming the cause is the
+static release's explicit connection buffers rather than glibc-specific
+behaviour.
+
+Allocator effect is secondary: a 120 s mixed run rose to 133 MiB with the
+default glibc arenas and to 100 MiB with `MALLOC_ARENA_MAX=2`, while the
+packet-up workload's explicit buffers dominate whenever packet-up is active.
+The static OpenWrt RAM matrix (direct TCP/UDP/DNS, no packet-up) measured
+6.8–15.1 MiB RSS across 12 runs with zero OOM and successful FileStore
+shutdown persistence. Therefore `mimalloc` remains opt-in (as recorded in
+`openwrt-fork/PLAN.md` and `BENCHMARKS.md`: musl mallocng idles at ~5–7 MiB
+vs mimalloc's much larger idle footprint); changing allocator policy is not
+justified by the measured RSS cause and should only be attempted as a
+separate commit with equivalent-build measurements.

@@ -25,6 +25,14 @@ relay. A DNS-delayed setup is rejected when it returns; cancellation of DNS
 itself and inbound handshakes is not promised. A handshake that reaches routing
 after the boundary uses the new configuration.
 
+Cold reload also cancels in-flight VLESS transports, including XHTTP
+`stream-one`, `stream-up` and `packet-up` request streams and gRPC tunnels;
+clients see EOF/reset at the reload boundary and must reconnect. Validation
+soak reports classify failures inside a short post-reload window separately
+from unexplained errors, and verify new connections succeed after publication.
+Concurrent reloads and process shutdown serialize on `CONFIG_MUTATION`, so a
+shutdown cannot race a reload's DNS-publication/rebind step.
+
 `connections_dropped` counts closure requests for registered TCP flows, not
 completed socket teardowns or rejected unregistered setups. UDP sessions are
 outside this boundary. Ordinary listener bindings/authentication are not

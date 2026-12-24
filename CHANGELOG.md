@@ -8,6 +8,13 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Fixed
+
+- **VLESS deferred request writes across cancellation and split readers:** A parked bare request header is replayed verbatim before any payload write; a parked coalesced header+payload write preserves the exact stashed buffer for gRPC/H2 transports, replays it once when a new write replaces a cancelled write instead of failing with `InvalidInput`, wakes all read/flush/write waiters through a shared proxy waker, and is driven to completion by `poll_shutdown` even on non-stashing plain TCP/WS transports. Zero-capacity reads are a no-op and deferred response parsing remains cancel-safe.
+- **Fake-IP FileStore shutdown and persistence errors:** DNS intake now stops and drains bounded active work before `Resolver::shutdown_fake_ip` freezes FileStore mutations and persists the final snapshot. Persists fsync the temporary file, atomically rename it, and fsync the parent directory; failures keep the old snapshot and remain dirty for retry instead of being silently cleared. The debounce task backs off on write errors, and `Drop` remains idempotent.
+- **Big-endian MIPS DNS test build:** `meow-dns` TLS test dev-dependencies (`boring`, `tokio-boring`, `rcgen`) are now target-gated to little-endian, so `cargo test -p meow-dns --lib` no longer pulls BoringSSL on big-endian targets; production TLS backend selection is unchanged.
+- **Repeatable validation harnesses:** Added parameterised validation harnesses under `tools/validation/` with JSON PASS/FAIL/BLOCKED/SKIP/NOT APPLICABLE reports bound to commit and binary SHA-256, QEMU/serial-echo cleanup checks, local-network ClashWrt delay endpoint, adaptive TCG loadgen timeouts, RSS/PSS separation, separate restart/reload/error classification, and a fast CI self-check. No images, binaries, packages, credentials or large logs are committed.
+
 ## [0.33.3] - 2026-12-23
 
 This release ships the prebuilt GitHub Release binaries and OpenWrt `.ipk`/`.apk` packages covering all `0.33.2` engine and security updates (`maxminddb` `0.31.0` for `RUSTSEC-2026-0712`, WireGuard outbound sleep/resume & DDNS endpoint recovery `#1230`, AnyTLS late `SYNACK` log downgrade `#1226`, health-check dead-member log deduplication `#1225`, and TProxy/HTTP/UDP dial-error outbound context `#1224`), whose `v0.33.2` GitHub Release artifact assembly was skipped due to the Alpine CDN `apk-tools-static` rotation fixed below.
