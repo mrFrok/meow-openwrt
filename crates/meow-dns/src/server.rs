@@ -5074,15 +5074,16 @@ mod tests {
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
-            let n = u64::from(dropped.load(std::sync::atomic::Ordering::Relaxed));
-            if n == u64::from(OVER) {
+            // AtomicU is u64 on 64-bit and u32 on 32-bit targets.
+            let n = u128::from(dropped.load(std::sync::atomic::Ordering::Relaxed));
+            if n == u128::from(OVER) {
                 break;
             }
             assert!(
                 std::time::Instant::now() < deadline,
                 "expected exactly {OVER} drops, got {n}"
             );
-            assert!(n < u64::from(OVER), "over-counted drops: {n} > {OVER}");
+            assert!(n < u128::from(OVER), "over-counted drops: {n} > {OVER}");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         serve.abort();
