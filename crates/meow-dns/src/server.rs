@@ -1347,7 +1347,7 @@ impl DnsServer {
 const DNS_SHUTDOWN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Handle that stops a [`BoundDnsServer`] accepting new queries and lets its
-/// already-started work drain within [`DNS_SHUTDOWN_DRAIN_TIMEOUT`].
+/// already-started work drain within the bounded shutdown-drain window.
 #[derive(Clone)]
 pub struct DnsServerShutdown {
     stop: Arc<tokio::sync::watch::Sender<bool>>,
