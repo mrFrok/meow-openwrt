@@ -1738,7 +1738,7 @@ mod tests {
             header_pending: None,
             header_needs_flush: false,
             header_write_pending: false,
-            header_waiters: smallvec::SmallVec::new(),
+            header_waiters: None,
             pending_coalesced: None,
             header_only_pending: false,
         };
@@ -1771,7 +1771,7 @@ mod tests {
             header_pending: None,
             header_needs_flush: false,
             header_write_pending: false,
-            header_waiters: smallvec::SmallVec::new(),
+            header_waiters: None,
             pending_coalesced: None,
             header_only_pending: false,
         };
@@ -1811,7 +1811,7 @@ mod tests {
             header_pending: None,
             header_needs_flush: false,
             header_write_pending: false,
-            header_waiters: smallvec::SmallVec::new(),
+            header_waiters: None,
             pending_coalesced: None,
             header_only_pending: false,
         };
