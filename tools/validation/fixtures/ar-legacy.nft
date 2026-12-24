@@ -1,0 +1,6 @@
+chain input {
+	iifname "meow-tun" counter accept comment "!meow: accept traffic from tun"
+}
+chain forward {
+	oifname "meow-tun" counter accept comment "!meow: accept traffic to tun"
+}

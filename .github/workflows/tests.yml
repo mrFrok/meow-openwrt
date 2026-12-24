@@ -39,6 +39,9 @@ jobs:
           shared-key: tests
           cache-on-failure: true
 
+      - name: validation harness self-check
+        run: python3 tools/validation/ci_smoke.py
+
       - name: fmt
         run: cargo fmt --all -- --check
 
