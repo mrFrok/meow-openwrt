@@ -85,7 +85,10 @@ fn required_port(
 /// Wraps a ProxyAdapter to implement the full Proxy trait
 pub struct WrappedProxy {
     adapter: Box<dyn ProxyAdapter>,
-    /// The `dialer-proxy` the adapter dials its server through.
+    /// The injected `dialer-proxy` this leaf dials through (`dialer.is_proxy()`).
+    /// Single source of truth for `has_configured_dialer`, `dialer_front`,
+    /// `dialer_hop`, and the issue #969 `is_dialer_proxy_non_transparent`
+    /// UDP fail-closed verdict.
     hop: Option<DialerHop>,
     /// The `proxies:` entry's per-node dialer fields (issue #974):
     /// `routing-mark`, `interface-name`, `ip-version`, `tfo`, `mptcp`.
@@ -97,12 +100,11 @@ pub struct WrappedProxy {
     node_opts: meow_common::NodeDialerOpts,
 }
 
-/// An outbound's injected `dialer-proxy` dialer, and the server it dials
-/// through it.
+/// An outbound's injected `dialer-proxy` dialer, and the server endpoint it
+/// dials through it (when parseable from `adapter.addr()`).
 struct DialerHop {
     dialer: Arc<dyn meow_proxy::dialer::TcpDialer>,
-    host: SmolStr,
-    port: u16,
+    endpoint: Option<(SmolStr, u16)>,
 }
 
 impl WrappedProxy {
@@ -130,39 +132,50 @@ impl WrappedProxy {
         meow_common::DialerOpts::resolve(&self.node_opts, &meow_common::global_dialer_opts())
     }
 
-    /// `self`, whose adapter the block `config` built with `dialer`
-    /// injected, so [`ProxyAdapter::dialer_hop`] can name the member a
-    /// `dialer-proxy` front takes.
-    fn dialing_through(
-        mut self,
-        config: &HashMap<String, serde_json::Value>,
-        dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
-    ) -> Self {
-        let host = config.get("server").and_then(serde_json::Value::as_str);
-        let port = config
-            .get("port")
-            .and_then(|value| parse_endpoint_port(value, "proxy").ok())
-            .filter(|&port| port > 0)
-            .or_else(|| {
-                // A `ports`-only node (hysteria2's hopping range, which may
-                // carry `port: 0` or none at all) still dials one concrete
-                // endpoint: the range's first port, same as the adapter.
-                config
-                    .get("ports")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|ports| ports.split([',', '-']).next())
-                    .and_then(|first| first.trim().parse::<u16>().ok())
-                    .filter(|&port| port > 0)
-            });
-        if let (true, Some(host), Some(port)) = (dialer.is_proxy(), host, port) {
-            self.hop = Some(DialerHop {
-                dialer: Arc::clone(dialer),
-                host: host.into(),
-                port,
-            });
+    /// Mark `self` as dialing its server through an injected `dialer-proxy`.
+    ///
+    /// Reads `(host, port)` straight from `self.adapter.addr()` — the
+    /// canonical endpoint the protocol parser already validated (including
+    /// protocol-specific forms like hysteria2's integer or range `ports:`),
+    /// avoiding duplicate raw-YAML parsing that can drift from the adapter.
+    fn dialing_through(mut self, dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>) -> Self {
+        if !dialer.is_proxy() {
+            return self;
         }
+        let endpoint = self
+            .adapter
+            .addr()
+            .rsplit_once(':')
+            .and_then(|(raw_host, raw_port)| {
+                let port = raw_port.parse::<u16>().ok().filter(|&p| p > 0)?;
+                let host = raw_host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(raw_host);
+                (!host.is_empty()).then(|| (SmolStr::from(host), port))
+            });
+        self.hop = Some(DialerHop {
+            dialer: Arc::clone(dialer),
+            endpoint,
+        });
         self
     }
+}
+
+/// Outlined constructor shared by every parsed leaf arm in
+/// `parse_proxy_with_dialer_and_fp_typed` so `WrappedProxy` setup and
+/// `Arc<dyn Proxy>` coercion are compiled once instead of per protocol.
+#[inline(never)]
+fn wrap_leaf(
+    adapter: Box<dyn ProxyAdapter>,
+    node_opts: meow_common::NodeDialerOpts,
+    dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
+) -> Arc<dyn Proxy> {
+    Arc::new(
+        WrappedProxy::new(adapter)
+            .with_node_dialer_opts(node_opts)
+            .dialing_through(dialer),
+    )
 }
 
 #[async_trait]
@@ -221,11 +234,14 @@ impl ProxyAdapter for WrappedProxy {
     /// over the network the adapter takes there for this flow.
     fn dialer_hop(&self, metadata: &Metadata) -> Option<Arc<dyn Proxy>> {
         match &self.hop {
-            Some(hop) => hop.dialer.front_hop(
-                &hop.host,
-                hop.port,
-                self.adapter.dialer_hop_network(metadata.network),
-            ),
+            Some(hop) => {
+                let (host, port) = hop.endpoint.as_ref()?;
+                hop.dialer.front_hop(
+                    host,
+                    *port,
+                    self.adapter.dialer_hop_network(metadata.network),
+                )
+            }
             None => self.adapter.dialer_hop(metadata),
         }
     }
@@ -233,6 +249,10 @@ impl ProxyAdapter for WrappedProxy {
     /// Configured dependency, independent of the front group's current pick.
     fn has_configured_dialer(&self) -> bool {
         self.hop.is_some()
+    }
+
+    fn prime_udp_selection_shape(&self, metadata: &Metadata) -> Option<Option<Arc<dyn Proxy>>> {
+        self.adapter.prime_udp_selection_shape(metadata)
     }
 
     fn dialer_front(&self) -> Option<Arc<dyn Proxy>> {
@@ -294,200 +314,13 @@ impl Proxy for WrappedProxy {
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.adapter.health().delay_history()
     }
-}
 
-/// Marks a `proxies:` leaf whose `dialer-proxy` was applied by *injection* —
-/// its adapter threads every dial through the chained front hop itself, so
-/// no `DialerProxyAdapter` wrapper exists to carry the chain signal the UDP
-/// probe reads (issue #969).
-///
-/// Every `Proxy` / `ProxyAdapter` method delegates to `inner` verbatim — the
-/// marker is observational only: `support_udp` still propagates the inner
-/// advertisement (an `http` node reports `false`; a `ss`/`socks5` node folds
-/// the front's live capability), `as_any` still resolves the inner concrete
-/// type so existing downcasts land exactly as they did on the bare entry,
-/// and the health/delay/member views are untouched.
-///
-/// The one override is `is_dialer_proxy_non_transparent` →
-/// `!inner.support_udp()`: the #969 fail-closed verdict is exactly the
-/// `support_udp` condition, matching `DialerProxyAdapter`'s
-/// `!transparent`. An injected leaf whose chained transport carries UDP
-/// — hysteria2 over the front's UDP association, WireGuard, or anytls
-/// `udp: true` (UoT rides the chained TCP session) — is *not*
-/// non-transparent: its UDP flow rides the declared chain, so there is
-/// nothing to fail closed on. `type: direct` rejects the injected dialer
-/// inside [`parse_proxy_with_dialer`] (`reject_unthreaded_dialer`), and
-/// `ss` with an external SIP003 plugin bails on its own inline check —
-/// either way the leaf lands in the relay-based
-/// `DialerProxyAdapter` fallback instead, which computes its own
-/// transparency — so reaching this wrapper already proves the inner owns a
-/// server transport. A UDP flow matched to a rule targeting a
-/// UDP-incapable chained node then fails closed on the match instead of
-/// sliding to a later rule the way a plain `udp: false` node does.
-pub struct ChainedProxy {
-    inner: Arc<dyn Proxy>,
-}
-
-impl ChainedProxy {
-    pub fn new(inner: Arc<dyn Proxy>) -> Self {
-        Self { inner }
-    }
-}
-
-#[async_trait]
-impl ProxyAdapter for ChainedProxy {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-    fn adapter_type(&self) -> AdapterType {
-        self.inner.adapter_type()
-    }
-    fn addr(&self) -> &str {
-        self.inner.addr()
-    }
-    fn support_udp(&self) -> bool {
-        self.inner.support_udp()
-    }
-    async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
-        self.inner.dial_tcp(metadata).await
-    }
-    async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-        self.inner.dial_udp(metadata).await
-    }
-    async fn connect_over(
-        &self,
-        stream: Box<dyn ProxyConn>,
-        metadata: &Metadata,
-    ) -> Result<Box<dyn ProxyConn>> {
-        self.inner.connect_over(stream, metadata).await
-    }
-
-    /// Forward the peek/commit walk like `WrappedProxy` — a chained entry
-    /// whose inner resolved (theoretical today: injected entries are leaves)
-    /// must not hide PASS/PASS-RULE members from the match-time probe.
-    fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
-        self.inner.unwrap_proxy(metadata, touch)
-    }
-
-    /// Transparent — a chained rematch leaf keeps reporting its action
-    /// to the match-time probe (issue #974).
-    fn rematch_action(&self) -> Option<meow_common::RematchAction<'_>> {
-        self.inner.rematch_action()
-    }
-
-    /// The injected leaf answers the front hop itself; forward so the
-    /// answer keeps reaching the probe through this wrapper.
-    fn dialer_hop(&self, metadata: &Metadata) -> Option<Arc<dyn Proxy>> {
-        self.inner.dialer_hop(metadata)
-    }
-
-    /// The injected leaf already reports the configured chain; forward.
-    fn has_configured_dialer(&self) -> bool {
-        self.inner.has_configured_dialer()
-    }
-
-    fn dialer_front(&self) -> Option<Arc<dyn Proxy>> {
-        self.inner.dialer_front()
-    }
-
-    fn dialer_hop_network(&self, flow: meow_common::Network) -> meow_common::Network {
-        self.inner.dialer_hop_network(flow)
-    }
-
-    fn terminal_is_local_resolution(&self, metadata: &Metadata) -> bool {
-        self.inner.terminal_is_local_resolution(metadata)
-    }
-
-    /// Forward the session flush (issue #695) — a marker that hid it would
-    /// strand the inner adapter's pooled transport sessions.
-    fn reset_sessions(&self) {
-        self.inner.reset_sessions();
-    }
-
-    fn health(&self) -> &ProxyHealth {
-        self.inner.health()
-    }
-
-    /// Transparent marker — the baked fingerprint is the leaf's.
-    fn client_fingerprint(&self) -> Option<&str> {
-        self.inner.client_fingerprint()
-    }
-}
-
-impl Proxy for ChainedProxy {
-    fn alive(&self) -> bool {
-        self.inner.alive()
-    }
-    fn alive_for_url(&self, url: &str) -> bool {
-        self.inner.alive_for_url(url)
-    }
-    fn last_delay(&self) -> u16 {
-        self.inner.last_delay()
-    }
-    fn last_delay_for_url(&self, url: &str) -> u16 {
-        self.inner.last_delay_for_url(url)
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.inner.delay_history()
-    }
-
-    /// Transparent to concrete-type downcasts: callers still reach the
-    /// injected leaf (`WrappedProxy`, the group types) — the registry entry
-    /// answers `as_any` exactly as the bare inner did before marking.
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        self.inner.as_any()
-    }
-
-    /// The marker's single verdict (issue #969): an injected leaf is the
-    /// non-transparent chain shape only when the chain cannot carry UDP
-    /// — `!inner.support_udp()`, the same condition
-    /// `DialerProxyAdapter` answers with `!transparent` and the only case
-    /// the route probe consults this marker for. A leaf whose chained
-    /// transport does carry UDP (injected hysteria2/WireGuard, anytls
-    /// `udp: true`) answers `false` so a group pick forwarding this
-    /// verdict stays truthful.
+    /// Issue #969 fail-closed verdict for an injected `dialer-proxy` leaf:
+    /// non-transparent whenever the chained leaf cannot carry UDP
+    /// (`!adapter.support_udp()`), matching `DialerProxyAdapter`'s
+    /// `!transparent` without needing a separate marker wrapper.
     fn is_dialer_proxy_non_transparent(&self) -> bool {
-        !self.inner.support_udp()
-    }
-
-    fn members(&self) -> Option<Vec<String>> {
-        self.inner.members()
-    }
-
-    fn member_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
-        self.inner.member_proxies()
-    }
-
-    fn current(&self) -> Option<String> {
-        self.inner.current()
-    }
-
-    fn selection(&self) -> Option<&dyn meow_common::ProxySelection> {
-        self.inner.selection()
-    }
-
-    fn test_url(&self) -> Option<&str> {
-        self.inner.test_url()
-    }
-
-    fn chain_url(&self) -> Option<&str> {
-        self.inner.chain_url()
-    }
-
-    fn expected_status(&self) -> Option<&str> {
-        self.inner.expected_status()
-    }
-
-    fn group_display(&self) -> Option<&GroupDisplay> {
-        self.inner.group_display()
-    }
-
-    fn usage_generation(&self) -> u64 {
-        self.inner.usage_generation()
-    }
-
-    fn chain_health(&self) -> Option<&Arc<meow_common::chain_health::ChainHealth>> {
-        self.inner.chain_health()
+        self.hop.is_some() && !self.adapter.support_udp()
     }
 }
 
@@ -1139,11 +972,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             }
             #[cfg(not(feature = "mux"))]
             parse_mux_options(name, config)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(feature = "trojan")]
         "trojan" => {
@@ -1228,36 +1057,20 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             }
             #[cfg(not(feature = "mux"))]
             parse_mux_options(name, config)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(feature = "vless")]
         "vless" => {
             let adapter = parse_vless(name, config, dialer, global_client_fingerprint)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         "http" => {
             let adapter = parse_http(name, config, dialer)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         "socks5" => {
             let adapter = parse_socks5(name, config, dialer)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         "direct" => {
             reject_unthreaded_dialer(name, "direct", dialer)?;
@@ -1282,11 +1095,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             } else {
                 adapter
             };
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(feature = "hysteria2")]
         "hysteria2" => {
@@ -1299,29 +1108,17 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             // fails `dial_udp_conn` at runtime, closed like any other
             // endpoint bind error.
             let adapter = parse_hysteria2(name, config, dialer)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(feature = "vmess")]
         "vmess" => {
             let adapter = parse_vmess(name, config, dialer, global_client_fingerprint)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(feature = "snell")]
         "snell" => {
             let adapter = parse_snell(name, config, dialer)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(all(feature = "wireguard-kernel", target_os = "linux"))]
         "wireguard" | "WireGuard" => {
@@ -1361,11 +1158,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             } else {
                 adapter
             };
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(not(feature = "trusttunnel"))]
         "trusttunnel" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
@@ -1415,11 +1208,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             } else {
                 adapter
             };
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(not(feature = "masque"))]
         "masque" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
@@ -2402,11 +2191,7 @@ fn parse_trusttunnel(
         Arc::clone(dialer),
     )
     .map_err(|error| error.to_string())?;
-    Ok(Arc::new(
-        WrappedProxy::new(Box::new(adapter))
-            .with_node_dialer_opts(node_opts)
-            .dialing_through(config, dialer),
-    ))
+    Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
 }
 
 /// Parse a `type: anytls` proxy block into an [`AnytlsAdapter`].
@@ -2603,16 +2388,25 @@ pub(crate) fn parse_lb_strategy(strategy: Option<&str>) -> std::result::Result<L
     }
 }
 
-// ─── Trojan WebSocket options (issue #1034) ─────────────────────────────────
+// ─── Shared WebSocket options (Trojan & VLESS, issue #1034) ─────────────────
 
-#[cfg(feature = "trojan")]
-fn trojan_ws_invalid<T>(field: &str, reason: &str) -> std::result::Result<T, StaticProxyError> {
+#[cfg(any(feature = "trojan", feature = "vless"))]
+fn ws_invalid<T>(
+    protocol: &str,
+    field: &str,
+    reason: &str,
+) -> std::result::Result<T, StaticProxyError> {
     Err(StaticProxyError::invalid(format!(
-        "trojan: {field} {reason}"
+        "{protocol}: {field} {reason}"
     )))
 }
 
 #[cfg(feature = "trojan")]
+fn trojan_ws_invalid<T>(field: &str, reason: &str) -> std::result::Result<T, StaticProxyError> {
+    ws_invalid("trojan", field, reason)
+}
+
+#[cfg(any(feature = "trojan", feature = "vless"))]
 fn valid_http_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|byte| {
@@ -2637,12 +2431,12 @@ fn valid_http_header_name(name: &str) -> bool {
         })
 }
 
-#[cfg(feature = "trojan")]
+#[cfg(any(feature = "trojan", feature = "vless"))]
 fn valid_http_header_value(value: &str) -> bool {
     value.chars().all(|ch| ch == '\t' || !ch.is_control())
 }
 
-#[cfg(feature = "trojan")]
+#[cfg(any(feature = "trojan", feature = "vless"))]
 fn valid_percent_escapes(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut pos = 0;
@@ -2662,17 +2456,18 @@ fn valid_percent_escapes(text: &str) -> bool {
     true
 }
 
-#[cfg(feature = "trojan")]
-fn validate_trojan_ws_path(path: &str) -> std::result::Result<(), StaticProxyError> {
+#[cfg(any(feature = "trojan", feature = "vless"))]
+fn validate_ws_path(protocol: &str, path: &str) -> std::result::Result<(), StaticProxyError> {
     const FIELD: &str = "ws-opts.path";
     if path.is_empty() || !path.starts_with('/') || path.starts_with("//") {
-        return trojan_ws_invalid(
+        return ws_invalid(
+            protocol,
             FIELD,
             "must be an origin-form request target starting with `/`",
         );
     }
     if path.contains('#') {
-        return trojan_ws_invalid(FIELD, "must not contain a URI fragment");
+        return ws_invalid(protocol, FIELD, "must not contain a URI fragment");
     }
     if !path.bytes().all(|byte| {
         byte.is_ascii_alphanumeric()
@@ -2699,25 +2494,32 @@ fn validate_trojan_ws_path(path: &str) -> std::result::Result<(), StaticProxyErr
                     | b'%'
             )
     }) {
-        return trojan_ws_invalid(FIELD, "must contain only valid HTTP URI characters");
+        return ws_invalid(
+            protocol,
+            FIELD,
+            "must contain only valid HTTP URI characters",
+        );
     }
     if !valid_percent_escapes(path) {
-        return trojan_ws_invalid(FIELD, "contains an invalid percent escape");
+        return ws_invalid(protocol, FIELD, "contains an invalid percent escape");
     }
 
     // Validate with a throwaway absolute base only after the origin-form
     // lexical checks above; never echo the request target into diagnostics.
     let base = url::Url::parse("http://ws.invalid").expect("static base URL");
     let parsed = base.join(path).map_err(|_| {
-        StaticProxyError::invalid("trojan: ws-opts.path is not a valid HTTP request target")
+        StaticProxyError::invalid(format!(
+            "{protocol}: ws-opts.path is not a valid HTTP request target"
+        ))
     })?;
     if parsed.host_str() != Some("ws.invalid") {
-        return trojan_ws_invalid(FIELD, "must stay in origin form");
+        return ws_invalid(protocol, FIELD, "must stay in origin form");
     }
     if let Some(query) = parsed.query() {
         let has_ed_key = url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "ed");
         if has_ed_key {
-            return trojan_ws_invalid(
+            return ws_invalid(
+                protocol,
                 FIELD,
                 "uses the deferred `ed` URL shorthand; configure ws-opts.max-early-data instead",
             );
@@ -2726,7 +2528,7 @@ fn validate_trojan_ws_path(path: &str) -> std::result::Result<(), StaticProxyErr
     Ok(())
 }
 
-#[cfg(feature = "trojan")]
+#[cfg(any(feature = "trojan", feature = "vless"))]
 fn valid_reg_name(host: &str) -> bool {
     !host.is_empty()
         && valid_percent_escapes(host)
@@ -2753,14 +2555,14 @@ fn valid_reg_name(host: &str) -> bool {
         })
 }
 
-#[cfg(feature = "trojan")]
+#[cfg(any(feature = "trojan", feature = "vless"))]
 fn valid_authority_port(port: &str) -> bool {
     !port.is_empty()
         && port.bytes().all(|byte| byte.is_ascii_digit())
         && port.parse::<u16>().is_ok()
 }
 
-#[cfg(feature = "trojan")]
+#[cfg(any(feature = "trojan", feature = "vless"))]
 fn valid_http_authority(authority: &str) -> bool {
     if authority.is_empty()
         || authority
@@ -2793,7 +2595,7 @@ fn valid_http_authority(authority: &str) -> bool {
     valid_reg_name(host) && port.is_none_or(valid_authority_port)
 }
 
-#[cfg(feature = "trojan")]
+#[cfg(any(feature = "trojan", feature = "vless"))]
 fn bracketed_host_if_ipv6(host: &str) -> String {
     let unbracketed = host
         .strip_prefix('[')
@@ -2806,7 +2608,7 @@ fn bracketed_host_if_ipv6(host: &str) -> String {
     }
 }
 
-#[cfg(feature = "trojan")]
+#[cfg(any(feature = "trojan", feature = "vless"))]
 fn reserved_ws_header(name: &str) -> bool {
     matches!(
         name,
@@ -2821,8 +2623,10 @@ fn reserved_ws_header(name: &str) -> bool {
     )
 }
 
-#[cfg(feature = "trojan")]
-fn parse_trojan_ws_options(
+#[cfg(any(feature = "trojan", feature = "vless"))]
+fn parse_ws_options(
+    protocol: &str,
+    sni_field: &str,
     name: &str,
     ws_opts: Option<&serde_json::Value>,
     server: &str,
@@ -2835,7 +2639,7 @@ fn parse_trojan_ws_options(
             &empty
         }
         Some(serde_json::Value::Object(map)) => map,
-        Some(_) => return trojan_ws_invalid("ws-opts", "must be a mapping"),
+        Some(_) => return ws_invalid(protocol, "ws-opts", "must be a mapping"),
     };
 
     const KNOWN: &[&str] = &[
@@ -2851,7 +2655,7 @@ fn parse_trojan_ws_options(
             tracing::warn!(
                 proxy = %name,
                 key = %format_args!("ws-opts.{key}"),
-                "unknown Trojan ws-opts key ignored"
+                "unknown {protocol} ws-opts key ignored"
             );
         }
     }
@@ -2859,36 +2663,43 @@ fn parse_trojan_ws_options(
     let path = match opts.get("path") {
         None => "/".to_owned(),
         Some(serde_json::Value::String(path)) => path.clone(),
-        Some(_) => return trojan_ws_invalid("ws-opts.path", "must be a string"),
+        Some(_) => return ws_invalid(protocol, "ws-opts.path", "must be a string"),
     };
-    validate_trojan_ws_path(&path)?;
+    validate_ws_path(protocol, &path)?;
 
     let mut host_header = None;
     let mut extra_headers = Vec::new();
     let mut seen_headers = std::collections::HashSet::new();
     if let Some(headers_value) = opts.get("headers") {
         let serde_json::Value::Object(headers) = headers_value else {
-            return trojan_ws_invalid("ws-opts.headers", "must be a string-to-string mapping");
+            return ws_invalid(
+                protocol,
+                "ws-opts.headers",
+                "must be a string-to-string mapping",
+            );
         };
         for (header_name, header_value) in headers {
             if !valid_http_header_name(header_name) {
-                return trojan_ws_invalid(
+                return ws_invalid(
+                    protocol,
                     "ws-opts.headers",
                     "contains an invalid HTTP header name",
                 );
             }
             let lower = header_name.to_ascii_lowercase();
             if !seen_headers.insert(lower.clone()) {
-                return trojan_ws_invalid(
+                return ws_invalid(
+                    protocol,
                     "ws-opts.headers",
                     "contains case-insensitive duplicate header names",
                 );
             }
             let serde_json::Value::String(value) = header_value else {
-                return trojan_ws_invalid("ws-opts.headers", "values must be strings");
+                return ws_invalid(protocol, "ws-opts.headers", "values must be strings");
             };
             if !valid_http_header_value(value) {
-                return trojan_ws_invalid(
+                return ws_invalid(
+                    protocol,
                     "ws-opts.headers",
                     "contains an invalid HTTP header value",
                 );
@@ -2897,7 +2708,8 @@ fn parse_trojan_ws_options(
                 host_header = Some(value.clone());
             } else {
                 if reserved_ws_header(&lower) {
-                    return trojan_ws_invalid(
+                    return ws_invalid(
+                        protocol,
                         "ws-opts.headers",
                         "must not override a reserved WebSocket or message-framing header",
                     );
@@ -2911,7 +2723,8 @@ fn parse_trojan_ws_options(
         None => 0,
         Some(value @ serde_json::Value::Number(_)) => {
             if value.as_u64().is_none() {
-                return trojan_ws_invalid(
+                return ws_invalid(
+                    protocol,
                     "ws-opts.max-early-data",
                     "must be a non-negative integer",
                 );
@@ -2921,18 +2734,29 @@ fn parse_trojan_ws_options(
             ))
         }
         Some(_) => {
-            return trojan_ws_invalid("ws-opts.max-early-data", "must be a non-negative integer")
+            return ws_invalid(
+                protocol,
+                "ws-opts.max-early-data",
+                "must be a non-negative integer",
+            )
         }
     };
 
     let early_data_header_name = match opts.get("early-data-header-name") {
         None => "Sec-WebSocket-Protocol".to_owned(),
         Some(serde_json::Value::String(header)) => header.clone(),
-        Some(_) => return trojan_ws_invalid("ws-opts.early-data-header-name", "must be a string"),
+        Some(_) => {
+            return ws_invalid(
+                protocol,
+                "ws-opts.early-data-header-name",
+                "must be a string",
+            )
+        }
     };
     let early_lower = early_data_header_name.to_ascii_lowercase();
     if !valid_http_header_name(&early_data_header_name) {
-        return trojan_ws_invalid(
+        return ws_invalid(
+            protocol,
             "ws-opts.early-data-header-name",
             "must be a valid non-empty HTTP header name",
         );
@@ -2940,13 +2764,15 @@ fn parse_trojan_ws_options(
     if early_lower == "host"
         || (reserved_ws_header(&early_lower) && early_lower != "sec-websocket-protocol")
     {
-        return trojan_ws_invalid(
+        return ws_invalid(
+            protocol,
             "ws-opts.early-data-header-name",
             "must not use Host, a reserved WebSocket header, or a message-framing header",
         );
     }
     if seen_headers.contains(&early_lower) {
-        return trojan_ws_invalid(
+        return ws_invalid(
+            protocol,
             "ws-opts.early-data-header-name",
             "conflicts with a user-supplied header of the same name",
         );
@@ -2956,10 +2782,11 @@ fn parse_trojan_ws_options(
         if let Some(value) = opts.get(key) {
             let field = format!("ws-opts.{key}");
             let Some(enabled) = value.as_bool() else {
-                return trojan_ws_invalid(&field, "must be boolean");
+                return ws_invalid(protocol, &field, "must be boolean");
             };
             if enabled {
-                return trojan_ws_invalid(
+                return ws_invalid(
+                    protocol,
                     &field,
                     "selects a deferred HTTPUpgrade wire mode that is not implemented",
                 );
@@ -2978,11 +2805,12 @@ fn parse_trojan_ws_options(
         Some(host) => (host, "ws-opts.headers.Host"),
         None => (
             bracketed_host_if_ipv6(default_host_source),
-            if sni.is_empty() { "server" } else { "sni" },
+            if sni.is_empty() { "server" } else { sni_field },
         ),
     };
     if !valid_http_authority(&host_header) {
-        return trojan_ws_invalid(
+        return ws_invalid(
+            protocol,
             host_field,
             "is not a valid non-empty HTTP authority for the WebSocket Host header",
         );
@@ -2994,6 +2822,16 @@ fn parse_trojan_ws_options(
         max_early_data,
         early_data_header_name: Some(early_data_header_name),
     })
+}
+
+#[cfg(feature = "trojan")]
+fn parse_trojan_ws_options(
+    name: &str,
+    ws_opts: Option<&serde_json::Value>,
+    server: &str,
+    sni: &str,
+) -> std::result::Result<meow_transport::ws::WsConfig, StaticProxyError> {
+    parse_ws_options("trojan", "sni", name, ws_opts, server, sni)
 }
 
 #[cfg(feature = "trojan")]
@@ -3238,7 +3076,11 @@ fn parse_vless(
     }
 
     // ── Warn: tls: false with plain VLESS (Class B) ───────────────────────
-    if !tls && flow.is_none() && network != "grpc" && network != "h2" {
+    #[cfg(feature = "vless-encryption")]
+    let has_vless_encryption = vless_encryption.is_some();
+    #[cfg(not(feature = "vless-encryption"))]
+    let has_vless_encryption = false;
+    if !tls && !has_vless_encryption && flow.is_none() && network != "grpc" && network != "h2" {
         tracing::warn!(
             proxy = %name,
             "vless: tls is false and no TLS-enforcing transport is set; \
@@ -3306,36 +3148,10 @@ fn parse_vless(
     match network {
         "tcp" => {} // no extra layer
         "ws" => {
-            use meow_transport::ws::{WsConfig, WsLayer};
+            use meow_transport::ws::WsLayer;
             let ws_opts = config.get("ws-opts");
-            let path = ws_opts
-                .and_then(|o| o.get("path"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("/")
-                .to_string();
-            // host_header: user-supplied Host, or fall back to server address.
-            // WsLayer::new requires Some; normalization is the config layer's job
-            // (ADR-0001 §1 — transport never infers values from context).
-            let host_header = ws_opts
-                .and_then(|o| o.get("headers"))
-                .and_then(|h| h.get("Host"))
-                .and_then(|v| v.as_str())
-                .map_or_else(|| server.to_string(), std::string::ToString::to_string);
-            // `max-early-data` buffers caller writes until the upgrade
-            // completes — clamped to the 2048-byte ceiling (the transport
-            // layer re-clamps programmatic configs at connect; #648).
-            let max_early_data = ws_max_early_data(ws_opts);
-            let early_data_header_name = ws_opts
-                .and_then(|o| o.get("early-data-header-name"))
-                .and_then(|v| v.as_str())
-                .map(std::string::ToString::to_string);
-            let ws_cfg = WsConfig {
-                path,
-                host_header: Some(host_header),
-                extra_headers: vec![],
-                max_early_data,
-                early_data_header_name,
-            };
+            let ws_cfg =
+                parse_ws_options("vless", "servername", name, ws_opts, server, &servername)?;
             let ws_layer =
                 WsLayer::new(ws_cfg).map_err(|e| format!("vless: ws layer error: {e}"))?;
             chain.push(Box::new(ws_layer));
@@ -4587,23 +4403,8 @@ fn parse_vless_encryption(encryption: &str) -> std::result::Result<(), StaticPro
     }
 }
 
-/// Decode a base64 raw-url string the way Go's `base64.RawURLEncoding` does:
-/// no padding, and (unlike the crate's strict `URL_SAFE_NO_PAD`) tolerant of a
-/// final symbol's non-canonical trailing bits. 3x-ui / Xray configs in the wild
-/// carry such keys (see issue #301), so strict decoding would wrongly reject
-/// otherwise-valid 32-byte X25519 keys.
 #[cfg(feature = "vless")]
-fn decode_raw_url_base64_lenient(s: &str) -> Option<Vec<u8>> {
-    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-    use base64::{alphabet, Engine};
-    let engine = GeneralPurpose::new(
-        &alphabet::URL_SAFE,
-        GeneralPurposeConfig::new()
-            .with_decode_padding_mode(DecodePaddingMode::RequireNone)
-            .with_decode_allow_trailing_bits(true),
-    );
-    engine.decode(s).ok()
-}
+use crate::decode_raw_url_base64_lenient;
 
 /// ML-DSA-65 public keys arrive as unpadded base64url (`pqv`, the same
 /// family as `pbk`) and sometimes as standard base64. Either alphabet is

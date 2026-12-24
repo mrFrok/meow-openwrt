@@ -3389,6 +3389,40 @@ fn bindable_leaf_name(block: &HashMap<String, serde_json::Value>) -> Option<&str
 /// loudly naming the node — the same "node loads, dial fails" shape mihomo
 /// gives a dialer name that resolves to nothing — rather than silently
 /// egressing direct.
+fn reject_dialer_leaf_cycles(edges: &[(SmolStr, SmolStr)]) -> Result<(), anyhow::Error> {
+    if edges.is_empty() {
+        return Ok(());
+    }
+    for (name, dialer) in edges {
+        if dialer == name {
+            anyhow::bail!("proxy '{name}': dialer-proxy points to itself");
+        }
+    }
+    // Peel every edge whose dialer declares no dialer of its own. What survives
+    // is on a cycle or feeds one, and late binding would recurse forever on it.
+    let mut live: std::collections::HashSet<&SmolStr> = edges.iter().map(|(n, _)| n).collect();
+    loop {
+        let before = live.len();
+        for (name, dialer) in edges {
+            if live.contains(name) && !live.contains(dialer) {
+                live.remove(name);
+            }
+        }
+        if live.is_empty() || live.len() == before {
+            break;
+        }
+    }
+    if !live.is_empty() {
+        let cycle: Vec<String> = edges
+            .iter()
+            .filter(|(name, _)| live.contains(name))
+            .map(|(name, dialer)| format!("{name} -> {dialer}"))
+            .collect();
+        anyhow::bail!("dialer-proxy cycle detected: {}", cycle.join(", "));
+    }
+    Ok(())
+}
+
 fn collect_dialer_edges(
     raw_proxies: &[HashMap<String, serde_json::Value>],
     strict: bool,
@@ -3400,9 +3434,7 @@ fn collect_dialer_edges(
         let Some(name) = bindable_leaf_name(raw_proxy) else {
             continue;
         };
-        if !seen_names.insert(name) {
-            continue;
-        }
+        let is_last_for_name = seen_names.insert(name);
         // Entries shadowing a built-in are dropped by `insert_parsed_leaves`;
         // collecting their edge would wrap the *built-in* in a
         // `DialerProxyAdapter` (or replace it via re-parse), chaining global
@@ -3450,42 +3482,16 @@ fn collect_dialer_edges(
                 }
             },
         };
-        if dialer.as_str() == name {
-            anyhow::bail!("proxy '{name}': dialer-proxy points to itself");
-        }
-        declared.push((SmolStr::from(name), dialer.clone()));
-        by_index.insert(index, dialer);
-    }
-    if declared.is_empty() {
-        return Ok(DialerEdges { declared, by_index });
-    }
-
-    // Peel every edge whose dialer declares no dialer of its own. What survives
-    // is on a cycle or feeds one, and late binding would recurse forever on it.
-    // The check only needs the declared name graph — a dialer naming a group
-    // or a leaf that never declares an edge has no outgoing edge and peels
-    // away — so it runs here, ahead of the leaf build, exactly as it did in
-    // the old post-collection pass.
-    let mut live: std::collections::HashSet<&SmolStr> = declared.iter().map(|(n, _)| n).collect();
-    loop {
-        let before = live.len();
-        for (name, dialer) in &declared {
-            if live.contains(name) && !live.contains(dialer) {
-                live.remove(name);
-            }
-        }
-        if live.is_empty() || live.len() == before {
-            break;
+        // Record every edged entry's index so an earlier valid duplicate with
+        // `dialer-proxy` never loses its chain if a later same-name entry
+        // fails to parse in lenient mode (ADR-0002 Class A: never silently
+        // strip a declared chain into a direct dial).
+        by_index.insert(index, dialer.clone());
+        if is_last_for_name {
+            declared.push((SmolStr::from(name), dialer));
         }
     }
-    if !live.is_empty() {
-        let cycle: Vec<String> = declared
-            .iter()
-            .filter(|(name, _)| live.contains(name))
-            .map(|(name, dialer)| format!("{name} -> {dialer}"))
-            .collect();
-        anyhow::bail!("dialer-proxy cycle detected: {}", cycle.join(", "));
-    }
+    reject_dialer_leaf_cycles(&declared)?;
 
     Ok(DialerEdges { declared, by_index })
 }
@@ -3976,7 +3982,6 @@ fn parse_dialered_leaf(
     index: usize,
     dialer: &SmolStr,
     proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
-    placeholder_names: &std::collections::HashSet<SmolStr>,
     resolver: Option<&meow_dns::ResolverSlot>,
     ipv6: bool,
     strict: bool,
@@ -4005,15 +4010,10 @@ fn parse_dialered_leaf(
     )
     .map_err(proxy_parser::StaticProxyError::into_message)
     {
-        // The `ChainedProxy` marker pins the #969 fail-closed verdict on
-        // injected entries: unlike the relay-based wrapper below, an
-        // injected leaf carries no `DialerProxyAdapter` to report the
-        // configured chain, so the UDP probe would otherwise read it as a
-        // plain `udp: false` node and slide a matched flow to a later rule.
-        Ok(built) => Ok(Some((
-            Arc::new(proxy_parser::ChainedProxy::new(built)) as Arc<dyn Proxy>,
-            false,
-        ))),
+        // `WrappedProxy::dialing_through` records `chained = true`, which pins
+        // the #969 fail-closed verdict (`is_dialer_proxy_non_transparent`)
+        // directly on the injected leaf without an extra marker wrapper.
+        Ok(built) => Ok(Some((built, false))),
         Err(chain_err) if strict => {
             // Under `strict` the dial-time failure the relay wrapper defers
             // to is not acceptable — surface it at load, exactly as the old
@@ -4050,27 +4050,13 @@ fn parse_dialered_leaf(
                         parse_err_display,
                     ));
                 }
-                if let Some(existing) = proxies.get(&key) {
-                    if placeholder_names.contains(&key) {
-                        debug!(
-                            "proxy '{name}': dialer-proxy '{dialer}' not applied; \
-                             the node is an unavailable placeholder \
-                             ({chain_err}); the block itself also failed to parse \
-                             ({parse_err_display})"
-                        );
-                        Ok(None)
-                    } else {
-                        warn!(
-                            "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
-                             ({chain_err}); the block itself also failed to parse \
-                             ({parse_err_display}); falling back to the relay-based \
-                             wrapper over the earlier same-name binding"
-                        );
-                        let wrapped: Arc<dyn Proxy> = Arc::new(
-                            meow_proxy::DialerProxyAdapter::new(Arc::clone(existing), target),
-                        );
-                        Ok(Some((wrapped, false)))
-                    }
+                if proxies.contains_key(&key) {
+                    debug!(
+                        "proxy '{name}': dialer-proxy '{dialer}' not applied; \
+                         the duplicate block failed to parse ({chain_err}; \
+                         {parse_err_display}), leaving the earlier binding untouched"
+                    );
+                    Ok(None)
                 } else {
                     let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
                     warn!(
@@ -4113,6 +4099,7 @@ fn parse_dialered_leaf(
 /// Returns the names this pass bound as unavailable placeholders — edged
 /// blocks consult it mid-loop to keep an already-bound placeholder
 /// unwrapped, and tests reuse it for assertions.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn insert_parsed_leaves(
     proxies: &mut HashMap<SmolStr, Arc<dyn Proxy>>,
@@ -4127,7 +4114,52 @@ fn insert_parsed_leaves(
     dns_cell: &meow_dns::DnsOutboundCell,
     direct_policy: &meow_common::DirectPolicyCell,
 ) -> Result<std::collections::HashSet<SmolStr>, anyhow::Error> {
+    insert_parsed_leaves_with_edges(
+        proxies,
+        static_proxy_names,
+        raw_proxies,
+        resolver,
+        ipv6,
+        strict,
+        registry,
+        dialer_edges,
+        global_client_fingerprint,
+        dns_cell,
+        direct_policy,
+    )
+    .map(|inserted| inserted.placeholder_names)
+}
+
+struct InsertedLeaves {
+    placeholder_names: std::collections::HashSet<SmolStr>,
+    effective_edges: Vec<(SmolStr, SmolStr)>,
+}
+
+/// [`insert_parsed_leaves`] plus the winning `(name, dialer)` edges that
+/// actually survived duplicate resolution.
+#[allow(clippy::too_many_arguments)]
+fn insert_parsed_leaves_with_edges(
+    proxies: &mut HashMap<SmolStr, Arc<dyn Proxy>>,
+    static_proxy_names: &mut std::collections::HashSet<SmolStr>,
+    raw_proxies: &[HashMap<String, serde_json::Value>],
+    resolver: Option<&meow_dns::ResolverSlot>,
+    ipv6: bool,
+    strict: bool,
+    registry: &meow_proxy::dialer::ProxyRegistry,
+    dialer_edges: &HashMap<usize, SmolStr>,
+    global_client_fingerprint: Option<&str>,
+    dns_cell: &meow_dns::DnsOutboundCell,
+    direct_policy: &meow_common::DirectPolicyCell,
+) -> Result<InsertedLeaves, anyhow::Error> {
     let mut placeholder_names = std::collections::HashSet::new();
+    let mut effective_edges: Vec<(SmolStr, SmolStr)> = Vec::new();
+    let set_winning_edge = |edges: &mut Vec<(SmolStr, SmolStr)>, key: SmolStr, dialer: SmolStr| {
+        if let Some((_, existing)) = edges.iter_mut().find(|(k, _)| k == &key) {
+            *existing = dialer;
+        } else {
+            edges.push((key, dialer));
+        }
+    };
     for (index, raw_proxy) in raw_proxies.iter().enumerate() {
         // Only a block with a usable string name may bind — the same
         // determination [`collect_dialer_edges`] and the declared-side
@@ -4150,7 +4182,6 @@ fn insert_parsed_leaves(
                 index,
                 dialer,
                 proxies,
-                &placeholder_names,
                 resolver,
                 ipv6,
                 strict,
@@ -4244,7 +4275,10 @@ fn insert_parsed_leaves(
             // later duplicate must not shadow a live earlier binding.
             if let std::collections::hash_map::Entry::Vacant(slot) = proxies.entry(key.clone()) {
                 slot.insert(proxy);
-                placeholder_names.insert(key);
+                placeholder_names.insert(key.clone());
+                if let Some(dialer) = dialer_edges.get(&index) {
+                    set_winning_edge(&mut effective_edges, key, dialer.clone());
+                }
             } else if repeated {
                 warn!(
                     "duplicate proxy name '{key}': the unparseable later \
@@ -4260,10 +4294,18 @@ fn insert_parsed_leaves(
             // later same-named edged block would mistake it for a bound
             // placeholder and leave it unwrapped.
             placeholder_names.remove(&key);
+            if let Some(dialer) = dialer_edges.get(&index) {
+                set_winning_edge(&mut effective_edges, key.clone(), dialer.clone());
+            } else {
+                effective_edges.retain(|(k, _)| k != &key);
+            }
             proxies.insert(key, proxy);
         }
     }
-    Ok(placeholder_names)
+    Ok(InsertedLeaves {
+        placeholder_names,
+        effective_edges,
+    })
 }
 
 /// Materialize the proxy-provider set for one candidate build (issue #533
@@ -4558,7 +4600,10 @@ fn build_proxy_layer(
     // not a runtime global, so a `PUT /configs` flip rebuilds cleanly.
     let global_fp =
         proxy_parser::normalize_client_fingerprint(raw.global_client_fingerprint.as_deref());
-    let placeholder_names = insert_parsed_leaves(
+    let InsertedLeaves {
+        placeholder_names,
+        effective_edges: effective_dialer_edges,
+    } = insert_parsed_leaves_with_edges(
         &mut proxies,
         &mut static_proxy_names,
         raw_proxies,
@@ -4571,6 +4616,10 @@ fn build_proxy_layer(
         dns_cell,
         direct_policy,
     )?;
+    // Re-check self-references and leaf cycles on the edges that actually
+    // survived lenient duplicate fallback (an earlier chained duplicate can
+    // survive when a later same-name entry fails to parse).
+    reject_dialer_leaf_cycles(&effective_dialer_edges)?;
 
     let raw_groups = raw.proxy_groups.as_deref().unwrap_or(&[]);
 
@@ -4610,23 +4659,20 @@ fn build_proxy_layer(
     // leaf pass — groups built afterwards clone the finished (chained or
     // wrapped) members eagerly, which is what keeps a grouped node from
     // bypassing its chain (issue #513).
-    apply_dialer_proxies_validate(&proxies, &dialer_edges.declared, raw_groups)?;
+    apply_dialer_proxies_validate(&proxies, &effective_dialer_edges, raw_groups)?;
 
     // Mihomo expands `include-all-proxies` from the top-level `proxies:`
     // entries only. Capture those adapters after dialer chaining but before
     // any groups enter the registry, and keep mihomo's name-sorted order.
-    let mut include_all_proxies: Vec<(SmolStr, Arc<dyn Proxy>)> = static_proxy_names
+    let mut include_all_names: Vec<&str> = static_proxy_names
         .iter()
-        .filter_map(|name| {
-            proxies
-                .get(name.as_str())
-                .map(|proxy| (name.clone(), Arc::clone(proxy)))
-        })
+        .map(SmolStr::as_str)
+        .filter(|name| proxies.contains_key(*name))
         .collect();
-    include_all_proxies.sort_by(|(left, _), (right, _)| left.cmp(right));
-    let include_all_proxies: Vec<Arc<dyn Proxy>> = include_all_proxies
+    include_all_names.sort_unstable();
+    let include_all_proxies: Vec<Arc<dyn Proxy>> = include_all_names
         .into_iter()
-        .map(|(_, proxy)| proxy)
+        .map(|name| Arc::clone(&proxies[name]))
         .collect();
 
     // A statically known `type: rematch` or `type: dns` hop can never
@@ -4944,7 +4990,7 @@ fn build_proxy_layer(
     // first dial report it late. Lenient-mode malformed-value sentinels are
     // exempt: they are deliberately unresolvable so the node's dials fail
     // loudly at dial time rather than here at load.
-    for (name, dialer) in &dialer_edges.declared {
+    for (name, dialer) in &effective_dialer_edges {
         if !proxies.contains_key(dialer.as_str()) && !dialer.starts_with(MALFORMED_DIALER_PREFIX) {
             anyhow::bail!(
                 "proxy '{name}': dialer-proxy '{dialer}' is declared but did \
@@ -4957,14 +5003,14 @@ fn build_proxy_layer(
     // failed GLOBAL that the auto-create just backstopped — are only decidable
     // now that the registry is finished.
     reject_group_membership_cycles(
-        &dialer_edges.declared,
+        &effective_dialer_edges,
         raw_groups,
         &proxies,
         &static_proxy_names,
         global_auto_created,
     )?;
 
-    seed_chain_owners(&dialer_edges.declared, &proxies);
+    seed_chain_owners(&effective_dialer_edges, &proxies);
 
     Ok((proxies, placeholder_names))
 }
@@ -4991,6 +5037,9 @@ fn seed_chain_owners(
         {
             continue;
         }
+        let Some(front) = meow_proxy::group::active_chain_front(Arc::clone(front)) else {
+            continue;
+        };
         let Some(chain) = front.chain_health() else {
             continue;
         };
@@ -6086,7 +6135,7 @@ fn reaches_dialer_chain(
             );
         } else if let Some(p) = statics
             .iter()
-            .find(|p| p.get("name").and_then(serde_json::Value::as_str) == Some(name))
+            .rfind(|p| p.get("name").and_then(serde_json::Value::as_str) == Some(name))
         {
             if chained(p) {
                 return true;
@@ -7348,6 +7397,12 @@ fn build_wg_listener_spec(raw_l: &raw::RawListener) -> Result<WgListenerConfig, 
             rp.public_key.as_deref(),
             &format!("listeners[{}].peers[{i}].public-key", raw_l.name),
         )?;
+        if public_key == [0u8; 32] {
+            anyhow::bail!(
+                "listeners[{}].peers[{i}].public-key: the all-zero key is not a valid WireGuard key",
+                raw_l.name
+            );
+        }
         if !seen_keys.insert(public_key) {
             anyhow::bail!(
                 "listeners[{}].peers[{i}].public-key: duplicates an earlier peer",
@@ -8140,6 +8195,23 @@ fn parse_vless_reality_mimic(
     serde_json::from_value(value.clone()).map_err(|e| anyhow::anyhow!("{mctx}: {e}"))
 }
 
+/// Decode a base64 raw-url string the way Go's `base64.RawURLEncoding` does:
+/// no padding, and (unlike the crate's strict `URL_SAFE_NO_PAD`) tolerant of a
+/// final symbol's non-canonical trailing bits. 3x-ui / Xray configs in the wild
+/// carry such keys (issue #301), so both outbound `reality-opts.public-key`
+/// and inbound `reality-config.private-key` share this single decoder.
+pub(crate) fn decode_raw_url_base64_lenient(s: &str) -> Option<Vec<u8>> {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    use base64::{alphabet, Engine};
+    let engine = GeneralPurpose::new(
+        &alphabet::URL_SAFE,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+            .with_decode_allow_trailing_bits(true),
+    );
+    engine.decode(s).ok()
+}
+
 /// Build the `reality-config` block of a `type: vless` listener. Every
 /// key rule follows the mihomo `RealityConfig` shape as the spec
 /// adjudicates it: `dest`/`private-key`/`short-id`/`server-names`
@@ -8216,19 +8288,17 @@ fn build_vless_reality_config(
     let (dest_host, dest_port) = parse_reality_dest(dest, &format!("{ctx}.dest"))?;
 
     // ── private-key — unpadded URL-safe base64, exactly 32 bytes of
-    // X25519 private key; never a PEM block or a path.
+    // X25519 private key; never a PEM block or a path. Uses the same lenient
+    // Go RawURLEncoding decoder as outbound `reality-opts.public-key` (#301).
     let private_key_str = reality_required_string(obj, "private-key", &ctx)?;
     let private_key = {
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(private_key_str.as_bytes())
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "{ctx}.private-key: must be unpadded URL-safe base64 of the 32-byte \
-                     X25519 private key (as `xray x25519` prints it) — not PEM, hex, \
-                     or a file path"
-                )
-            })?;
+        let bytes = decode_raw_url_base64_lenient(private_key_str).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{ctx}.private-key: must be unpadded URL-safe base64 of the 32-byte \
+                 X25519 private key (as `xray x25519` prints it) — not PEM, hex, \
+                 or a file path"
+            )
+        })?;
         <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
             anyhow::anyhow!(
                 "{ctx}.private-key: must decode to exactly 32 bytes (an X25519 private key)"
@@ -9404,12 +9474,8 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
         }
         if let Some(dialer) = edges.by_index.get(&index) {
             let mut prior = HashMap::new();
-            let mut placeholder_names = std::collections::HashSet::new();
-            if let Some((proxy, placeholder)) = &bound {
+            if let Some((proxy, _)) = &bound {
                 prior.insert(key.clone(), Arc::clone(proxy));
-                if *placeholder {
-                    placeholder_names.insert(key.clone());
-                }
             }
             let direct_policy = meow_common::DirectPolicyCell::default();
             match parse_dialered_leaf(
@@ -9417,7 +9483,6 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
                 index,
                 dialer,
                 &prior,
-                &placeholder_names,
                 None,
                 ipv6,
                 strict,
@@ -9426,7 +9491,11 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
                 &dns_cell,
                 &direct_policy,
             ) {
-                Ok(Some(b)) => bound = Some(b),
+                Ok(Some((p, placeholder))) => {
+                    if !placeholder || bound.is_none() {
+                        bound = Some((p, placeholder));
+                    }
+                }
                 // Skipped — the earlier same-name binding stands.
                 Ok(None) => {}
                 Err(_) => return None,
