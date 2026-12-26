@@ -666,6 +666,15 @@ pub(super) async fn swap_config_and_reconcile_tun(
     // through a half-published commit, and the keepalive install above
     // lands before it).
     let ntp_resolved = meow_config::resolve_ntp(&final_doc);
+    if shutdown_requested() {
+        if let Some(handle) = tun_handle {
+            state.tunnel.teardown_tun_handle(handle).await;
+        }
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server is shutting down".to_string(),
+        ));
+    }
 
     // Commit point: a rejected candidate never reaches here. ONE
     // synchronous section inside the write guard — no awaits — installs
@@ -1224,6 +1233,9 @@ pub(super) async fn put_configs(
     // add/refresh — keep resolving before the lane: they never change
     // `tun:`, so the running listener's binding already covers them.)
     let mutation = CONFIG_MUTATION.lock().await;
+    if shutdown_requested() {
+        return reload_rejected(StatusCode::SERVICE_UNAVAILABLE, "server is shutting down");
+    }
     // Compare YAML fields to preserve reloads with a startup secret override.
     let secret_changed = {
         let live = state.raw_config.read();
